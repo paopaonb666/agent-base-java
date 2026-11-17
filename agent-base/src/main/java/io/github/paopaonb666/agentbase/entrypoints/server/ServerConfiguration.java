@@ -10,6 +10,7 @@ import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import io.github.paopaonb666.agentbase.extensions.costmeter.CostLedger;
 import io.github.paopaonb666.agentbase.extensions.costmeter.CostLedgers;
 import io.github.paopaonb666.agentbase.extensions.costmeter.CostMeters;
+import io.github.paopaonb666.agentbase.extensions.costmeter.UsageRecord;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,29 +59,44 @@ public class ServerConfiguration {
     }
 
     @Bean
-    public AuthBackends.AuthBackend authBackend(Settings settings) {
-        // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）。
-        return new AuthBackends.HmacHeaderAuth(settings.memory.authReplayCacheLimit);
+    public AuthBackends.AuthBackend authBackend(Settings settings, AgentRuntime runtime) {
+        // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）；
+        // Redis 装配时指纹跨 worker 共享（ADR-012），缺席回退进程内 LRU。
+        return new AuthBackends.HmacHeaderAuth(settings.memory.authReplayCacheLimit, runtime.redis());
     }
 
     @Bean
-    public CostGovernor costGovernor(Settings settings, ConfigurableApplicationContext context) {
+    public CostGovernor costGovernor(Settings settings, AgentRuntime runtime,
+            ConfigurableApplicationContext context) {
         if (!settings.cost.enabled) {
             return null;
         }
         CostMeters.cost().configure(settings.prices());
         CostLedger ledger = CostLedgers.build(settings);
+        // 跨 worker 共享计数器（ADR-012 Java 对等）：REDIS_ENABLED=false 时为
+        // null，预算门回退进程内口径；键级重试设计见 RedisCostCounters。
+        io.github.paopaonb666.agentbase.extensions.costmeter.RedisCostCounters counters =
+                runtime.redis() == null
+                        ? null
+                        : new io.github.paopaonb666.agentbase.extensions.costmeter.RedisCostCounters(
+                                runtime.redis());
         if (ledger != null) {
             // 重启恢复：账本 totalsByDay 回放进计量器（当日/当月累计延续）。
             ledger.totalsByDay().forEach((day, cost) ->
                     CostMeters.cost().restoreDay(day, 0, 0, cost));
-            // 周期 flush：把 pending 明细落账（守护线程，进程退出时中止）。
+            // 周期 flush（两段式语义）：快照 takePending → 写库 → 成功才喂
+            // 共享计数器——留队重试的行不喂计数器，否则存储恢复后同一批行
+            // 会重复累加、虚增共享预算（误熔断方向）。账本 flush 失败由
+            // BufferedCostLedger 内部还回重试缓冲（#262），此处按不成功处理。
             Thread flusher = new Thread(() -> {
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
                         Thread.sleep(COST_FLUSH_INTERVAL_SECONDS * 1000);
-                        CostMeters.cost().takePending().forEach(ledger::append);
-                        ledger.flush();
+                        var rows = CostMeters.cost().takePending();
+                        boolean ok = flushLedgerQuietly(ledger, rows);
+                        if (ok && counters != null && !rows.isEmpty()) {
+                            counters.feed(rows);
+                        }
                     } catch (InterruptedException e) {
                         return;
                     }
@@ -91,8 +107,10 @@ public class ServerConfiguration {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 flusher.interrupt();
                 try {
-                    CostMeters.cost().takePending().forEach(ledger::append);
-                    ledger.flush();
+                    var rows = CostMeters.cost().takePending();
+                    flushLedgerQuietly(ledger, rows);
+                    // 收尾刷盘不喂计数器：进程正在退出（差额留给下一进程的
+                    // 账本回放路径；少记不误熔断）。
                     ledger.close();
                 } catch (Exception e) {
                     LOG.warn("cost: 最终 flush 失败", e);
@@ -100,7 +118,22 @@ public class ServerConfiguration {
             }));
         }
         return new CostGovernor(settings.cost.dailyCny, settings.cost.monthlyCny,
-                settings.cost.action, CostMeters.cost());
+                settings.cost.action, CostMeters.cost(), counters);
+    }
+
+    /** append + flush 的安静包装：任何非中断异常按「本轮未成功」处理（false）。 */
+    private static boolean flushLedgerQuietly(CostLedger ledger, java.util.List<UsageRecord> rows) {
+        try {
+            rows.forEach(ledger::append);
+            ledger.flush();
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (RuntimeException e) {
+            LOG.warn("cost: 账本 flush 失败（明细留在重试缓冲，计数器本轮不喂）", e);
+            return false;
+        }
     }
 
     /** CORS（对应 Python CORSMiddleware）：origins 来自 CORS_ORIGINS。 */

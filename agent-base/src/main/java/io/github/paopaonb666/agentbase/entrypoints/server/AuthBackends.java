@@ -31,8 +31,12 @@ import java.util.regex.Pattern;
  *       的旧方案（不推荐）。</li>
  * </ul>
  *
- * <p>已知局限：nonce 重放缓存是<b>单进程</b>口径（与 /metrics 同款），
- * 多实例部署需网关侧防重放或实现自定义 AuthBackend。
+ * <p>nonce 重放缓存口径（ADR-012 Java 对等移植）：装配了 Redis 时指纹经
+ * {@code SET nonce:{user_id}:{nonce} NX EX 2×窗口} 跨 worker 共享（键含
+ * user_id：签名本身绑定 user_id，按用户分键不影响防重放语义，还避免跨
+ * 用户误伤）；Redis 故障回退进程内 LRU（方向安全：最多少拦一次跨 worker
+ * 重放）。本地 LRU 的键同样含 user 维度（对齐审查修复 P2-3 的语义——
+ * 跨用户撞同一 nonce 值不再误伤）。未装配 Redis 是单进程口径。
  *
  * <p>对应 Python 侧 {@code entrypoints/server/auth.py}，逐行移植。
  */
@@ -98,21 +102,38 @@ public final class AuthBackends {
     /** 默认实现：X-User-Id + X-User-Sig HMAC 校验（含时间戳/nonce 防重放）。 */
     public static final class HmacHeaderAuth implements AuthBackend {
 
+        private static final org.slf4j.Logger LOG =
+                org.slf4j.LoggerFactory.getLogger(HmacHeaderAuth.class);
+
         private final int replayCacheLimit;
+        /**
+         * Redis 治理状态外置句柄（ADR-012）：null = 单进程口径（本地 LRU）。
+         * 经组合根（ServerConfiguration.authBackend）注入，测试可直接传
+         * FakeRedisService。
+         */
+        private final io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis;
         // nonce 重放缓存按实例持有（每应用构造一个后端实例，生命周期与
-        // 进程一致）；LRU 上限防止长期运行下的无界增长。
+        // 进程一致）；LRU 上限防止长期运行下的无界增长。键 = user_id + NUL
+        // + nonce（含用户维度：跨用户撞同一 nonce 值不误伤——P2-3 修复语义）。
         private final Map<String, Double> seenNonces = new LinkedHashMap<>();
         private final Object lock = new Object();
         // LRU 淘汰计数（#207）：容量不足被挤出的指纹数——持续增长意味着
-        // 容量偏小（容量×窗口乘积风险的终解——外置存储——属旧 #83，不在本条）。
+        // 容量偏小（Redis 装配后本路径只在 Redis 故障回退时使用）。
         private final AtomicLong evictionCount = new AtomicLong();
 
         public HmacHeaderAuth() {
-            this(4096);
+            this(4096, null);
         }
 
         public HmacHeaderAuth(int replayCacheLimit) {
+            this(replayCacheLimit, null);
+        }
+
+        /** 注入 Redis 指纹存储（null = 单进程口径）。 */
+        public HmacHeaderAuth(int replayCacheLimit,
+                io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
             this.replayCacheLimit = replayCacheLimit;
+            this.redis = redis;
         }
 
         @Override
@@ -167,7 +188,7 @@ public final class AuthBackends {
                     verifySignature(sigHeader, secret, message);
                     if (!nonce.isEmpty()) {
                         // 通过了签名校验才记账/查账：错签名的 nonce 不占用缓存。
-                        rejectReplay(nonce, ts + 2.0 * window, nowSeconds);
+                        rejectReplay(userId, nonce, ts + 2.0 * window, nowSeconds);
                     }
                 } else {
                     verifySignature(sigHeader, secret, userId);
@@ -186,20 +207,41 @@ public final class AuthBackends {
             }
         }
 
-        /** 窗口期内的 nonce 只允许出现一次；过期指纹视作新请求。 */
-        private void rejectReplay(String nonce, double expiresAt) {
-            rejectReplay(nonce, expiresAt, System.currentTimeMillis() / 1000.0);
+        /**
+         * 窗口期内的 nonce 只允许出现一次；过期指纹视作新请求。
+         *
+         * <p>Redis 在场时指纹跨 worker 共享（{@code SET NX EX} 抢占语义：
+         * 写入成功 = 首次出现，写入失败 = 窗口内已存在 → 401）；Redis 故障
+         * 回退进程内 LRU。对齐 Python {@code _reject_replay}。
+         */
+        private void rejectReplay(String userId, String nonce, double expiresAt, double nowSeconds) {
+            if (redis != null) {
+                try {
+                    boolean claimed = redis.setNx("nonce:" + userId + ":" + nonce, "1",
+                            (long) (2 * (expiresAt - nowSeconds)));
+                    if (!claimed) {
+                        throw new HttpError(401, ErrorCode.UNAUTHORIZED, "X-User-Nonce 已使用：重放被拒绝");
+                    }
+                    return;
+                } catch (HttpError e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    LOG.warn("auth: Redis nonce 防重放不可用，回退进程内 LRU", e);
+                }
+            }
+            noteLocalReplay(userId, nonce, expiresAt, nowSeconds);
         }
 
-        /** 同上，时钟可注入（过期/LRU 淘汰边界测试用）。 */
-        private void rejectReplay(String nonce, double expiresAt, double nowSeconds) {
+        /** 进程内 LRU 口径（单进程部署 / Redis 故障回退；键含 user 维度）。 */
+        private void noteLocalReplay(String userId, String nonce, double expiresAt, double nowSeconds) {
+            String localKey = userId + "\u0000" + nonce;
             synchronized (lock) {
-                Double seenUntil = seenNonces.get(nonce);
+                Double seenUntil = seenNonces.get(localKey);
                 if (seenUntil != null && seenUntil > nowSeconds) {
                     throw new HttpError(401, ErrorCode.UNAUTHORIZED, "X-User-Nonce 已使用：重放被拒绝");
                 }
-                seenNonces.remove(nonce);
-                seenNonces.put(nonce, expiresAt);
+                seenNonces.remove(localKey);
+                seenNonces.put(localKey, expiresAt);
                 while (seenNonces.size() > replayCacheLimit) {
                     String eldest = seenNonces.keySet().iterator().next();
                     seenNonces.remove(eldest);

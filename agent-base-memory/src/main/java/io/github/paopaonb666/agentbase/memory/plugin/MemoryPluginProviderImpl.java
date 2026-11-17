@@ -23,7 +23,14 @@ public final class MemoryPluginProviderImpl implements MemoryPlugins.MemoryPlugi
     @Override
     public MemoryPlugins.MemoryPlugin build(Settings settings, ModelRuntime llm,
                                             AgentModule.ChatInvokerPort fastLlm) {
-        MemoryService service = MemoryService.build(settings, llm, fastLlm);
+        return build(settings, llm, fastLlm, null);
+    }
+
+    @Override
+    public MemoryPlugins.MemoryPlugin build(Settings settings, ModelRuntime llm,
+                                            AgentModule.ChatInvokerPort fastLlm,
+                                            io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
+        MemoryService service = MemoryService.build(settings, llm, fastLlm, redis);
         if (service == null) {
             throw new IllegalStateException(
                     "memory: 记忆服务装配失败（存储后端不可用）——启用即承诺，拒绝静默降级");

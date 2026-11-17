@@ -62,6 +62,14 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     private final ModelRuntime llm;
     /** 向量索引（#324）：vectorPushdown 开启时装配（默认 brute-force 基线）。 */
     private final VectorIndexPort vectorIndex;
+    /**
+     * Redis 治理状态外置句柄（ADR-012 Java 对等）：null = REDIS_ENABLED=false，
+     * 捕获锁走进程内条纹锁、快照缓存走进程内 LRU（0.1 行为不变）；非空时
+     * 捕获锁 {@code lock:capture:{user_id}} 跨 worker 串行（等待超时跳过
+     * 本轮）、快照缓存 {@code snap:{thread}/{user}/{agent}} TTL 共享——
+     * 故障均回退进程内实现（缓存层绝不破坏主路径）。
+     */
+    private final io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis;
 
     /**
      * 按 user_id 的捕获串行化锁（锐评 #10：并发轮次重复 ADD 防护）。
@@ -86,6 +94,103 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         return captureLocks[hash % CAPTURE_LOCK_STRIPES];
     }
 
+    /**
+     * 捕获锁会话（ADR-012 Java 对等，对齐 Python {@code CaptureLocks} 协议
+     * 的「上下文产出是否获得锁」语义）：分布式优先、进程内条纹锁退化。
+     * 调用方模式：实时轮 {@code tryOnly=false}（进程内路径阻塞等待）；
+     * 重试线程 {@code tryOnly=true}（tryLock 失败让路，重试绝不拖慢实时）。
+     */
+    private static final class CaptureLockSession {
+        enum Kind { DISTRIBUTED, LOCAL, BUSY, SKIPPED }
+
+        final Kind kind;
+        private final RedisService redis;
+        private final String key;
+        private final String token;
+        private final ReentrantLock local;
+
+        private CaptureLockSession(Kind kind, RedisService redis, String key, String token,
+                ReentrantLock local) {
+            this.kind = kind;
+            this.redis = redis;
+            this.key = key;
+            this.token = token;
+            this.local = local;
+        }
+
+        static CaptureLockSession distributed(RedisService redis, String key, String token) {
+            return new CaptureLockSession(Kind.DISTRIBUTED, redis, key, token, null);
+        }
+
+        static CaptureLockSession local(ReentrantLock lock) {
+            return new CaptureLockSession(Kind.LOCAL, null, null, null, lock);
+        }
+
+        static CaptureLockSession busy() {
+            return new CaptureLockSession(Kind.BUSY, null, null, null, null);
+        }
+
+        static CaptureLockSession skipped() {
+            return new CaptureLockSession(Kind.SKIPPED, null, null, null, null);
+        }
+
+        /** BUSY（重试让路）或 SKIPPED（实时轮等待超时）时未持有任何锁。 */
+        boolean notAcquired() {
+            return kind == Kind.BUSY || kind == Kind.SKIPPED;
+        }
+
+        /** 释放（幂等语义由调用方 finally 保证单次调用；Redis 释放失败有 TTL 兜底）。 */
+        void release() {
+            switch (kind) {
+                case DISTRIBUTED -> {
+                    try {
+                        redis.releaseLock(key, token);
+                    } catch (RuntimeException e) {
+                        LOG.warn("memory: 捕获锁释放失败（TTL 兜底过期）", e);
+                    }
+                }
+                case LOCAL -> local.unlock();
+                default -> { /* BUSY/SKIPPED 无锁可放 */ }
+            }
+        }
+    }
+
+    /**
+     * 获取捕获锁会话：Redis 在场时 {@code lock:capture:{user_id}} 分布式抢锁
+     * ——等待超时产出 SKIPPED（调用方跳过本轮，下一轮全量快照补上）；Redis
+     * 故障回退进程内条纹锁（单进程串行化仍在，跨 worker 串行化暂时缺席）。
+     */
+    private CaptureLockSession acquireCaptureLock(String userId, boolean tryOnly) {
+        if (redis != null) {
+            boolean redisBroken = false;
+            String token = null;
+            try {
+                token = redis.acquireLock("lock:capture:" + userId,
+                        settings.redis.lockTtlSeconds, settings.redis.lockAcquireTimeoutSeconds);
+            } catch (RuntimeException e) {
+                LOG.warn("memory: Redis 捕获锁不可用，回退进程内锁", e);
+                redisBroken = true;
+            }
+            if (!redisBroken) {
+                if (token == null) {
+                    LOG.warn("memory: 用户 '{}' 的捕获锁等待超时（本轮跳过，下一轮补上）", userId);
+                    return CaptureLockSession.skipped();
+                }
+                return CaptureLockSession.distributed(redis, "lock:capture:" + userId, token);
+            }
+            // redisBroken → 落入进程内条纹锁。
+        }
+        ReentrantLock lock = captureLock(userId);
+        if (tryOnly) {
+            if (!lock.tryLock()) {
+                return CaptureLockSession.busy();
+            }
+        } else {
+            lock.lock();
+        }
+        return CaptureLockSession.local(lock);
+    }
+
     /** #182 capture 失败重试队列：有界、满则丢弃可观测；不做持久化死信——
      * 每轮 captureTurn 持全量快照（非增量），下一轮成功的 capture 天然
      * 覆盖丢轮，内存队列足够。 */
@@ -107,17 +212,26 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     public MemoryService(MemoryStore store, EmbeddingClient embedder, Settings settings,
                          ModelRuntime llm, AgentModule.ChatInvokerPort fastLlm) {
         this(store, embedder, settings, llm, fastLlm,
-                settings.memory.vectorPushdown ? VectorIndexPort.bruteForce() : null);
+                settings.memory.vectorPushdown ? VectorIndexPort.bruteForce() : null, null);
     }
 
     public MemoryService(MemoryStore store, EmbeddingClient embedder, Settings settings,
                          ModelRuntime llm, AgentModule.ChatInvokerPort fastLlm,
                          VectorIndexPort vectorIndex) {
+        this(store, embedder, settings, llm, fastLlm, vectorIndex, null);
+    }
+
+    /** 全参构造（ADR-012）：redis 非空时捕获锁与注入快照缓存外置共享。 */
+    public MemoryService(MemoryStore store, EmbeddingClient embedder, Settings settings,
+                         ModelRuntime llm, AgentModule.ChatInvokerPort fastLlm,
+                         VectorIndexPort vectorIndex,
+                         io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         this.store = store;
         this.embedder = embedder;
         this.settings = settings;
         this.llm = llm;
         this.vectorIndex = vectorIndex;
+        this.redis = redis;
         this.pipeline = llm == null ? null : new MemoryPipeline(llm, fastLlm, settings, new Ops());
     }
 
@@ -145,6 +259,13 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     /** 按配置装配；未启用或后端不可用返回 null（对应 build_memory_service）。 */
     public static MemoryService build(Settings settings, ModelRuntime llm,
                                       AgentModule.ChatInvokerPort fastLlm) {
+        return build(settings, llm, fastLlm, null);
+    }
+
+    /** 同上（ADR-012 契约扩展）：redis 非空时捕获锁与注入快照缓存外置共享。 */
+    public static MemoryService build(Settings settings, ModelRuntime llm,
+                                      AgentModule.ChatInvokerPort fastLlm,
+                                      io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         if (!settings.memory.enabled) {
             LOG.info("memory: 记忆系统已禁用（MEMORY_ENABLED=false）");
             return null;
@@ -153,7 +274,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         if (store == null) {
             return null;
         }
-        return new MemoryService(store, Embeddings.build(settings), settings, llm, fastLlm);
+        return new MemoryService(store, Embeddings.build(settings), settings, llm, fastLlm,
+                settings.memory.vectorPushdown ? VectorIndexPort.bruteForce() : null, redis);
     }
 
     public MemoryStore store() {
@@ -940,8 +1062,13 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         if (transcript.strip().isEmpty()) {
             return null;
         }
-        ReentrantLock lock = captureLock(userId);
-        lock.lock();
+        CaptureLockSession session = acquireCaptureLock(userId, false);
+        if (session.notAcquired()) {
+            // SKIPPED（分布式锁等待超时）：本轮跳过——捕获每轮读线程全量
+            // 消息（非增量），跳过的一轮由下一轮成功的 capture 天然补上；
+            // 不入重试队列（对齐 Python RedisCaptureLocks 的 yield False 语义）。
+            return null;
+        }
         Map<String, Object> detail;
         boolean captureFailed = false;
         try {
@@ -952,7 +1079,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             detail = null;
             captureFailed = true;
         } finally {
-            lock.unlock();
+            session.release();
         }
         if (captureFailed) {
             // #182：解锁后再入队——重试线程的 tryLock 不与本轮持锁窗口相撞。
@@ -1050,8 +1177,10 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
                         task.userId());
                 break;
             }
-            ReentrantLock lock = captureLock(task.userId());
-            if (!lock.tryLock()) {
+            CaptureLockSession session = acquireCaptureLock(task.userId(), true);
+            if (session.notAcquired()) {
+                // BUSY（实时轮持锁让路）或 SKIPPED（分布式锁等待超时）：
+                // 回队尾下轮再试，短退避防空转。
                 requeueCapture(task);
                 sleepQuietly(CAPTURE_RETRY_BACKOFF_MS);
                 continue;
@@ -1059,7 +1188,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             try {
                 replayCapture(task);
             } finally {
-                lock.unlock();
+                session.release();
             }
         }
     }
@@ -1145,10 +1274,25 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     /** 线程级冻结注入段：同线程返回逐字节相同的缓存内容。 */
     public String composeFrozen(String userId, String agentId, String threadId) {
         List<String> key = List.of(userId, agentId, threadId);
-        synchronized (snapshotLock) {
-            String cached = snapshots.get(key); // accessOrder=true：get 即 LRU touch
-            if (cached != null) {
-                return cached;
+        // ADR-012：redis 在场时快照缓存外置共享（键 snap:{thread}/{user}/{agent}，
+        // 对齐 Python RedisSnapshotCache._key），读失败按未命中、写失败放弃
+        // 写回——缓存层绝不破坏注入路径，下轮重建即可。
+        String redisKey = "snap:" + threadId + "/" + userId + "/" + agentId;
+        if (redis != null) {
+            try {
+                String cached = redis.get(redisKey);
+                if (cached != null) {
+                    return cached;
+                }
+            } catch (RuntimeException e) {
+                LOG.warn("memory: 快照缓存读取失败（按未命中处理）", e);
+            }
+        } else {
+            synchronized (snapshotLock) {
+                String cached = snapshots.get(key); // accessOrder=true：get 即 LRU touch
+                if (cached != null) {
+                    return cached;
+                }
             }
         }
         String frozen;
@@ -1167,10 +1311,18 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             return null;
         }
         if (frozen != null) {
-            synchronized (snapshotLock) {
-                snapshots.put(key, frozen);
-                while (snapshots.size() > settings.memory.contextSnapshotMax) {
-                    IteratorRemoveFirst();
+            if (redis != null) {
+                try {
+                    redis.setEx(redisKey, frozen, settings.redis.snapshotTtlSeconds);
+                } catch (RuntimeException e) {
+                    LOG.warn("memory: 快照缓存写回失败（下轮重建）", e);
+                }
+            } else {
+                synchronized (snapshotLock) {
+                    snapshots.put(key, frozen);
+                    while (snapshots.size() > settings.memory.contextSnapshotMax) {
+                        IteratorRemoveFirst();
+                    }
                 }
             }
         }
@@ -1216,6 +1368,16 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         store.deleteForThread(threadId);
         if (purgeMemories) {
             store.deleteMemoriesForThread(threadId);
+        }
+        if (redis != null) {
+            // 外置缓存：按前缀清该线程全部快照（对齐 RedisSnapshotCache.purge_thread）；
+            // 清理失败由 TTL 兜底过期。
+            try {
+                redis.deletePrefix("snap:" + threadId + "/");
+            } catch (RuntimeException e) {
+                LOG.warn("memory: 快照缓存线程清理失败（TTL 兜底过期）", e);
+            }
+            return;
         }
         synchronized (snapshotLock) {
             snapshots.keySet().removeIf(key -> key.size() == 3 && key.get(2).equals(threadId));

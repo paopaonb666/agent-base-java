@@ -144,6 +144,21 @@ final class LettuceRedisService implements RedisService {
         sync.expire(k(key), ttlSeconds);
     }
 
+    @Override
+    public void incrByFloatWithTtl(String key, double amount, long ttlSeconds) {
+        // 合并投递：关自动 flush → 两条命令排队 → 一次 flushCommands 发送
+        // （单 write，服务端按序执行——原子性由「一次网络投递」保证到
+        // 崩溃窗口无中间态的程度）。
+        commands.setAutoFlushCommands(false);
+        try {
+            sync.incrbyfloat(k(key), amount);
+            sync.expire(k(key), ttlSeconds);
+            commands.flushCommands();
+        } finally {
+            commands.setAutoFlushCommands(true);
+        }
+    }
+
     // ── Pub/Sub ─────────────────────────────────────────────────────
 
     @Override

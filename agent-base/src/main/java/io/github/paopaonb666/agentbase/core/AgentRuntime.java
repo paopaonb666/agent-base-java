@@ -439,7 +439,7 @@ public final class AgentRuntime {
         // 拆分）：基座源码不 import 记忆包；MEMORY_ENABLED=true 而发行包
         // 缺失时 fail-fast 提示安装。
         io.github.paopaonb666.agentbase.core.memory.MemoryPlugins.MemoryPlugin plugin =
-                io.github.paopaonb666.agentbase.core.memory.MemoryPlugins.build(resolved, llm, fastLlm);
+                io.github.paopaonb666.agentbase.core.memory.MemoryPlugins.build(resolved, llm, fastLlm, redis);
         AgentModule.MemoryServicePort memoryService = plugin == null ? null : plugin.service();
         // 会话历史压缩（#328/#330）：开关关/记忆端口缺席 = 不装配、零行为
         // 变化。budget 按主力 runtime 窗口经 resolveInputBudget 同口径推导，

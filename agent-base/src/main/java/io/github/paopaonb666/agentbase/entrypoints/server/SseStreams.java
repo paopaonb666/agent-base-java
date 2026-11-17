@@ -47,6 +47,34 @@ public final class SseStreams {
     public static final int SSE_QUEUE_MAXSIZE = 256;
 
     /**
+     * 线程的 SSE 镜像频道名（ADR-012 Java 对等，对齐 Python {@code
+     * sse_channel}）：键前缀由 {@code RedisService} 统一拼接，频道用
+     * <b>user 侧</b> thread id（与 Python 一致）。
+     */
+    public static String sseChannel(String userThreadId) {
+        return "sse:" + userThreadId;
+    }
+
+    /**
+     * 事件进本地队列（主链路，唯一事实源），并 best-effort 镜像到 Redis
+     * （对应 Python {@code _emit}）：镜像供跨实例订阅（观察端点）；Pub/Sub
+     * 是 at-most-once，发布失败只记日志——镜像丢了不影响本连接的对话流。
+     * {@code bus} 为 null（REDIS_ENABLED=false）时零发布（纯本地路径）。
+     */
+    static void putAndMirror(BlockingQueue<Object> queue, Object event, AtomicBoolean cancelled,
+                             io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
+                             String channel) {
+        putUninterruptibly(queue, event, cancelled);
+        if (bus != null) {
+            try {
+                bus.publish(channel, Events.dataJson(event));
+            } catch (RuntimeException e) {
+                LOG.warn("sse: 事件镜像发布失败（不影响本地流）", e);
+            }
+        }
+    }
+
+    /**
      * 流终止哨兵：ArrayBlockingQueue 不接受 null——null 哨兵会在 put 时抛
      * NPE 且被守护生产者线程静默吞掉，导致消费者永久阻塞在 take()、
      * complete() 永不执行、SSE 连接不关闭（前端状态停在"正在对话"）。
@@ -138,10 +166,24 @@ public final class SseStreams {
     public static SseEmitter open(CompiledGraph graph, java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
                                   java.util.Map<String, Object> extra, RunConfig config, String userThreadId,
                                   Runnable onComplete, Runnable onTerminate, SseEmitter emitter) {
+        return open(graph, messagesInput, extra, config, userThreadId, onComplete, onTerminate,
+                emitter, null);
+    }
+
+    /**
+     * 镜像形态（ADR-012 Java 对等）：{@code bus} 非空时契约事件 best-effort
+     * 双写 Redis 频道 {@code sse:{userThreadId}}（跨实例观察面）；null =
+     * 纯本地路径（与上一形态逐字节一致）。
+     */
+    public static SseEmitter open(CompiledGraph graph, java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
+                                  java.util.Map<String, Object> extra, RunConfig config, String userThreadId,
+                                  Runnable onComplete, Runnable onTerminate, SseEmitter emitter,
+                                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus) {
+        String channel = bus == null ? null : sseChannel(userThreadId);
         BlockingQueue<Object> queue = new ArrayBlockingQueue<>(SSE_QUEUE_MAXSIZE);
         AtomicBoolean cancelled = new AtomicBoolean(false);
         Thread producer = new Thread(() -> produce(queue, graph, messagesInput, extra, config,
-                userThreadId, onComplete, onTerminate, cancelled), "sse-producer");
+                userThreadId, onComplete, onTerminate, cancelled, bus, channel), "sse-producer");
         producer.setDaemon(true);
         Thread heartbeat = new Thread(() -> heartbeat(queue, cancelled), "sse-heartbeat");
         heartbeat.setDaemon(true);
@@ -170,7 +212,9 @@ public final class SseStreams {
                                 java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
                                 java.util.Map<String, Object> extra, RunConfig config,
                                 String userThreadId, Runnable onComplete, Runnable onTerminate,
-                                AtomicBoolean cancelled) {
+                                AtomicBoolean cancelled,
+                                io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
+                                String channel) {
         // 记忆作用域（M6e）：图节点与记忆工具在本线程运行，据此拿到
         // user/thread（工具线程经 MDC 转发继承）。
         MemoryScope.set(config.userId(), config.threadId());
@@ -194,7 +238,7 @@ public final class SseStreams {
                     if (event instanceof Events.SourcesEvent sources) {
                         sourceRegistry.addAll(sources.sources());
                     }
-                    putUninterruptibly(queue, event, cancelled);
+                    putAndMirror(queue, event, cancelled, bus, channel);
                 }
 
                 @Override
@@ -224,35 +268,35 @@ public final class SseStreams {
                 List<Events.Source> cited = Citations.resolve(
                         lastReplyText(outcome.state()), Citations.dedup(sourceRegistry));
                 if (!cited.isEmpty()) {
-                    putUninterruptibly(queue, new Events.SourcesEvent(cited), cancelled);
+                    putAndMirror(queue, new Events.SourcesEvent(cited), cancelled, bus, channel);
                 }
-                putUninterruptibly(queue, new Events.DoneEvent(userThreadId, termination), cancelled);
+                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, bus, channel);
                 if (onComplete != null) {
                     // 独立任务：随后的哨兵与 finally 取消都不影响它跑完。
                     Background.spawn(onComplete, "memory-capture");
                 }
             } else if (termination == Events.RunTermination.CANCELLED) {
                 // 断连经 sink 取消传播：连接已死，仍补发标注（#9）——尽力入队。
-                putBestEffort(queue, new Events.DoneEvent(userThreadId, termination), cancelled);
+                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, bus, channel);
             } else {
                 // 失败终态：ErrorEvent（既有形状不动）+ done 补 termination
                 // （#9）——前端不再从 error 文本反推结束原因。
                 LOG.error("sse: stream failed", outcome.error());
-                putUninterruptibly(queue, new Events.ErrorEvent(safeErrorText(outcome.error()),
-                        errorCodeOf(outcome.error())), cancelled);
-                putUninterruptibly(queue, new Events.DoneEvent(userThreadId, termination), cancelled);
+                putAndMirror(queue, new Events.ErrorEvent(safeErrorText(outcome.error()),
+                        errorCodeOf(outcome.error())), cancelled, bus, channel);
+                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, bus, channel);
             }
         } catch (java.util.concurrent.CancellationException e) {
             // 客户端断开（入队被打断）：补发取消标注（#9），入不进队列就放弃。
             Thread.interrupted(); // 同上：终态投递前清过期中断标志
-            putBestEffort(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.CANCELLED), cancelled);
+            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.CANCELLED), cancelled, bus, channel);
         } catch (Exception exc) {
             // 图层之后的失败（引用解析/入队等）：归 INTERNAL_ERROR（#9）。
             LOG.error("sse: stream failed", exc);
             Thread.interrupted(); // 同上：终态投递前清过期中断标志
-            putUninterruptibly(queue, new Events.ErrorEvent(safeErrorText(exc),
-                    ErrorCode.INTERNAL_ERROR.wire()), cancelled);
-            putUninterruptibly(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled);
+            putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
+                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, bus, channel);
+            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, bus, channel);
         } finally {
             // 终态钩子（#79 并发闸门退出）最先执行：保证后续 put 抛异常时
             // 配对释放不丢（finally 里后续语句会被新异常跳过）。

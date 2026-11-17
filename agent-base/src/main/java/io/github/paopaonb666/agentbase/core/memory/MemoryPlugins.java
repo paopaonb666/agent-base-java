@@ -46,6 +46,18 @@ public final class MemoryPlugins {
         MemoryPlugin build(Settings settings, ModelRuntime llm, AgentModule.ChatInvokerPort fastLlm);
 
         /**
+         * ADR-012 契约扩展（对应 Python 0.2 的 {@code build(*, …, redis=None)}
+         * 形参）：{@code redis} 非空时捕获锁与注入快照缓存外置共享。default
+         * 忽略 redis 并委托三参形态——0.1 老插件零改动兼容（Python 用
+         * {@code inspect.signature} 判断，Java 用 default 方法，同语义）。
+         */
+        default MemoryPlugin build(Settings settings, ModelRuntime llm,
+                AgentModule.ChatInvokerPort fastLlm,
+                io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
+            return build(settings, llm, fastLlm);
+        }
+
+        /**
          * 记忆管理 API 的控制器类清单（对应 Python entry point
          * {@code routes}）：由服务入口经 Spring 注册。返回带
          * {@code @RestController} 注解的类（构造器注入
@@ -63,6 +75,13 @@ public final class MemoryPlugins {
 
     /** 装配记忆服务；未启用返回 null，启用但实现缺失抛 {@link MemoryPluginError}。 */
     public static MemoryPlugin build(Settings settings, ModelRuntime llm, AgentModule.ChatInvokerPort fastLlm) {
+        return build(settings, llm, fastLlm, null);
+    }
+
+    /** 同上（ADR-012 契约扩展）：redis 透传给插件（捕获锁/快照缓存外置）。 */
+    public static MemoryPlugin build(Settings settings, ModelRuntime llm,
+            AgentModule.ChatInvokerPort fastLlm,
+            io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         if (!settings.memory.enabled) {
             return null;
         }
@@ -70,7 +89,7 @@ public final class MemoryPlugins {
         if (provider == null) {
             throw missing();
         }
-        MemoryPlugin plugin = provider.build(settings, llm, fastLlm);
+        MemoryPlugin plugin = provider.build(settings, llm, fastLlm, redis);
         if (plugin == null) {
             throw new MemoryPluginError("memory plugin provider returned no MemoryPlugin");
         }

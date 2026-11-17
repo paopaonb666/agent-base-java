@@ -63,6 +63,14 @@ public interface RedisService extends AutoCloseable {
     /** {@code EXPIRE}：刷新键 TTL。 */
     void expire(String key, long ttlSeconds);
 
+    /**
+     * {@code INCRBYFLOAT + EXPIRE} 合并投递（单次 pipeline write）：成本
+     * 计数器的日/月键累加原语。两命令合并成一次网络投递——计数路径崩溃
+     * 窗口不会留下「累加了但无 TTL」的永生键（Python 侧分两条调用的
+     * 非原子窗口在 Java 侧实现直接规避）。
+     */
+    void incrByFloatWithTtl(String key, double amount, long ttlSeconds);
+
     // ── Pub/Sub ─────────────────────────────────────────────────────
 
     /**
