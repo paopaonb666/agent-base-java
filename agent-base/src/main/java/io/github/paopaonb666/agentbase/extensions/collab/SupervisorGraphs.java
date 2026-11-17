@@ -158,6 +158,14 @@ public final class SupervisorGraphs {
                     List<ChatMessage> results = new ArrayList<>();
                     // handoff 按非只读语义串行执行（#337：callAll 对池外工具
                     // 同样串行；预算判定要求按序，直接内联）。
+                    // 已知取舍（审查 P1-5 登记，对齐 ExecuteNode round-0 重跑
+                    // 的先例）：中途某次 runHandoff 抛 Pause 时节点 update 未
+                    // apply 就被暂停落盘——resume 从 handoffs 重入会从 for 循
+                    // 环头再来，暂停前已成功完成的 handoff 子图完整重放（LLM
+                    // 成本、工具副作用、记忆写入重复），HANDOFF_COUNT 从快照
+                    // 旧值继续累加可提前误判预算耗尽。按 request.id 记录已完
+                    // 成 handoff 需要节点中途持久化的能力（当前节点模型的
+                    // update 是整批 apply/丢弃），登记后另行评估。
                     boolean budgetExhausted = false;
                     int executed = 0;
                     for (ToolExecutionRequest request : last.toolExecutionRequests()) {
@@ -294,7 +302,16 @@ public final class SupervisorGraphs {
                     + "' produced no answer";
         }
         String text = ContextEngine.contentText(reply);
-        return text == null ? "" : text;
+        if (text == null || text.isBlank()) {
+            // 审查 P1-7：9a861cf 只堵了 reply==null——最后一条 AiMessage
+            // 存在但 text 为空/纯 tool_calls（半截轮、provider 空回复）时
+            // 仍返回 ""，上游 ToolExecutionResultMessage.from(..., "") 再次
+            // 触发 langchain4j ensureNotBlank 崩整流（原始故障形态复发）。
+            // 空文本一并落自愈分支。
+            return "tool execution failed: handoff to '" + target
+                    + "' produced an empty answer";
+        }
+        return text;
     }
 
     /** 最后一条 AiMessage（不存在返回 null）。 */

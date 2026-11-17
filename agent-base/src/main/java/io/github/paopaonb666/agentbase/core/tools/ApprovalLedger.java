@@ -36,7 +36,18 @@ public final class ApprovalLedger {
     }
 
     private static final ConcurrentHashMap<String, Decision> LEDGER = new ConcurrentHashMap<>();
-    /** 副索引：threadId|toolName → 最近决定（R3-D2 byTool 回退查询）。 */
+    /**
+     * 副索引：threadId|toolName → 最近决定（R3-D2 byTool 回退查询）；派生
+     * 作用域键 {@code parent|module|toolName}（R3-D3 配套 + 审查 P1-3 修复
+     * ——回退键带模块维度后，父线程 A 子代理的批准不再放行父线程 B 子
+     * 代理的同名工具）。
+     *
+     * <p><b>已知取舍（登记，审查 P1-2）</b>：APPROVED 决定落在 byTool 后
+     * 不在消费点清除——TTL 窗口内同线程（或派生作用域）同名工具的后续
+     * 调用全部免审（参数不限）。「逐调用审批」实际退化为「工具名级 TTL
+     * 白名单」；这是两段式审批延续（execute 重跑再生 call_id 不再拦）的
+     * 直接代价，收缩需改为按调用参数指纹匹配，登记后另行评估。
+     */
     private static final ConcurrentHashMap<String, Decision> BY_TOOL = new ConcurrentHashMap<>();
 
     private ApprovalLedger() {
@@ -65,6 +76,23 @@ public final class ApprovalLedger {
         }
     }
 
+    /**
+     * 记录审批决定并同步 byTool 副索引的<b>派生作用域键</b>（审查 P1-3）：
+     * {@code moduleScope} 非空时额外写 {@code parent|module|toolName}——
+     * 审批端点从 pause marker 的 {@code handoff_target=<module>} 解析出
+     * 子代理模块后调用；子代理派生线程（{@code parent@module}）的 byTool
+     * 回退凭此延续决定，且只延续到<b>同一模块</b>的同名工具。
+     */
+    public static void recordWithToolScope(String threadId, String callId, String toolName,
+                                           boolean approved, String moduleScope) {
+        recordWithTool(threadId, callId, toolName, approved);
+        if (toolName != null && !toolName.isEmpty()
+                && moduleScope != null && !moduleScope.isEmpty()) {
+            BY_TOOL.put(toolKey(threadId + "@" + moduleScope, toolName),
+                    new Decision(approved, System.currentTimeMillis()));
+        }
+    }
+
     /** 测试注记形态：显式决定时刻（超时路径的确定性验证）。 */
     public static void recordAt(String threadId, String callId, boolean approved,
                                 long decidedAtMillis) {
@@ -85,6 +113,10 @@ public final class ApprovalLedger {
      * 判定方用 false：同一门判定里 pauseReason 先问、hintText 后问，判定
      * 阶段若把过期记录提前清掉，回喂文本只能落到 ABSENT 分支（GUI 验收
      * 二轮 D6：「缺少审批决定」冒充「审批已超时」，模型收到错误归因）。
+     *
+     * <p>过期清除用<b>条件删除</b>（审查 P2-9）：读-判-删三步非原子——
+     * 并发窗口里别处刚 record 的新决定会被无条件的 {@code remove(key)}
+     * 误删；{@code remove(key, decision)} 只删本次读到的旧值。
      */
     public static Status status(String threadId, String callId, long ttlSeconds,
                                 boolean consumeExpired) {
@@ -95,7 +127,7 @@ public final class ApprovalLedger {
         if (ttlSeconds > 0
                 && System.currentTimeMillis() - decision.decidedAtMillis() > ttlSeconds * 1000L) {
             if (consumeExpired) {
-                LEDGER.remove(key(threadId, callId));
+                LEDGER.remove(key(threadId, callId), decision);
             }
             return Status.EXPIRED;
         }
@@ -105,18 +137,26 @@ public final class ApprovalLedger {
     /**
      * byTool 回退查询（R3-D2）：同线程+同工具名的最近决定。call_id 精确
      * 查询 ABSENT 时由门判定调用——execute 子任务重跑重新生成的调用凭此
-     * 延续既有决定。{@code threadId} 为派生命名空间（含 {@code @}）时同
-     * 步回退父线程查询（父审批端点落账在父线程键下）。
+     * 延续既有决定。{@code threadId} 为派生命名空间（含 {@code @}）时回退
+     * <b>模块作用域</b>父键 {@code parent|module|toolName}（审查 P1-3：此
+     * 前回退父线程无模块维度——父线程下其他子代理的同名工具会命中本作
+     * 用域的批准，未经审批直接执行）；直接派生键自身（{@code parent@module}）
+     * 命中的记录由 {@link #recordWithToolScope} 落账，无需再回退。
      */
     public static Status decisionForTool(String threadId, String toolName, long ttlSeconds,
                                          boolean consume) {
         if (toolName == null || toolName.isEmpty()) {
             return Status.ABSENT;
         }
-        Decision decision = BY_TOOL.get(toolKey(threadId, toolName));
+        String matchedKey = toolKey(threadId, toolName);
+        Decision decision = BY_TOOL.get(matchedKey);
         if (decision == null && threadId.contains("@")) {
             String base = threadId.substring(0, threadId.indexOf('@'));
-            decision = BY_TOOL.get(toolKey(base, toolName));
+            String module = threadId.substring(threadId.indexOf('@') + 1);
+            if (!module.isEmpty()) {
+                matchedKey = toolKey(base + "@" + module, toolName);
+                decision = BY_TOOL.get(matchedKey);
+            }
         }
         if (decision == null) {
             return Status.ABSENT;
@@ -124,7 +164,7 @@ public final class ApprovalLedger {
         if (ttlSeconds > 0
                 && System.currentTimeMillis() - decision.decidedAtMillis() > ttlSeconds * 1000L) {
             if (consume) {
-                BY_TOOL.remove(toolKey(threadId, toolName));
+                BY_TOOL.remove(matchedKey, decision);
             }
             return Status.EXPIRED;
         }

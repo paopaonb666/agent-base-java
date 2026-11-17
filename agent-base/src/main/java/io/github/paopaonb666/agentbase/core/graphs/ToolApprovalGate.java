@@ -71,6 +71,14 @@ public final class ToolApprovalGate {
             if (!isDangerous(request, dangerous)) {
                 continue;
             }
+            // 无 id 的调用不进待审批清单（审查 P2-11）：call_id 是审批端点
+            // 的路由段——空 id 永远无法被精确审批，进清单只会把整批拖进
+            // 「等一个等不来的决定」死锁。不暂停时执行路径到 hintText 的
+            // ABSENT 防御分支 → 结构化拒绝 ToolMessage（不执行、不崩、不
+            // 死锁）；有其余待决调用时仍整批暂停，无 id 调用随批轮空。
+            if (request.id() == null || request.id().isBlank()) {
+                continue;
+            }
             // 判定不消费（D6）：EXPIRED 记录留待同一次门判定里 hintText
             // 消费——否则回喂文本落到 ABSENT 分支（「缺少审批决定」冒充
             // 「审批已超时」，模型收到错误归因）。
@@ -120,8 +128,14 @@ public final class ToolApprovalGate {
     /**
      * 决定分桶（在 {@link #pauseReason} 通过后逐请求调用）：APPROVED →
      * null（照常执行）；REJECTED → 拒绝提示；EXPIRED → 超时提示——两种
-     * 提示都清账本并回喂（循环拦截槽位同型：配对完整、协议安全）。回退查
-     * 询与判定同口径（byTool），决定消费照旧精确清 call_id 键。
+     * 提示都清账本并回喂（循环拦截槽位同型：配对完整、协议安全）。
+     *
+     * <p>消费清理（审查 P1-2）：REJECTED/EXPIRED 经 {@code clearWithTool}
+     * 同步清 byTool 副索引——决定经 byTool 回退延续时主键本无记录，只清
+     * 主键清了个寂寞，BY_TOOL 键残留会让同线程后续<b>任何</b>同名调用
+     * （参数已调整过的）继续被拒/报超时（拒绝粘滞、过期自愈断裂）。
+     * APPROVED 不在此清（执行路径继续按 byTool 延续既有批准——两段式
+     * 审批语义；工具名级 TTL 免审的取舍登记在 {@link ApprovalLedger}）。
      */
     public static String hintText(ToolExecutionRequest request, Set<String> dangerous,
                                   String threadId, long ttlSeconds) {
@@ -135,12 +149,12 @@ public final class ToolApprovalGate {
                 return null;
             }
             case REJECTED -> {
-                ApprovalLedger.clear(threadId, callId);
+                ApprovalLedger.clearWithTool(threadId, callId, request.name());
                 return "该工具调用（%s）已被用户拒绝，未执行。请调整方案后继续，"
                         .formatted(request.name()) + "不要重复发起相同调用。";
             }
             case EXPIRED -> {
-                ApprovalLedger.clear(threadId, callId);
+                ApprovalLedger.clearWithTool(threadId, callId, request.name());
                 return "该工具调用（%s）的审批已超时（未在有效期内收到决定），"
                         .formatted(request.name()) + "未执行。请调整方案后继续。";
             }

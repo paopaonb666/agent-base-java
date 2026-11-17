@@ -259,6 +259,22 @@ public class AgentsRoutes {
                     + "），请等待当前轮完成或稍后重试");
         }
         RunConfig config = new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit);
+        // 暂停线程防重入（审查 P1-6）：带 pending_approval marker 且无更新
+        // run 记录（last==null 跨重启 / last=paused）的线程直接发新消息，
+        // 图从 entry 重入会在别处再次暂停、消息序列错位（[旧 assistant
+        // (tool_calls), user 新消息]）——approve 旧 call_id 后 resume 从
+        // tools 执行旧悬挂调用，新 ToolMessage 追加在 user 之后触发
+        // provider 400（insufficient tool messages）死链。409 指路 resume；
+        // last 为非 paused 终态时 marker 是残留（残迹抑制语义），放行。
+        RunRegistry.LastRun lastRun = RunRegistry.lastRun(fullThreadId);
+        if (lastRun == null || "paused".equals(lastRun.termination())) {
+            GraphState probeState = graph.getState(config);
+            if (probeState != null && probeState.extra().get("pending_approval") != null) {
+                throw new HttpError(409, ErrorCode.THREAD_BUSY,
+                        "线程有等待审批的暂停运行：请先调用 /approvals/{call_id} 完成审批，"
+                                + "再经 /resume 续跑（暂停线程不能直接发新消息）");
+            }
+        }
         // 跨轮 plan 延续（#66）：continue_plan=true 载入快照，planner 从
         // cursor 直接续跑（plan 节点检测到已注入 tasks 即跳过重拆）。
         Map<String, Object> planSeed = planContinuationSeed(runtime, body, usePlan, fullThreadId);
@@ -803,6 +819,12 @@ public class AgentsRoutes {
         if (!knownModule(module)) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "unknown module '" + module + "'");
         }
+        // 属主校验（P0-1 修复，approve/resume 同批）：lastRun 是进程内存、
+        // 重启即清空，last==null 的信任路径此前只验快照 marker、没接属主
+        // 校验——重启后任何已认证用户知道 thread_id 就能 resume 他人线程。
+        // 持久权威（thread_index 属主）与其他四个端点同款接入；last 存在时
+        // 的 userId 比对保留（双保险）。
+        threadOwnerOr404(module, threadId, userId);
         String fullThreadId = new ThreadId(module, threadId).toString();
         RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
         // lastRun 缺失不拒绝（R3-D2 跨重启修正，与 approve 同语义）：进程
@@ -829,9 +851,32 @@ public class AgentsRoutes {
         if (snapshot != null
                 && snapshot.extra().get("pending_approval") instanceof Map<?, ?> pending) {
             entryOverride = String.valueOf(pending.get("resume_node"));
+            // resume_node 损坏（marker 缺键）→ String.valueOf(null)="null"，
+            // 运行期才会「未知节点 'null'」——掩蔽层提前 404（P2-8 附注）。
+            if (entryOverride == null || entryOverride.isBlank() || "null".equals(entryOverride)) {
+                throw new HttpError(404, ErrorCode.NOT_FOUND,
+                        "thread 不存在或没有可恢复的运行");
+            }
             if (pending.get("graph") instanceof String graphName
-                    && runtime.modules().containsKey(graphName)) {
-                graph = graphOr404(graphName);
+                    && !graphName.isBlank() && !"null".equals(graphName)) {
+                if (runtime.modules().containsKey(graphName)) {
+                    graph = graphOr404(graphName);
+                } else {
+                    // marker.graph 指向不存在/已禁用的模块（重启后配置收缩）：
+                    // 显式 404 指路而不是静默回退请求模块图——同名节点（如
+                    // tools）会错图执行、无同名节点裸 ISE（审查 P2-8）。
+                    throw new HttpError(404, ErrorCode.NOT_FOUND,
+                            "来源模块 '%s' 已禁用：恢复 AGENT_MODULES 后再试".formatted(graphName));
+                }
+            } else if ("execute".equals(entryOverride)) {
+                // 存量快照兜底（审查 P2-8，5c3c6a1 之前的暂停快照无 graph
+                // 键）：auto 分流的计划暂停快照落在请求模块命名空间、
+                // resume_node=execute 只在 planner 图上有定义——按节点名
+                // 白名单路由 planner，否则请求模块图拒绝 execute 节点
+                //（ISE，提交自述要修的「批准即崩」对存量数据未修复）。
+                if (runtime.modules().containsKey("planner")) {
+                    graph = graphOr404("planner");
+                }
             }
         } else if (last == null) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有可恢复的运行");
@@ -875,6 +920,13 @@ public class AgentsRoutes {
         if (!knownModule(module)) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "unknown module '" + module + "'");
         }
+        // 属主校验（P0-1 修复）：lastRun 是进程内存、重启即清空——last==null
+        // 的信任路径此前只验快照 marker 存在性、没接属主校验，重启后任何
+        // 已认证用户知道 thread_id 就能对他人线程的待审批 call_id 落
+        // approve/reject（写越权，直接决定属主 resume 后危险工具是否执行）。
+        // 持久权威（thread_index 属主）与其他四个端点同款接入；call_id 校验
+        // 是掩蔽层不是鉴权层。
+        threadOwnerOr404(module, threadId, userId);
         Object decisionRaw = body == null ? null : body.get("decision");
         if (!"approve".equals(decisionRaw) && !"reject".equals(decisionRaw)) {
             throw new HttpError(422, ErrorCode.VALIDATION, "decision 必须是 approve|reject");
@@ -887,7 +939,7 @@ public class AgentsRoutes {
         // 仍有掩蔽语义（有更新 run 记录说明 marker 是残留）。
         final boolean hasPausedRun;
         if (last == null) {
-            hasPausedRun = true; // 信任快照（下方 call_id/marker 校验兜底掩蔽）
+            hasPausedRun = true; // 信任快照（属主已校验；下方 call_id/marker 校验兜底掩蔽）
         } else if (!userId.equals(last.userId())) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有待审批的运行");
         } else {
@@ -895,6 +947,14 @@ public class AgentsRoutes {
         }
         if (!hasPausedRun) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有待审批的运行");
+        }
+        // 与在途 resume 互斥（审查 P2-10）：上一轮 paused 后 resume 在途
+        // （recordLastRun 在 run 结束才登记）→ last 仍是 paused → 此前的
+        // approve 会放行落账，迟到决定经 byTool 延续到下一轮无辜调用。
+        // busy 探针与 resume 端点同口径（409 + Retry-After）。
+        if (graphOr404(module).isThreadBusy(fullThreadId)) {
+            throw new HttpError(409, ErrorCode.THREAD_BUSY,
+                    "线程忙：该 thread 已有进行中的对话，审批决定请等当前轮完成");
         }
         CompiledGraph graph = graphOr404(module);
         GraphState snapshot = graph.getState(new RunConfig(fullThreadId, userId,
@@ -912,7 +972,7 @@ public class AgentsRoutes {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有待审批的运行");
         }
         boolean planPending = pendingRaw instanceof Map<?, ?> pending
-                && "plan".equals(String.valueOf(pending.get("detail")));
+                && isPlanPauseDetail(String.valueOf(pending.get("detail")));
         if ("plan".equals(callId)) {
             known = planPending;
         } else if (snapshot != null && !snapshot.messages().isEmpty()) {
@@ -945,9 +1005,26 @@ public class AgentsRoutes {
         }
         // R3-D2：落账带工具名（byTool 副索引）——execute 子任务重跑重新生
         // 成 provider call_id 时，门判定按工具名延续本决定，批准/拒绝一次
-        // 即生效（不产生二段式审批）。
+        // 即生效（不产生二段式审批）。marker.detail 携带 handoff_target
+        // （supervisor 子代理暂停透传，R3-D3）时同步落模块作用域键
+        // parent|module|tool（审查 P1-3）：子代理派生线程（parent@module）
+        // 的 byTool 回退凭此延续决定，且只延续到同一模块的同名工具——
+        // 父线程下其他子代理的同名工具不再命中本批准（无模块维度时，
+        // writer 子代理首跑同名危险工具会未经审批直接执行）。
+        String moduleScope = null;
+        if (pendingRaw instanceof Map<?, ?> pending) {
+            String detail = String.valueOf(pending.get("detail"));
+            if (detail.startsWith("handoff_target=") && detail.contains(";")) {
+                moduleScope = detail.substring("handoff_target=".length(), detail.indexOf(';'));
+            }
+        }
         io.github.paopaonb666.agentbase.core.tools.ApprovalLedger.recordWithTool(
                 fullThreadId, callId, knownToolName, "approve".equals(decisionRaw));
+        if (moduleScope != null) {
+            io.github.paopaonb666.agentbase.core.tools.ApprovalLedger.recordWithToolScope(
+                    fullThreadId, callId, knownToolName, "approve".equals(decisionRaw),
+                    moduleScope);
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("thread_id", threadId);
         out.put("call_id", callId);
@@ -1058,10 +1135,10 @@ public class AgentsRoutes {
         out.put("cursor", numberOr(stored.get("cursor"), 0));
         out.put("replans", numberOr(stored.get("replans"), 0));
         out.put("pending_approval", marker != null
-                && "plan".equals(String.valueOf(marker.get("detail"))));
+                && isPlanPauseDetail(String.valueOf(marker.get("detail"))));
         if (marker != null) {
             String detail = String.valueOf(marker.get("detail"));
-            if ("plan".equals(detail)) {
+            if (isPlanPauseDetail(detail)) {
                 out.put("pending_kind", "plan");
             } else if (detail.startsWith("pending_calls=")
                     // R3-D3 透传形态：runHandoff 给子代理暂停加 handoff_target
@@ -1078,16 +1155,20 @@ public class AgentsRoutes {
     }
 
     /**
-     * 计划审批待决信号（GUI 验收缺陷 9 的 backend 半边）：lastRun 终态为
-     * paused 且快照 marker 的 detail=plan → true。工具门暂停（detail=
-     * pending_calls=…）不报——前端从历史悬挂 tool_calls 识别。additive 键
-     * （缺省 false，旧客户端忽略）；pending_approval marker 在快照 extras，
-     * 历史消息不可见，此端点是前端恢复暂停线程时唯一的权威来源。
+     * 计划暂停 detail 判定（审查 P1-4）：原生形态 {@code plan}（PlanNode
+     * 暂停）之外还有 supervisor handoff→planner 的透传形态——runHandoff
+     * 给子代理 marker 加 {@code handoff_target=planner;} 前缀，detail 变
+     * 成 {@code handoff_target=planner;plan}。此前 approve 的 planPending
+     * 与本端点的 pending_kind 都只认 {@code equals("plan")}——透传形态
+     * 三路死锁（approve 404 / planView 无信号 / resume 无法驱动计划）。
      */
-    private boolean planPendingApproval(String fullThreadId, String userId) {
-        Map<?, ?> marker = pendingMarker(null, fullThreadId, userId);
-        return marker != null && "plan".equals(String.valueOf(marker.get("detail")));
+    static boolean isPlanPauseDetail(String detail) {
+        return "plan".equals(detail) || detail.endsWith(";plan");
     }
+
+    // planPendingApproval（GUI 验收缺陷 9 的旧布尔半边）已删除（审查 P3
+    // 死代码）：语义被 planView 的 pending_kind/pending_approval additive
+    // 键完整取代，无调用点。
 
     /**
      * 暂停线程的 pending_approval 标记（R3-D2）：null=无暂停/非属主。此前
@@ -1172,6 +1253,13 @@ public class AgentsRoutes {
         }
         String fullThreadId = new ThreadId(module, threadId).toString();
         runtime.checkpointer().deleteThread(fullThreadId);
+        // supervisor 派生键快照级联（审查 P2-12）：子线程快照落在
+        // <父线程>@<module> 命名空间——删父线程不级联会留 sqlite 孤儿，
+        // 同 id 重建线程时 runHandoff 的先删后跑会自愈，期间是存储垃圾。
+        // 逐模块枚举派生键删除（有界：AGENT_MODULES 清单大小）。
+        for (String moduleName : runtime.modules().keySet()) {
+            runtime.checkpointer().deleteThread(fullThreadId + "@" + moduleName);
+        }
         if (runtime.fileStore() != null) {
             runtime.fileStore().deleteForThread(fullThreadId);
         }

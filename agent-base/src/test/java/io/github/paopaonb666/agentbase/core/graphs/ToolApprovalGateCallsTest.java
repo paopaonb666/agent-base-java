@@ -71,16 +71,88 @@ class ToolApprovalGateCallsTest {
     }
 
     @Test
-    void derivedNamespaceFallsBackToParentThreadDecision() {
-        // R3-D3 配套：supervisor 子线程（<父>@<模块>）内的同名调用回退父
-        // 线程 byTool 决定——父审批端点落账在父线程键下，一次批准放行子代理。
-        ApprovalLedger.recordWithTool("sup:parent", "c1", "current_time", true);
+    void derivedNamespaceContinuesDecisionViaModuleScope() {
+        // R3-D3 + 审查 P1-3：父审批端点从 handoff_target 解析出模块后落
+        // 模块作用域键（parent@module|tool）——子代理派生线程
+        // （parent@module）的 byTool 回退命中它，一次批准放行子代理。
+        ApprovalLedger.recordWithToolScope("sup:parent", "c1", "current_time", true, "chat");
         try {
             assertNull(ToolApprovalGate.pauseReason(
                     List.of(call("regen-child", "current_time")),
                     DANGEROUS, "sup:parent@chat", 600));
         } finally {
             ApprovalLedger.clearWithTool("sup:parent", "c1", "current_time");
+            ApprovalLedger.clearWithTool("sup:parent@chat", "regen-child", "current_time");
         }
+    }
+
+    @Test
+    void derivedNamespaceScopeDoesNotLeakAcrossModules() {
+        // 审查 P1-3 回归锁：chat 子代理的批准不得放行 writer 子代理的同名
+        // 危险工具——旧的无模块维度回退（parent|tool）会让 writer 首跑同名
+        // 工具时命中 chat 的批准，未经审批直接执行。
+        ApprovalLedger.recordWithToolScope("sup:p", "c1", "current_time", true, "chat");
+        try {
+            assertNotNull(ToolApprovalGate.pauseReason(
+                    List.of(call("w1", "current_time")), DANGEROUS, "sup:p@writer", 600),
+                    "writer 子代理的同名工具必须重新进审批（作用域隔离）");
+        } finally {
+            ApprovalLedger.clearWithTool("sup:p", "c1", "current_time");
+            ApprovalLedger.clearWithTool("sup:p@chat", "c1", "current_time");
+        }
+    }
+
+    @Test
+    void rejectedByToolDecisionIsConsumedNotSticky() {
+        // 审查 P1-2 回归锁：拒绝决定经 byTool 延续被消费后，BY_TOOL 键必须
+        // 清掉——否则同线程后续任何同名调用（参数已调整过的）继续被拒到
+        // TTL/重启（拒绝粘滞：提示文本让模型「调整方案」，实际永久拒绝）。
+        ApprovalLedger.recordWithTool("sticky", "c1", "current_time", false);
+        try {
+            String first = ToolApprovalGate.hintText(
+                    call("x1", "current_time"), DANGEROUS, "sticky", 600);
+            assertTrue(first.contains("已被用户拒绝"), first);
+            assertNotNull(ToolApprovalGate.pauseReason(
+                    List.of(call("x2", "current_time")), DANGEROUS, "sticky", 600),
+                    "决定已消费：调整参数后的新调用重新进审批，不再粘滞拒绝");
+        } finally {
+            ApprovalLedger.clear("sticky", "c1");
+            ApprovalLedger.clearWithTool("sticky", "x1", "current_time");
+        }
+    }
+
+    @Test
+    void expiredByToolDecisionIsConsumedAndSelfHeals() throws Exception {
+        // 审查 P1-2 EXPIRED 分支回归锁：decisionForTool 恒 consume=false 的
+        // 旧实现让 BY_TOOL 过期条目永远清不掉（该线程该工具每轮都回
+        // 「审批已超时」直到重启）。消费后重新进审批。
+        ApprovalLedger.recordWithTool("expT", "c1", "current_time", true);
+        try {
+            Thread.sleep(1100);
+            String hint = ToolApprovalGate.hintText(
+                    call("y1", "current_time"), DANGEROUS, "expT", 1);
+            assertTrue(hint.contains("审批已超时"), hint);
+            assertNotNull(ToolApprovalGate.pauseReason(
+                    List.of(call("y2", "current_time")), DANGEROUS, "expT", 1),
+                    "过期决定已消费：后续调用重新进审批（自愈）");
+        } finally {
+            ApprovalLedger.clear("expT", "c1");
+            ApprovalLedger.clearWithTool("expT", "y1", "current_time");
+        }
+    }
+
+    @Test
+    void blankIdCallsSkipThePauseInsteadOfDeadlockingIt() {
+        // 审查 P2-11 回归锁：call_id 为空的危险调用不进待审批清单——
+        // 审批端点以 call_id 为路由段，空 id 永远无法被审批，进清单只会把
+        // 整批拖进「等一个等不来的决定」死锁；执行路径到 hintText 的
+        // ABSENT 防御分支结构化拒绝。
+        ToolExecutionRequest noId = ToolExecutionRequest.builder()
+                .id("").name("current_time").arguments("{}").build();
+        assertNull(ToolApprovalGate.evaluate(List.of(noId), DANGEROUS, "blankid", 600),
+                "空 id 调用不暂停（否则首次审批即死路）");
+        String hint = ToolApprovalGate.hintText(noId, DANGEROUS, "blankid", 600);
+        assertNotNull(hint, "执行路径的 ABSENT 防御分支给出结构化拒绝");
+        assertTrue(hint.contains("缺少审批决定"), hint);
     }
 }
