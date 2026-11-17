@@ -58,6 +58,13 @@
       <groupId>com.zaxxer</groupId>
       <artifactId>HikariCP</artifactId>
     </dependency>
+    <!-- Redis 治理状态外置（ADR-012 Java 对等移植）：Lettuce 同步客户端。
+         版本随 spring-boot-dependencies BOM（Boot 3.3 → lettuce 6.3.x）。
+         REDIS_ENABLED=false 时不建立任何连接（惰性装配），依赖仍随包。 -->
+    <dependency>
+      <groupId>io.lettuce</groupId>
+      <artifactId>lettuce-core</artifactId>
+    </dependency>
     <!-- 测试。 -->
     <dependency>
       <groupId>org.junit.jupiter</groupId>

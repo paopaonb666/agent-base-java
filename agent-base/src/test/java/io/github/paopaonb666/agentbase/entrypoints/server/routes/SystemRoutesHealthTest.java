@@ -379,4 +379,36 @@ class SystemRoutesHealthTest {
         field.set(runtime, assembly);
         return runtime;
     }
+
+    @Test
+    void redisComponentAppearsOnlyWhenAssembledAndDegradesOnError() throws Exception {
+        Settings s = Settings.load(java.util.Map.of("ENV", "development"), null);
+        var healthyCp = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
+        Mockito.when(healthyCp.healthy()).thenReturn(true);
+        // REDIS_ENABLED=false（默认装配路径不走 build）→ 组件缺席，与 memory
+        // 可选先例同构；status 不因缺席变 degraded。
+        AgentRuntime noRedis = buildRuntime(s, healthyCp, null);
+        Map<String, Object> absent = healthOf(noRedis, null);
+        assertFalse(components(absent).containsKey("redis"));
+        assertEquals("ok", absent.get("status"));
+        // 装配了 Redis：ping 通 → ok；ping 挂 → error 且整体 degraded。
+        var fake = new io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService();
+        Map<String, Object> ok = healthOf(withRedis(buildRuntime(s, healthyCp, null), fake), null);
+        assertEquals("ok", components(ok).get("redis"));
+        assertEquals("ok", ok.get("status"));
+        fake.failPing = true;
+        Map<String, Object> err = healthOf(withRedis(buildRuntime(s, healthyCp, null), fake), null);
+        assertEquals("error", components(err).get("redis"));
+        assertEquals("degraded", err.get("status"));
+    }
+
+    /** 反射注入 Redis 治理状态句柄（与 withMcpHealth 同款注入模式）。 */
+    private static AgentRuntime withRedis(AgentRuntime runtime,
+                                          io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis)
+            throws Exception {
+        var field = AgentRuntime.class.getDeclaredField("redis");
+        field.setAccessible(true);
+        field.set(runtime, redis);
+        return runtime;
+    }
 }

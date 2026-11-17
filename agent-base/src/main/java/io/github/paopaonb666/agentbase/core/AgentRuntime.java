@@ -63,6 +63,12 @@ public final class AgentRuntime {
     private final CompactionService compaction;
     /** MCP 装配句柄（#29 健康可见）：null 或空 servers = MCP 未启用。 */
     private final io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly;
+    /**
+     * Redis 治理状态外置（ADR-012 Java 对等移植）：null = REDIS_ENABLED=false，
+     * 全部治理面回退进程内实现；非 null = 启用即承诺（装配期已握手成功）。
+     * 承载成本计数 / nonce / 分布式锁 / 注入快照 / SSE 镜像的共享面。
+     */
+    private final io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis;
     // 惰性缓存被并发 HTTP 请求线程读写（Python dict 有事件循环串行化 +
     // GIL 兜底；Java 侧必须自己保证并发安全——LinkedHashMap 并发 put 可
     // 能丢条目甚至损坏结构）。
@@ -75,7 +81,7 @@ public final class AgentRuntime {
                  UploadedFileStore fileStore, AgentModule.MemoryServicePort memory,
                  CoreStore threadIndex, AgentModule.PlanStorePort planStore) {
         this(settings, llm, modules, tools, checkpointer, toolRecorder, fileStore,
-                memory, threadIndex, planStore, null);
+                memory, threadIndex, planStore, null, null, null);
     }
 
     AgentRuntime(Settings settings, ModelRuntime llm, Map<String, AgentModule> modules,
@@ -84,7 +90,7 @@ public final class AgentRuntime {
                  CoreStore threadIndex, AgentModule.PlanStorePort planStore,
                  io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly) {
         this(settings, llm, modules, tools, checkpointer, toolRecorder, fileStore,
-                memory, threadIndex, planStore, mcpAssembly, null);
+                memory, threadIndex, planStore, mcpAssembly, null, null);
     }
 
     AgentRuntime(Settings settings, ModelRuntime llm, Map<String, AgentModule> modules,
@@ -93,6 +99,17 @@ public final class AgentRuntime {
                  CoreStore threadIndex, AgentModule.PlanStorePort planStore,
                  io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly,
                  CompactionService compaction) {
+        this(settings, llm, modules, tools, checkpointer, toolRecorder, fileStore,
+                memory, threadIndex, planStore, mcpAssembly, compaction, null);
+    }
+
+    AgentRuntime(Settings settings, ModelRuntime llm, Map<String, AgentModule> modules,
+                 ToolPool tools, Checkpointer checkpointer, ToolCallRecorder toolRecorder,
+                 UploadedFileStore fileStore, AgentModule.MemoryServicePort memory,
+                 CoreStore threadIndex, AgentModule.PlanStorePort planStore,
+                 io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly,
+                 CompactionService compaction,
+                 io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         this.settings = settings;
         this.llm = llm;
         this.modules = modules;
@@ -105,6 +122,7 @@ public final class AgentRuntime {
         this.planStore = planStore;
         this.mcpAssembly = mcpAssembly;
         this.compaction = compaction;
+        this.redis = redis;
     }
 
     /** 请求的模块不在 AGENT_MODULES 清单中（入口层据此给出友好报错）。 */
@@ -131,6 +149,15 @@ public final class AgentRuntime {
     public CoreStore threadIndex() { return threadIndex; }
 
     public AgentModule.PlanStorePort planStore() { return planStore; }
+
+    /**
+     * Redis 治理状态外置句柄（ADR-012）：null = REDIS_ENABLED=false（全部
+     * 治理面回退进程内实现，/health 据此省略 redis 组件，与 memory 可选
+     * 先例同构）。
+     */
+    public io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis() {
+        return redis;
+    }
 
     /**
      * MCP server 连接健康态（#29）：server 名 → connected()。MCP 未启用
@@ -180,7 +207,7 @@ public final class AgentRuntime {
                         ? io.github.paopaonb666.agentbase.core.llm.UsageSinks.costMeterSink("fast")
                         : ModelRuntime.noopUsageSink());
         AgentRuntime view = new AgentRuntime(settings, fastLlm, modules, tools, checkpointer,
-                toolRecorder, fileStore, memory, threadIndex, planStore, null, compaction);
+                toolRecorder, fileStore, memory, threadIndex, planStore, null, compaction, redis);
         profileViews.put(profile, view);
         return view;
     }
@@ -300,6 +327,9 @@ public final class AgentRuntime {
         if (threadIndex != null) {
             threadIndex.close();
         }
+        if (redis != null) {
+            redis.close();
+        }
     }
 
     /** 根据 settings 创建运行时；配置错误时快速失败。 */
@@ -375,6 +405,11 @@ public final class AgentRuntime {
             }
         }
         Checkpointer checkpointer = io.github.paopaonb666.agentbase.core.graph.CheckpointerFactory.build(resolved);
+        // Redis 治理状态外置（ADR-012 Java 对等移植）：enabled=true 握手失败
+        // 直接抛 RedisServiceError 拒绝启动（启用即承诺，对齐 Python bootstrap
+        // 的 RedisService.create）；false 返回 null、全部治理面回退进程内。
+        io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis =
+                io.github.paopaonb666.agentbase.extensions.redissvc.RedisServices.build(resolved);
         UploadedFileStore fileStore = UploadedFileStores.build(resolved);
         // 基座自有存储（S1/M10）：线程索引与计划快照的数据面由基座自己拥有，
         // 不随 MEMORY_ENABLED 关闭，也不依赖记忆包是否安装。装配失败只降级。
@@ -455,7 +490,7 @@ public final class AgentRuntime {
         return new AgentRuntime(resolved, llm, modules, pool, checkpointer, recorder,
                 fileStore, memoryService, coreStore,
                 coreStore == null ? null : new io.github.paopaonb666.agentbase.core.storage.PlanStoreAdapter(coreStore),
-                mcp, compaction);
+                mcp, compaction, redis);
     }
 
     private static java.util.List<AgentTool> moduleTools(Map<String, AgentModule> modules) {

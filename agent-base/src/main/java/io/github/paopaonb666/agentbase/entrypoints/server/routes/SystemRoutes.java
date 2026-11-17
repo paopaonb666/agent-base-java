@@ -212,6 +212,18 @@ public class SystemRoutes {
             components.put("snapshot",
                     "debt:" + io.github.paopaonb666.agentbase.core.graph.CompiledGraph.persistDebtSteps());
         }
+        // Redis 治理状态外置（ADR-012）：未启用即缺席（同 memory 口径）；
+        // 启用时 ping 探活——治理状态共享面损坏要让整体状态变 degraded
+        // （对齐 Python routes/system.py 的 redis 组件块）。
+        var redis = runtime.redis();
+        if (redis != null) {
+            try {
+                redis.ping();
+                components.put("redis", "ok");
+            } catch (Exception e) {
+                components.put("redis", "error");
+            }
+        }
         // 成本治理：仅在 COST_ENABLED=true 时出现；warn/blocked → degraded。
         if (governor != null) {
             components.put("cost", governor.status());

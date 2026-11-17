@@ -135,6 +135,7 @@ public final class Settings {
     public final ObservabilitySettings observability = new ObservabilitySettings();
     public final CostSettings cost = new CostSettings();
     public final McpSettings mcp = new McpSettings();
+    public final RedisSettings redis = new RedisSettings();
 
     // ── 配置节 ───────────────────────────────────────────────────────
 
@@ -532,6 +533,38 @@ public final class Settings {
         public String serversJson = "";
     }
 
+    /** REDIS_URL 的合法 scheme 白名单（对齐 Python KNOWN_REDIS_URL_SCHEMES）。 */
+    public static final Set<String> KNOWN_REDIS_URL_SCHEMES =
+            Set.of("redis", "rediss", "unix");
+
+    /**
+     * Redis 共享状态服务配置节：env 前缀 {@code REDIS_}（ADR-012 Java 对等
+     * 移植）。Redis 在基座承载的是<b>治理状态外置</b>（成本计数 / nonce 防
+     * 重放 / 分布式锁 / 注入快照 / SSE 事件镜像），不是对话或记忆的持久化
+     * 后端——checkpointer 与存储的后端清单不变。默认开启（启用即承诺：
+     * 连不上即启动失败）；单机无 Redis 的部署设 {@code REDIS_ENABLED=false}，
+     * 全部回退进程内实现（单进程口径，行为与未移植前一致）。
+     */
+    public static final class RedisSettings {
+        public boolean enabled = true;
+        /** 连接串（redis:// | rediss:// TLS）。密码可内嵌在 URL 或独立 REDIS_PASSWORD。 */
+        public String url = "redis://127.0.0.1:6379/0";
+        /** 独立密码（配了优先于 URL 内嵌；Secret 掩码类型）。 */
+        public Secret password = Secret.of("");
+        /** 命令超时秒：治理路径（预算门 / nonce 校验）绝不因 Redis 慢拖垮请求。 */
+        public double socketTimeoutSeconds = 3.0;
+        /** 连接池上限（对齐 Python pool_max_connections）。 */
+        public int poolMaxConnections = 20;
+        /** 键前缀：同一实例多应用共享时的命名空间隔离；全部键与频道自动拼接。 */
+        public String keyPrefix = "agent_base:";
+        /** 分布式锁兜底 TTL 秒（持有者崩溃后锁自动过期，防死锁）。 */
+        public int lockTtlSeconds = 300;
+        /** 抢锁最长等待秒：超时放弃（捕获锁可跳过本轮）。 */
+        public double lockAcquireTimeoutSeconds = 30.0;
+        /** 注入快照缓存 TTL 秒：跨 worker 共享后由 TTL 而非 LRU 容量限界。 */
+        public int snapshotTtlSeconds = 86400;
+    }
+
     // ── 加载 ─────────────────────────────────────────────────────────
 
     /** 从 overrides + 环境变量 + 工作目录 .env 加载并校验（默认路径）。 */
@@ -656,6 +689,7 @@ public final class Settings {
                 Map.entry("llm_", "llm"),
                 Map.entry("cost_", "cost"),
                 Map.entry("mcp_", "mcp"),
+                Map.entry("redis_", "redis"),
                 Map.entry("checkpointer_", "checkpointer"),
                 Map.entry("toolkit_", "toolkit"),
                 Map.entry("tool_timeout_seconds", "toolkit"),
@@ -795,6 +829,7 @@ public final class Settings {
                 case "observability" -> applyObservability(s, vals);
                 case "cost" -> applyCost(s, vals);
                 case "mcp" -> applyMcp(s, vals);
+                case "redis" -> applyRedis(s, vals);
                 default -> { /* 未知节忽略（extra=ignore） */ }
             }
         }
@@ -1097,6 +1132,65 @@ public final class Settings {
         if (v.containsKey("mysql_user")) t.mysqlUser = v.get("mysql_user");
         if (v.containsKey("mysql_password")) t.mysqlPassword = Secret.of(v.get("mysql_password"));
         if (v.containsKey("mysql_database")) t.mysqlDatabase = v.get("mysql_database");
+    }
+
+    /** Redis 节（ADR-012）：字段校验对齐 Python RedisSettings 的 validators。 */
+    private static void applyRedis(Settings s, Map<String, String> v) {
+        RedisSettings t = s.redis;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("url")) {
+            String value = v.get("url");
+            String scheme = value.contains("://")
+                    ? value.split("://", 2)[0].toLowerCase(Locale.ROOT) : "";
+            if (!KNOWN_REDIS_URL_SCHEMES.contains(scheme)) {
+                throw new SettingsError("REDIS_URL must start with one of %s://, got '%s'"
+                        .formatted(sorted(KNOWN_REDIS_URL_SCHEMES), value));
+            }
+            t.url = value;
+        }
+        if (v.containsKey("password")) t.password = Secret.of(v.get("password"));
+        if (v.containsKey("socket_timeout_seconds")) {
+            double value = requireFloat("socket_timeout_seconds", v.get("socket_timeout_seconds"));
+            if (!(value > 0)) {
+                throw new SettingsError("REDIS_SOCKET_TIMEOUT_SECONDS must be > 0, got %s".formatted(value));
+            }
+            t.socketTimeoutSeconds = value;
+        }
+        if (v.containsKey("pool_max_connections")) {
+            int value = requireInt("pool_max_connections", v.get("pool_max_connections"));
+            if (value < 1) {
+                throw new SettingsError("REDIS_POOL_MAX_CONNECTIONS must be >= 1, got %d".formatted(value));
+            }
+            t.poolMaxConnections = value;
+        }
+        if (v.containsKey("key_prefix")) {
+            String value = v.get("key_prefix");
+            if (value.strip().isEmpty()) {
+                throw new SettingsError("REDIS_KEY_PREFIX must be a non-empty string");
+            }
+            t.keyPrefix = value;
+        }
+        if (v.containsKey("lock_ttl_seconds")) {
+            int value = requireInt("lock_ttl_seconds", v.get("lock_ttl_seconds"));
+            if (value < 1) {
+                throw new SettingsError("REDIS_LOCK_TTL_SECONDS must be >= 1, got %d".formatted(value));
+            }
+            t.lockTtlSeconds = value;
+        }
+        if (v.containsKey("lock_acquire_timeout_seconds")) {
+            double value = requireFloat("lock_acquire_timeout_seconds", v.get("lock_acquire_timeout_seconds"));
+            if (!(value > 0)) {
+                throw new SettingsError("REDIS_LOCK_ACQUIRE_TIMEOUT_SECONDS must be > 0, got %s".formatted(value));
+            }
+            t.lockAcquireTimeoutSeconds = value;
+        }
+        if (v.containsKey("snapshot_ttl_seconds")) {
+            int value = requireInt("snapshot_ttl_seconds", v.get("snapshot_ttl_seconds"));
+            if (value < 1) {
+                throw new SettingsError("REDIS_SNAPSHOT_TTL_SECONDS must be >= 1, got %d".formatted(value));
+            }
+            t.snapshotTtlSeconds = value;
+        }
     }
 
     private static void applyToolkit(Settings s, Map<String, String> v) {
