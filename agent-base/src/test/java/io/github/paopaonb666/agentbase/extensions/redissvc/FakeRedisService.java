@@ -138,6 +138,12 @@ public class FakeRedisService implements RedisService {
     }
 
     @Override
+    public void incrByFloatWithTtl(String key, double amount, long ttlSeconds) {
+        incrByFloat(key, amount);
+        expire(key, ttlSeconds);
+    }
+
+    @Override
     public void expire(String key, long ttlSeconds) {
         String full = k(key);
         if (data.containsKey(full)) {
