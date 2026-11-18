@@ -58,7 +58,7 @@ class RedisServiceTest {
         fake.setEx("a", "1", 60);
         fake.setEx("b", "2", 60);
         fake.setEx("snap:x", "3", 60);
-        assertEquals(2, fake.delete("a", "missing"));
+        assertEquals(1, fake.delete("a", "missing"));
         assertEquals(1, fake.deletePrefix("snap:"));
         assertNull(fake.get("snap:x"));
         assertEquals("2", fake.get("b"));

@@ -1035,8 +1035,11 @@ class AgentsRoutesTest {
         Map<String, Object> out = routes.deleteThread("chat", "t1", "u1", null, null, null);
         assertEquals(Boolean.TRUE, out.get("deleted"));
         // 第一个 index:getThreadIndex 是属主校验（threadOwnerOr404）。
+        // P2-12：supervisor 派生键快照级联（每模块一次 cp:deleteThread——
+        // 本 runtime 单模块，主删除后跟一次派生键删除）。
         assertEquals(List.of(
                 "index:getThreadIndex",
+                "cp:deleteThread",
                 "cp:deleteThread",
                 "files:deleteForThread",
                 "index:deleteThreadIndex",
@@ -1095,6 +1098,7 @@ class AgentsRoutesTest {
         assertEquals(List.of(
                 "index:getThreadIndex",
                 "cp:deleteThread",
+                "cp:deleteThread",
                 "files:deleteForThread",
                 "index:deleteThreadIndex",
                 "index:deletePlan",
@@ -1106,6 +1110,7 @@ class AgentsRoutesTest {
             routes.deleteThread("chat", "t1", "u1", null, null, null, raw);
             assertEquals(List.of(
                     "index:getThreadIndex",
+                    "cp:deleteThread",
                     "cp:deleteThread",
                     "files:deleteForThread",
                     "index:deleteThreadIndex",

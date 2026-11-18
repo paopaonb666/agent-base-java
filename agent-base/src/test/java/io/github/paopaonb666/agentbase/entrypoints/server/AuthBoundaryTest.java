@@ -181,7 +181,8 @@ class AuthBoundaryTest {
         Settings s = settings(3600);
         s.memory.authReplayCacheLimit = 2;
         AuthBackends.HmacHeaderAuth auth =
-                (AuthBackends.HmacHeaderAuth) new ServerConfiguration().authBackend(s);
+                (AuthBackends.HmacHeaderAuth) new ServerConfiguration().authBackend(s,
+                        org.mockito.Mockito.mock(io.github.paopaonb666.agentbase.core.AgentRuntime.class));
         for (String nonce : new String[]{"n1", "n2", "n3", "n4"}) {
             assertEquals("alice", auth.authenticate("alice",
                     sig("alice\n1000000\n" + nonce), "1000000", nonce, s, 1000000));

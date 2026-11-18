@@ -53,7 +53,7 @@ class SettingsRedisSectionTest {
 
     @Test
     void urlSchemeWhitelistRejectsUnknown() {
-        SettingsError e = assertThrows(SettingsError.class, () -> Settings.load(
+        Settings.SettingsError e = assertThrows(Settings.SettingsError.class, () -> Settings.load(
                 Map.of("REDIS_URL", "http://127.0.0.1:6379/0"), null));
         assertTrue(e.getMessage().contains("REDIS_URL must start with one of"));
     }
@@ -70,17 +70,17 @@ class SettingsRedisSectionTest {
 
     @Test
     void positiveGuardsRejectNonPositiveAndEmptyPrefix() {
-        assertThrows(SettingsError.class, () -> Settings.load(
+        assertThrows(Settings.SettingsError.class, () -> Settings.load(
                 Map.of("REDIS_SOCKET_TIMEOUT_SECONDS", "0"), null));
-        assertThrows(SettingsError.class, () -> Settings.load(
+        assertThrows(Settings.SettingsError.class, () -> Settings.load(
                 Map.of("REDIS_POOL_MAX_CONNECTIONS", "0"), null));
-        assertThrows(SettingsError.class, () -> Settings.load(
+        assertThrows(Settings.SettingsError.class, () -> Settings.load(
                 Map.of("REDIS_LOCK_TTL_SECONDS", "0"), null));
-        assertThrows(SettingsError.class, () -> Settings.load(
+        assertThrows(Settings.SettingsError.class, () -> Settings.load(
                 Map.of("REDIS_LOCK_ACQUIRE_TIMEOUT_SECONDS", "-1"), null));
-        assertThrows(SettingsError.class, () -> Settings.load(
+        assertThrows(Settings.SettingsError.class, () -> Settings.load(
                 Map.of("REDIS_SNAPSHOT_TTL_SECONDS", "0"), null));
-        assertThrows(SettingsError.class, () -> Settings.load(
+        assertThrows(Settings.SettingsError.class, () -> Settings.load(
                 Map.of("REDIS_KEY_PREFIX", "  "), null));
     }
 }

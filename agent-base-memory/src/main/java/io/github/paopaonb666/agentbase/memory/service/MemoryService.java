@@ -17,6 +17,7 @@ import io.github.paopaonb666.agentbase.core.AgentModule;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.llm.ModelRuntime;
 import io.github.paopaonb666.agentbase.extensions.Metrics;
+import io.github.paopaonb666.agentbase.extensions.redissvc.RedisService;
 import io.github.paopaonb666.agentbase.memory.context.MemoryContext;
 import io.github.paopaonb666.agentbase.memory.embeddings.EmbeddingClient;
 import io.github.paopaonb666.agentbase.memory.embeddings.Embeddings;
@@ -254,6 +255,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         this.llm = null;
         this.vectorIndex = vectorIndex;
         this.pipeline = pipeline;
+        this.redis = null;
     }
 
     /** 按配置装配；未启用或后端不可用返回 null（对应 build_memory_service）。 */

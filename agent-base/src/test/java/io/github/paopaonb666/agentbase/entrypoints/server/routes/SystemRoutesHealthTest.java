@@ -382,7 +382,7 @@ class SystemRoutesHealthTest {
 
     @Test
     void redisComponentAppearsOnlyWhenAssembledAndDegradesOnError() throws Exception {
-        Settings s = Settings.load(java.util.Map.of("ENV", "development"), null);
+        Settings s = settingsWith("sk-" + "test", "https://api.deepseek.com/v1", false);
         var healthyCp = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
         Mockito.when(healthyCp.healthy()).thenReturn(true);
         // REDIS_ENABLED=false（默认装配路径不走 build）→ 组件缺席，与 memory

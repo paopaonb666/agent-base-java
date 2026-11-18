@@ -121,15 +121,12 @@ public class ServerConfiguration {
                 settings.cost.action, CostMeters.cost(), counters);
     }
 
-    /** append + flush 的安静包装：任何非中断异常按「本轮未成功」处理（false）。 */
+    /** append + flush 的安静包装：任何异常按「本轮未成功」处理（false）。 */
     private static boolean flushLedgerQuietly(CostLedger ledger, java.util.List<UsageRecord> rows) {
         try {
             rows.forEach(ledger::append);
             ledger.flush();
             return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
         } catch (RuntimeException e) {
             LOG.warn("cost: 账本 flush 失败（明细留在重试缓冲，计数器本轮不喂）", e);
             return false;

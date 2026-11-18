@@ -4,12 +4,15 @@ import dev.langchain4j.data.message.UserMessage;
 import io.github.paopaonb666.agentbase.core.AgentModule;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.config.Settings;
+import io.github.paopaonb666.agentbase.core.ThreadId;
 import io.github.paopaonb666.agentbase.core.graph.CompiledGraph;
 import io.github.paopaonb666.agentbase.core.graph.GraphBuilder;
+import io.github.paopaonb666.agentbase.core.graph.GraphState;
 import io.github.paopaonb666.agentbase.core.graph.InMemoryCheckpointer;
+import io.github.paopaonb666.agentbase.core.graph.RunConfig;
 import io.github.paopaonb666.agentbase.core.graph.RunRegistry;
-import io.github.paopaonb666.agentbase.core.storage.ThreadId;
 import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
+import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
@@ -51,7 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class AgentsRoutesApprovalSecurityTest {
 
-    private static final AgentsRoutes.AuthBackend PASS_THROUGH_AUTH = new AgentsRoutes.AuthBackend() {
+    private static final AuthBackends.AuthBackend PASS_THROUGH_AUTH = new AuthBackends.AuthBackend() {
         @Override
         public String authenticate(String userIdHeader, String sigHeader, String timestampHeader,
                                    String nonceHeader, Settings settings) {
@@ -121,10 +124,16 @@ class AgentsRoutesApprovalSecurityTest {
 
             @Override
             public CompiledGraph buildGraph(ModuleContext ctx) {
+                // resume_node 必须与产出节点不同名：runLocked 对「resume_node
+                // 自身完成」的 marker 会清除（续跑节点消费语义）——同名会让
+                // 快照里的 marker 在 seedPause 落盘前就被摘掉。resume-here
+                // 节点同时是 resume 重入的落点（存在即可，返回空更新）。
                 return GraphBuilder.begin()
                         .addNode("gate", (state, nodeCtx) -> Map.of("pending_approval", marker))
+                        .addNode("resume-here", (state, nodeCtx) -> Map.of())
                         .entry("gate")
-                        .addEdge("gate", GraphBuilder.END)
+                        .addEdge("gate", "resume-here")
+                        .addEdge("resume-here", GraphBuilder.END)
                         .compile(ctx.checkpointer(), name);
             }
 
@@ -145,6 +154,12 @@ class AgentsRoutesApprovalSecurityTest {
                         return owner == null ? null
                                 : ThreadIndexRecord.create(fullThreadId, owner, "chat", "标题");
                     }
+                    // 原子认领：属主在席即返回权威行（startStream 的 claim
+                    // 比对 claimed.userId()——null 会在生产语义之外 NPE）。
+                    if ("claimThreadIndex".equals(method.getName())) {
+                        return owner == null ? null
+                                : ThreadIndexRecord.create(fullThreadId, owner, "chat", "标题");
+                    }
                     return null;
                 });
     }
@@ -162,7 +177,7 @@ class AgentsRoutesApprovalSecurityTest {
 
     private static Map<String, Object> toolPauseMarker() {
         Map<String, Object> marker = new LinkedHashMap<>();
-        marker.put("resume_node", "gate");
+        marker.put("resume_node", "resume-here");
         marker.put("detail", "pending_calls=1;tools=current_time");
         marker.put("calls", List.of(Map.of("id", "c1", "name", "current_time")));
         marker.put("graph", "chat");
@@ -175,17 +190,17 @@ class AgentsRoutesApprovalSecurityTest {
     void approveIsOwnerCheckedOnRestartedThread() throws Exception {
         Map<String, Object> marker = toolPauseMarker();
         AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", marker)),
-                new InMemoryCheckpointer(), proxyIndex("chat:t1", "owner-a"));
-        seedPause(runtime, "chat", "t1", marker);
+                new InMemoryCheckpointer(), proxyIndex("chat:asec1", "owner-a"));
+        seedPause(runtime, "chat", "asec1", marker);
         AgentsRoutes routes = route(runtime);
         // 非属主（RunRegistry 无记录 = 重启后形态）→ 404，绝不能落账。
         HttpError error = assertThrows(HttpError.class, () -> routes.approveToolCall(
-                "chat", "t1", "c1", Map.of("decision", "approve"),
+                "chat", "asec1", "c1", Map.of("decision", "approve"),
                 "mallory", null, null, null));
         assertEquals(404, error.status());
         // 属主正常落账。
         Map<String, Object> out = routes.approveToolCall(
-                "chat", "t1", "c1", Map.of("decision", "approve"),
+                "chat", "asec1", "c1", Map.of("decision", "approve"),
                 "owner-a", null, null, null);
         assertEquals("approve", out.get("decision"));
     }
@@ -194,26 +209,26 @@ class AgentsRoutesApprovalSecurityTest {
     void resumeIsOwnerCheckedOnRestartedThread() throws Exception {
         Map<String, Object> marker = toolPauseMarker();
         AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", marker)),
-                new InMemoryCheckpointer(), proxyIndex("chat:t2", "owner-a"));
-        seedPause(runtime, "chat", "t2", marker);
+                new InMemoryCheckpointer(), proxyIndex("chat:asec2", "owner-a"));
+        seedPause(runtime, "chat", "asec2", marker);
         AgentsRoutes routes = route(runtime);
         MockHttpServletResponse response = new MockHttpServletResponse();
         HttpError error = assertThrows(HttpError.class, () -> routes.resumeThread(
-                "chat", "t2", response, "mallory", null, null, null));
+                "chat", "asec2", response, "mallory", null, null, null));
         assertEquals(404, error.status());
         // 属主可进入续跑（返回 emitter）。
         MockHttpServletResponse ok = new MockHttpServletResponse();
-        assertNotNull(routes.resumeThread("chat", "t2", ok, "owner-a", null, null, null));
+        assertNotNull(routes.resumeThread("chat", "asec2", ok, "owner-a", null, null, null));
     }
 
     @Test
     void approveOnSnapshotlessThreadStill404s() throws Exception {
         // 索引有行但快照缺席（无 marker）：call_id 校验掩蔽 404。
         AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", toolPauseMarker())),
-                new InMemoryCheckpointer(), proxyIndex("chat:t1", "owner-a"));
+                new InMemoryCheckpointer(), proxyIndex("chat:asec1", "owner-a"));
         AgentsRoutes routes = route(runtime);
         HttpError error = assertThrows(HttpError.class, () -> routes.approveToolCall(
-                "chat", "t1", "c1", Map.of("decision", "approve"),
+                "chat", "asec1", "c1", Map.of("decision", "approve"),
                 "owner-a", null, null, null));
         assertEquals(404, error.status());
     }
@@ -232,15 +247,15 @@ class AgentsRoutesApprovalSecurityTest {
     @Test
     void approvePlanCallIdAcceptsHandoffPrefixedDetail() throws Exception {
         Map<String, Object> marker = new LinkedHashMap<>();
-        marker.put("resume_node", "gate");
+        marker.put("resume_node", "resume-here");
         marker.put("detail", "handoff_target=planner;plan");
         marker.put("graph", "chat");
         AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", marker)),
-                new InMemoryCheckpointer(), proxyIndex("chat:t3", "owner-a"));
-        seedPause(runtime, "chat", "t3", marker);
+                new InMemoryCheckpointer(), proxyIndex("chat:asec3", "owner-a"));
+        seedPause(runtime, "chat", "asec3", marker);
         AgentsRoutes routes = route(runtime);
         Map<String, Object> out = routes.approveToolCall(
-                "chat", "t3", "plan", Map.of("decision", "approve"),
+                "chat", "asec3", "plan", Map.of("decision", "approve"),
                 "owner-a", null, null, null);
         assertEquals("plan", out.get("call_id"), "保留键 plan 在透传形态下可审批");
     }
@@ -251,12 +266,12 @@ class AgentsRoutesApprovalSecurityTest {
     void invokeOnPausedThreadGives409PointingAtResume() throws Exception {
         Map<String, Object> marker = toolPauseMarker();
         AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", marker)),
-                new InMemoryCheckpointer(), proxyIndex("chat:t4", "owner-a"));
-        seedPause(runtime, "chat", "t4", marker);
+                new InMemoryCheckpointer(), proxyIndex("chat:asec4", "owner-a"));
+        seedPause(runtime, "chat", "asec4", marker);
         AgentsRoutes routes = route(runtime);
         HttpError error = assertThrows(HttpError.class, () -> routes.invoke(
                 "chat",
-                new AgentsRoutes.InvokeRequest("新消息", "t4", null, "chat", null, false),
+                new AgentsRoutes.InvokeRequest("新消息", "asec4", null, "chat", null, false),
                 new MockHttpServletResponse(), "owner-a", null, null, null));
         assertEquals(409, error.status());
         assertTrue(error.getMessage().contains("resume"), error.getMessage());
@@ -268,14 +283,14 @@ class AgentsRoutesApprovalSecurityTest {
         // 上一次暂停的残留）→ invoke 放行（不 409）。
         Map<String, Object> marker = toolPauseMarker();
         AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", marker)),
-                new InMemoryCheckpointer(), proxyIndex("chat:t5", "owner-a"));
-        seedPause(runtime, "chat", "t5", marker);
+                new InMemoryCheckpointer(), proxyIndex("chat:asec5", "owner-a"));
+        seedPause(runtime, "chat", "asec5", marker);
         RunRegistry.recordLastRun(
-                new ThreadId("chat", "t5").toString(), "owner-a", "run-1", "done");
+                new ThreadId("chat", "asec5").toString(), "owner-a", "run-1", "done");
         AgentsRoutes routes = route(runtime);
         // marker 残留 + last=done → 放行（返回 emitter 即通过防重入探针）。
         assertNotNull(routes.invoke("chat",
-                new AgentsRoutes.InvokeRequest("新消息", "t5", null, "chat", null, false),
+                new AgentsRoutes.InvokeRequest("新消息", "asec5", null, "chat", null, false),
                 new MockHttpServletResponse(), "owner-a", null, null, null));
     }
 
@@ -286,12 +301,12 @@ class AgentsRoutesApprovalSecurityTest {
         Map<String, Object> marker = toolPauseMarker();
         marker.put("graph", "writer");
         AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", marker)),
-                new InMemoryCheckpointer(), proxyIndex("chat:t6", "owner-a"));
-        seedPause(runtime, "chat", "t6", marker);
+                new InMemoryCheckpointer(), proxyIndex("chat:asec6", "owner-a"));
+        seedPause(runtime, "chat", "asec6", marker);
         AgentsRoutes routes = route(runtime);
         MockHttpServletResponse response = new MockHttpServletResponse();
         HttpError error = assertThrows(HttpError.class, () -> routes.resumeThread(
-                "chat", "t6", response, "owner-a", null, null, null));
+                "chat", "asec6", response, "owner-a", null, null, null));
         assertEquals(404, error.status());
         assertTrue(error.getMessage().contains("已禁用"), error.getMessage());
     }
@@ -362,16 +377,23 @@ class AgentsRoutesApprovalSecurityTest {
             }
         };
         AgentRuntime runtime = buildRuntime(Map.of("chat", legacyChat, "planner", planner),
-                new InMemoryCheckpointer(), proxyIndex("chat:t7", "owner-a"));
-        seedPause(runtime, "chat", "t7", legacyMarker);
+                new InMemoryCheckpointer(), proxyIndex("chat:asec7", "owner-a"));
+        // 直写 checkpointer 模拟存量快照（绕过 CompiledGraph 的 graph 补齐：
+        // 真实存量快照持久化于 5c3c6a1 之前，从未经过新写入路径的 enrich）。
+        runtime.checkpointer().put(new ThreadId("chat", "asec7").toString(),
+                new GraphState(
+                        List.of(dev.langchain4j.data.message.UserMessage.from("go")),
+                        Map.of("pending_approval", legacyMarker)));
         AgentsRoutes routes = route(runtime);
         MockHttpServletResponse ok = new MockHttpServletResponse();
-        assertNotNull(routes.resumeThread("chat", "t7", ok, "owner-a", null, null, null));
+        assertNotNull(routes.resumeThread("chat", "asec7", ok, "owner-a", null, null, null));
         // resume 异步执行：轮询 planner 的 execute 节点副作用（路由错误时
         // chat 图无 execute 节点，标志永不置位 → 超时断言失败）。
         for (int i = 0; i < 60 && !plannerRan.get(); i++) {
             Thread.sleep(50);
         }
-        assertTrue(plannerRan.get(), "存量 execute 快照必须白名单路由到 planner 图");
+        RunRegistry.LastRun trace = RunRegistry.lastRun(new ThreadId("chat", "asec7").toString());
+        assertTrue(plannerRan.get(), "存量 execute 快照必须白名单路由到 planner 图（lastRun="
+                + (trace == null ? "null" : trace.termination()) + "）");
     }
 }
