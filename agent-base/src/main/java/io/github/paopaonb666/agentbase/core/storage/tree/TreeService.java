@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -242,13 +243,20 @@ public final class TreeService {
             LOG.warn("tree: 回写锚点丢失（after={}），跳过尾部追加", afterNodeId);
             return store.getCurrentNode(fullThreadId);
         }
-        // 对齐游标：**全树**已有身份键集合（幂等判重看全部节点——重复回调
-        // 时上一轮追加的 AI 尾巴是锚点的孩子、不在锚点链上，只按链匹配会
-        // 重复追加）→ 快照对话消息（跳过注入段）逐条匹配，匹配段游标前进，
-        // 未匹配尾部即待追加。
+        // 对齐游标：匹配域 = **锚点祖先链 ∪ 锚点子树**（不是全树——Java 无
+        // 消息 id、identityKey 是 role+content，mock 轮换文案等场景下兄弟
+        // 分支会出现同文本节点，全树池会误配导致尾巴漏追加；锚点子树涵盖了
+        // 幂等重放的已回写尾巴——尾巴总在锚点的延续链上，兄弟分支不在其中，
+        // 语义比 Python 的全树 by_msg_id 匹配更保守但两类场景都正确）。
         Map<String, String> identityToNode = new LinkedHashMap<>();
-        for (MessageNodeRecord node : nodes) {
+        for (MessageNodeRecord node : path) {
             identityToNode.putIfAbsent(TreeNodes.identityKey(node), node.nodeId());
+        }
+        Set<String> anchorSubtree = subtreeIds(nodes, anchorId);
+        for (MessageNodeRecord node : nodes) {
+            if (anchorSubtree.contains(node.nodeId())) {
+                identityToNode.putIfAbsent(TreeNodes.identityKey(node), node.nodeId());
+            }
         }
         String parentId = anchorId;
         List<ChatMessage> pending = new ArrayList<>();
@@ -311,6 +319,25 @@ public final class TreeService {
             }
         }
         return leaf;
+    }
+
+    /** 以 rootId 为根的子树节点 id 集合（含根；只算传入节点集内的）。 */
+    private static Set<String> subtreeIds(List<MessageNodeRecord> nodes, String rootId) {
+        Map<String, List<MessageNodeRecord>> children = TreeNodes.childrenIndex(nodes);
+        Set<String> ids = new java.util.HashSet<>();
+        List<String> stack = new ArrayList<>();
+        stack.add(rootId);
+        while (!stack.isEmpty()) {
+            String current = stack.remove(stack.size() - 1);
+            ids.add(current);
+            List<MessageNodeRecord> kids = children.get(current);
+            if (kids != null) {
+                for (MessageNodeRecord child : kids) {
+                    stack.add(child.nodeId());
+                }
+            }
+        }
+        return ids;
     }
 
     /** 捕获钩子的树上下文：叶子 + 祖先链（摘要先近后远的查找序）。 */

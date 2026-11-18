@@ -336,7 +336,7 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     public void appendNode(MessageNodeRecord node) {
         int seq = node.seq() > 0 ? node.seq() : nextNodeSeq(node.threadId());
         execute("INSERT INTO message_nodes (" + NODE_COLUMNS + ") VALUES ("
-                        + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+                        + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 node.nodeId(), seq, node.threadId(), node.parentId(), node.msgId(), node.role(),
                 node.content(), node.contentJson() ? 1 : 0, node.toolCallsJson(),
                 node.toolCallId(), node.name(), node.status(), node.attachmentsJson(),
