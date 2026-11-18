@@ -62,6 +62,48 @@ public interface CoreStore extends AutoCloseable {
     /** 删除快照。 */
     void deletePlan(String threadId);
 
+    // ── 会话消息树（message_nodes + tree_pointers；ADR-013 数据面） ────
+
+    /**
+     * 线程内的下一个节点序号（MAX(seq)+1；树写锁内调用，天然无竞态）。
+     */
+    int nextNodeSeq(String threadId);
+
+    /** 追加一个树节点（{@code node.seq} 为 0 时实现方自行分配下一序号）。 */
+    void appendNode(MessageNodeRecord node);
+
+    /** 读取单个节点；缺席返回 null。 */
+    MessageNodeRecord getNode(String threadId, String nodeId);
+
+    /**
+     * 列出线程的全部节点，按 {@code seq} 升序；默认只算存活节点
+     * （{@code includeDeleted=true} 时软删节点也返回——前端"已删除"
+     * 分组与恢复入口的数据面）。
+     */
+    List<MessageNodeRecord> listNodes(String threadId, boolean includeDeleted);
+
+    /**
+     * 按需更新维护元数据（重命名/星标/归档）；null 的字段不动。
+     * 返回是否存在该节点。
+     */
+    boolean updateNodeMeta(String threadId, String nodeId, String label,
+                           Boolean starred, Boolean archived);
+
+    /** 子树软删 / 恢复：{@code deleted=true} 打标，false 清标。返回受影响行数。 */
+    int setNodesDeleted(String threadId, List<String> nodeIds, boolean deleted);
+
+    /**
+     * 更新会话的活跃叶子指针（tree_pointers 表；树写操作在锁内调用）。
+     * {@code nodeId} 为 null 时删除指针行。恒返回 true（对齐 Python 语义）。
+     */
+    boolean setCurrentNode(String threadId, String nodeId);
+
+    /** 读取活跃叶子指针；缺席返回 null。 */
+    String getCurrentNode(String threadId);
+
+    /** 删除线程的全部树节点与指针（会话删除级联）。 */
+    void deleteNodesForThread(String threadId);
+
     /** 释放底层资源（连接/池；字典实现清空缓存）。 */
     @Override
     void close();

@@ -159,6 +159,15 @@ public final class SseStreams {
                 timeoutMillis > 0 ? new SseEmitter(timeoutMillis) : new SseEmitter(0L));
     }
 
+    /** 镜像+超时组合形态（ADR-012）：startStream 的生产入口。 */
+    public static SseEmitter open(CompiledGraph graph, java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
+                                  java.util.Map<String, Object> extra, RunConfig config, String userThreadId,
+                                  Runnable onComplete, Runnable onTerminate, long timeoutMillis,
+                                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus) {
+        return open(graph, messagesInput, extra, config, userThreadId, onComplete, onTerminate,
+                timeoutMillis > 0 ? new SseEmitter(timeoutMillis) : new SseEmitter(0L), bus);
+    }
+
     /**
      * 全参形态（#79）：{@code onTerminate} 是 run 终态钩子——produce 的
      * finally 里恰好执行一次（正常/失败/取消全路径），并发闸门在此退出。

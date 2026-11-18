@@ -100,10 +100,139 @@ public final class MemoryCoreStore implements CoreStore {
         plans.remove(threadId);
     }
 
+    // ── 会话消息树（message_nodes + tree_pointers；ADR-013 数据面） ────
+
+    private final Map<String, Map<String, MessageNodeRecord>> nodes = new ConcurrentHashMap<>();
+    private final Map<String, String> pointers = new ConcurrentHashMap<>();
+
+    @Override
+    public int nextNodeSeq(String threadId) {
+        Map<String, MessageNodeRecord> threadNodes = nodes.get(threadId);
+        int max = 0;
+        if (threadNodes != null) {
+            for (MessageNodeRecord node : threadNodes.values()) {
+                max = Math.max(max, node.seq());
+            }
+        }
+        return max + 1;
+    }
+
+    @Override
+    public void appendNode(MessageNodeRecord node) {
+        int seq = node.seq() > 0 ? node.seq() : nextNodeSeq(node.threadId());
+        MessageNodeRecord stored = node.seq() > 0 ? node
+                : new MessageNodeRecord(node.nodeId(), node.threadId(), node.parentId(),
+                        node.role(), node.content(), node.contentJson(), node.toolCallsJson(),
+                        node.toolCallId(), node.name(), node.status(), node.attachmentsJson(),
+                        node.label(), node.starred(), node.archived(), node.createdAt(), seq,
+                        node.deletedAt(), node.msgId());
+        nodes.computeIfAbsent(node.threadId(), key -> new ConcurrentHashMap<>())
+                .put(node.nodeId(), stored);
+    }
+
+    @Override
+    public MessageNodeRecord getNode(String threadId, String nodeId) {
+        Map<String, MessageNodeRecord> threadNodes = nodes.get(threadId);
+        return threadNodes == null ? null : threadNodes.get(nodeId);
+    }
+
+    @Override
+    public List<MessageNodeRecord> listNodes(String threadId, boolean includeDeleted) {
+        Map<String, MessageNodeRecord> threadNodes = nodes.get(threadId);
+        if (threadNodes == null) {
+            return new ArrayList<>();
+        }
+        List<MessageNodeRecord> out = new ArrayList<>();
+        for (MessageNodeRecord node : threadNodes.values()) {
+            if (includeDeleted || !node.deleted()) {
+                out.add(node);
+            }
+        }
+        out.sort(Comparator.comparingInt(MessageNodeRecord::seq));
+        return out;
+    }
+
+    @Override
+    public boolean updateNodeMeta(String threadId, String nodeId, String label,
+                                  Boolean starred, Boolean archived) {
+        Map<String, MessageNodeRecord> threadNodes = nodes.get(threadId);
+        if (threadNodes == null || !threadNodes.containsKey(nodeId)) {
+            return false;
+        }
+        if (label == null && starred == null && archived == null) {
+            return true;
+        }
+        // 单线程锁内调用（树写锁），replace 原子性足够。
+        MessageNodeRecord current = threadNodes.get(nodeId);
+        String newLabel = label != null
+                ? (label.length() > 120 ? label.substring(0, 120) : label) : current.label();
+        boolean newStarred = starred != null ? starred : current.starred();
+        boolean newArchived = archived != null ? archived : current.archived();
+        threadNodes.put(nodeId, new MessageNodeRecord(
+                current.nodeId(), current.threadId(), current.parentId(), current.role(),
+                current.content(), current.contentJson(), current.toolCallsJson(),
+                current.toolCallId(), current.name(), current.status(), current.attachmentsJson(),
+                newLabel, newStarred, newArchived, current.createdAt(), current.seq(),
+                current.deletedAt(), current.msgId()));
+        return true;
+    }
+
+    @Override
+    public int setNodesDeleted(String threadId, List<String> nodeIds, boolean deleted) {
+        Map<String, MessageNodeRecord> threadNodes = nodes.get(threadId);
+        if (threadNodes == null || nodeIds == null || nodeIds.isEmpty()) {
+            return 0;
+        }
+        Double marker = deleted ? System.currentTimeMillis() / 1000.0 : null;
+        int changed = 0;
+        for (String nodeId : nodeIds) {
+            MessageNodeRecord current = threadNodes.get(nodeId);
+            if (current == null) {
+                continue;
+            }
+            boolean deleting = deleted && !current.deleted();
+            boolean restoring = !deleted && current.deleted();
+            if (deleting || restoring) {
+                threadNodes.put(nodeId, new MessageNodeRecord(
+                        current.nodeId(), current.threadId(), current.parentId(), current.role(),
+                        current.content(), current.contentJson(), current.toolCallsJson(),
+                        current.toolCallId(), current.name(), current.status(),
+                        current.attachmentsJson(), current.label(), current.starred(),
+                        current.archived(), current.createdAt(), current.seq(), marker,
+                        current.msgId()));
+                changed++;
+            }
+        }
+        return changed;
+    }
+
+    @Override
+    public boolean setCurrentNode(String threadId, String nodeId) {
+        if (nodeId == null) {
+            pointers.remove(threadId);
+        } else {
+            pointers.put(threadId, nodeId);
+        }
+        return true;
+    }
+
+    @Override
+    public String getCurrentNode(String threadId) {
+        return pointers.get(threadId);
+    }
+
+    @Override
+    public void deleteNodesForThread(String threadId) {
+        nodes.remove(threadId);
+        pointers.remove(threadId);
+    }
+
     /** 清空缓存（对应 Python aclose）。 */
     @Override
     public void close() {
         threads.clear();
         plans.clear();
+        nodes.clear();
+        pointers.clear();
     }
 }

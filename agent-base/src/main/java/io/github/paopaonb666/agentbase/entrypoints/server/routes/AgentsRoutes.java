@@ -3,6 +3,7 @@ package io.github.paopaonb666.agentbase.entrypoints.server.routes;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.List;
 import java.util.Map;
 
@@ -29,6 +30,9 @@ import io.github.paopaonb666.agentbase.core.graph.CompiledGraph;
 import io.github.paopaonb666.agentbase.core.graph.GraphState;
 import io.github.paopaonb666.agentbase.core.graph.RunConfig;
 import io.github.paopaonb666.agentbase.core.graph.RunRegistry;
+import io.github.paopaonb666.agentbase.core.storage.MessageNodeRecord;
+import io.github.paopaonb666.agentbase.core.storage.tree.TreeNodes;
+import io.github.paopaonb666.agentbase.core.storage.tree.TreeService;
 import io.github.paopaonb666.agentbase.core.llm.LlmFactory;
 import io.github.paopaonb666.agentbase.core.prompt.PromptComposer;
 import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
@@ -158,11 +162,26 @@ public class AgentsRoutes {
                                 String threadId, List<String> attachments,
                                 String mode, String profile,
                                 @com.fasterxml.jackson.annotation.JsonProperty("continue_plan")
-                                Boolean continuePlan) {
+                                Boolean continuePlan,
+                                @com.fasterxml.jackson.annotation.JsonAlias("parent_node_id")
+                                String parentNodeId,
+                                @com.fasterxml.jackson.annotation.JsonProperty("regenerate")
+                                Boolean regenerate) {
+        /** 六参便利构造（树字段缺省——测试与旧调用方逐字节兼容）。 */
+        public InvokeRequest(String message, String threadId, List<String> attachments,
+                             String mode, String profile, Boolean continuePlan) {
+            this(message, threadId, attachments, mode, profile, continuePlan, null, null);
+        }
+
         /** 五参便利构造（continue_plan 缺省 false；测试与旧调用方用）。 */
         public InvokeRequest(String message, String threadId, List<String> attachments,
                              String mode, String profile) {
             this(message, threadId, attachments, mode, profile, null);
+        }
+
+        /** regenerate 的原始布尔（null 视为 false——jackson 缺键容错）。 */
+        public boolean regenerateFlag() {
+            return Boolean.TRUE.equals(regenerate);
         }
     }
 
@@ -305,6 +324,8 @@ public class AgentsRoutes {
         // 附件（M4b）：校验属主 → 注入。绑定线程（bindThread）后置到
         // startStream 的闸门判定之后（review C-P2）——429/404 等拒绝路径
         // 不残留 file↔thread 绑定行。
+        Map<String, Object> attachExtra = new LinkedHashMap<>();
+        List<Map<String, Object>> attachmentsMeta = List.of();
         if (body.attachments() != null && !body.attachments().isEmpty()) {
             UploadedFileStore fileStore = runtime.fileStore();
             if (fileStore == null) {
@@ -355,23 +376,204 @@ public class AgentsRoutes {
             UserMessage human = Attachments.humanMessage(body.message(), imageMeta);
             messagesInput.add(human);
             // 附件元数据落到图状态 extras（历史回放由 human 消息承载）。
-            List<Map<String, Object>> attachmentsMeta = new ArrayList<>();
+            List<Map<String, Object>> attachmentsMetaCopy = new ArrayList<>();
             for (UploadedFileInfo info : attachmentInfos) {
-                attachmentsMeta.add(Attachments.metaOf(info.fileId(), info.filename(),
+                attachmentsMetaCopy.add(Attachments.metaOf(info.fileId(), info.filename(),
                         info.format(), info.pages(), info.truncated(), info.textLen(), info.warning()));
             }
-            // 元数据随本轮输入合并进状态（execute 后由 GraphState extras 承载）。
-            Map<String, Object> inputExtra = new LinkedHashMap<>();
-            inputExtra.put("attachments", Map.of(String.valueOf(messagesInput.size() - 1), attachmentsMeta));
-            inputExtra.putAll(planSeed);
-            return startStream(graph, messagesInput, inputExtra, config, userThreadId, userId, module, response,
-                    body.attachments());
+            // 元数据随本轮输入合并进状态（execute 后由 GraphState extras 承载）；
+            // 树形态（ADR-013）下同时进 human 节点的 attachments_json（历史链路）。
+            attachmentsMeta = attachmentsMetaCopy;
+            attachExtra.put("attachments", Map.of(String.valueOf(messagesInput.size() - 1), attachmentsMeta));
+        } else {
+            messagesInput.add(UserMessage.from(body.message()));
         }
-        messagesInput.add(UserMessage.from(body.message()));
-        // 会话索引 upsert（S1）由 startStream 统一执行（#141：非附件分支
-        // 不再先行写一次——双写既放大写入量，两次写之间失败还会留下
-        // 不一致标题；Python 侧恰一次）。
-        return startStream(graph, messagesInput, planSeed, config, userThreadId, userId, module, response, null);
+        // 种子键统一收口：附件 extras（attachments 表）与 planner 延续种子。
+        Map<String, Object> inputExtra = new LinkedHashMap<>();
+        inputExtra.putAll(attachExtra);
+        inputExtra.putAll(planSeed);
+        // ── 会话消息树（ADR-013）：树准备作为 Supplier 交给 startStream，
+        // 在并发闸门通过之后执行——闸门 429 的请求不认领/不落树（
+        // runGateRejectionDoesNotClaimThreadIndex 语义保持），而认领又必须
+        // 先于树写（审查 P1-1：认领晚于树落库的并发窗口会让跨用户首发的
+        // 败方把 human 节点写进胜方线程）——两个约束把树准备钉在闸门与
+        // 开流之间。
+        final List<Map<String, Object>> metaForTree = attachmentsMeta;
+        final java.util.function.Supplier<Runnable> treeHooks = () -> {
+            String turnNodeId = treePrepare(graph, body, messagesInput, config,
+                    fullThreadId, userThreadId, userId, module, metaForTree);
+            if (turnNodeId == null) {
+                return null;
+            }
+            // 树回写钩子：轮次正常完成后锁内按身份键对齐追加 AI/tool 尾巴
+            // （锚点=本轮 human 节点）。锁等待超时自弃——本轮回写丢失由
+            // 下轮物化自愈（不阻塞 SSE 收尾；对齐 Python 回写钩子语义）。
+            return () -> {
+                try (TreeService.Lock ignored =
+                         TreeService.writeLock(runtime.redis(), fullThreadId)) {
+                    GraphState tail = graph.getState(config);
+                    TreeService.appendTurnTail(runtime.threadIndex(), fullThreadId,
+                            tail == null ? List.of() : tail.messages(), turnNodeId);
+                } catch (RuntimeException e) {
+                    // 自弃（含锁等待超时）：下轮物化自愈。
+                }
+            };
+        };
+        return startStream(graph, messagesInput, inputExtra, config, userThreadId, userId, module,
+                response, body.attachments() == null ? null : body.attachments(), treeHooks);
+    }
+
+    /**
+     * invoke 的树准备（ADR-013，树写临界区；store 缺席零开销跳过）：原子
+     * 认领属主（先于一切树写——P1-1 顺序），锁内迁移遗留线程 → 解析挂载
+     * 父节点（显式 parent_node_id=从此分岔；缺省=活跃叶子；regenerate=
+     * 沿 parent 链向上找最近 human，或校验显式指定的 human 节点）→
+     * human 落树/推进指针 → 物化父链（锁内——P2-5：锁外物化的并发窗口
+     * 会把本轮 LLM 输入换成对方分支的祖先链，即时污染）。regenerate 不
+     * 落 human 节点（重发既有 human 原文，产生 AI 兄弟分支）。
+     *
+     * @return 本轮 human 节点 id（回写锚点）；regenerate=锚点 human 的
+     *         节点 id；树缺席返回 null（旧线性语义）
+     */
+    private String treePrepare(CompiledGraph graph, InvokeRequest body,
+                               List<ChatMessage> messagesInput, RunConfig config,
+                               String fullThreadId, String userThreadId, String userId,
+                               String module, List<Map<String, Object>> attachmentsMeta) {
+        var treeStore = runtime.threadIndex();
+        if (treeStore == null) {
+            return null;
+        }
+        boolean regenerate = body.regenerateFlag();
+        // 原子认领（S1）：缺席则按本用户插入；属主不符 404 掩蔽。标题语义
+        // 对齐 Python（title=body.message 前 60；regenerate 时空串仅命中
+        // 索引行已删的边界场景，正常 regenerate 走认领的刷新路径）。
+        String title = regenerate || body.message() == null ? userThreadId
+                : body.message().substring(0, Math.min(60, body.message().length()));
+        var claimed = treeStore.claimThreadIndex(
+                io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord.create(
+                        fullThreadId, userId, module, title));
+        if (!claimed.userId().equals(userId)) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
+        }
+        // 树写用请求模块图（消息面与线程命名空间一致；mode=plan 的轮也挂
+        // 在请求模块名下——决策 5）。
+        CompiledGraph messageGraph = runtime.graph(module);
+        try (TreeService.Lock ignored = TreeService.writeLock(runtime.redis(), fullThreadId)) {
+            // 可变副本：append 后把新节点加进本地列表（路径装配需要它——
+            // 避免重读；Python nodes.append 同义）。
+            List<MessageNodeRecord> nodes = new ArrayList<>(TreeService.ensureThreadTree(
+                    treeStore, messageGraph, config, fullThreadId));
+            // 解析挂载父节点（_resolve_tree_parent 的 Java 对等）。
+            String pointer = treeStore.getCurrentNode(fullThreadId);
+            MessageNodeRecord parentNode = null;
+            if (body.parentNodeId() != null && !body.parentNodeId().isEmpty()) {
+                for (MessageNodeRecord node : nodes) {
+                    if (node.nodeId().equals(body.parentNodeId())) {
+                        if (node.deletedAt() != null) {
+                            throw new HttpError(404, ErrorCode.NOT_FOUND,
+                                    "分岔节点不存在：" + body.parentNodeId());
+                        }
+                        if (regenerate && !"human".equals(node.role())) {
+                            throw new HttpError(400, ErrorCode.BAD_REQUEST,
+                                    "重新生成的挂载点必须是用户消息（节点 "
+                                            + body.parentNodeId() + " 不是）");
+                        }
+                        parentNode = node;
+                        break;
+                    }
+                }
+                if (parentNode == null) {
+                    throw new HttpError(404, ErrorCode.NOT_FOUND,
+                            "分岔节点不存在：" + body.parentNodeId());
+                }
+            } else {
+                // 缺省：活跃叶子（指针优先，退化 seq 最大存活节点）。
+                if (pointer != null) {
+                    for (MessageNodeRecord node : nodes) {
+                        if (node.nodeId().equals(pointer) && node.deletedAt() == null) {
+                            parentNode = node;
+                            break;
+                        }
+                    }
+                }
+                if (parentNode == null && !nodes.isEmpty()) {
+                    parentNode = nodes.get(nodes.size() - 1);
+                }
+                if (regenerate) {
+                    // regenerate 缺省解析落在非 human 节点（首轮完成后指针
+                    // 在 AI 叶子上——前端自然的 {"regenerate": true}）：沿
+                    // parent 链向上找最近 human（审查 P2-7 兜底，不再必然 400）。
+                    parentNode = nearestHumanAbove(nodes, parentNode);
+                    if (parentNode == null) {
+                        throw new HttpError(400, ErrorCode.BAD_REQUEST,
+                                "会话还没有用户消息，无法重新生成");
+                    }
+                }
+            }
+            if (regenerate) {
+                // 重新生成：不追加 human 节点——本轮输入从既有 human 节点
+                // 重建（移除原构造的 human，放重建消息保持尾部位置）。
+                messagesInput.remove(messagesInput.size() - 1);
+                messagesInput.add((ChatMessage) TreeNodes.toChatMessage(parentNode));
+                treeStore.setCurrentNode(fullThreadId, parentNode.nodeId());
+                return parentNode.nodeId();
+            }
+            // 常规分岔/续聊：human 落树 + 推进指针。
+            ChatMessage human = null;
+            for (int i = messagesInput.size() - 1; i >= 0; i--) {
+                if (messagesInput.get(i) instanceof UserMessage userMessage) {
+                    human = userMessage;
+                    break;
+                }
+            }
+            if (human == null) {
+                return null; // 防御：无 human 输入（不落树）
+            }
+            int seq = treeStore.nextNodeSeq(fullThreadId);
+            String attachmentsJson = attachmentsMeta == null || attachmentsMeta.isEmpty()
+                    ? "[]" : TreeNodes.toJson(attachmentsMeta);
+            MessageNodeRecord humanNode = TreeNodes.fromChatMessage(human, fullThreadId,
+                    parentNode == null ? null : parentNode.nodeId(), seq, attachmentsJson);
+            treeStore.appendNode(humanNode);
+            nodes.add(humanNode); // 锁内的路径构建需要它（避免重读）
+            treeStore.setCurrentNode(fullThreadId, humanNode.nodeId());
+            // 物化父链（root→human 的祖先，不含 human 自身——human 随本轮
+            // astream 输入进 state）。锁内执行（P2-5）。
+            List<MessageNodeRecord> path = TreeNodes.buildPath(nodes, humanNode.nodeId());
+            TreeService.materializeBranch(treeStore, messageGraph, config, fullThreadId,
+                    path.subList(0, path.size() - 1));
+            return humanNode.nodeId();
+        } catch (TreeService.TreeBusyError e) {
+            throw new HttpError(503, ErrorCode.THREAD_BUSY, e.getMessage());
+        } catch (TreeNodes.TreeError e) {
+            throw new HttpError(400, ErrorCode.BAD_REQUEST, e.getMessage());
+        }
+    }
+
+    /** 沿 parent 链向上找最近的人类节点（regenerate 挂载点兜底）。 */
+    private static MessageNodeRecord nearestHumanAbove(List<MessageNodeRecord> nodes,
+                                                       MessageNodeRecord from) {
+        if (from == null) {
+            return null;
+        }
+        Map<String, MessageNodeRecord> byId = new LinkedHashMap<>();
+        for (MessageNodeRecord node : nodes) {
+            byId.put(node.nodeId(), node);
+        }
+        String cursor = from.parentId();
+        int guard = nodes.size() + 1;
+        while (cursor != null && guard-- > 0) {
+            MessageNodeRecord node = byId.get(cursor);
+            if (node == null || node.deletedAt() != null) {
+                break;
+            }
+            if ("human".equals(node.role())) {
+                return node;
+            }
+            cursor = node.parentId();
+        }
+        // from 自身就是 human（指针恰在 human 上的罕见形态）。
+        return "human".equals(from.role()) ? from : null;
     }
 
     /**
@@ -414,6 +616,19 @@ public class AgentsRoutes {
                                    String userThreadId, String userId, String module,
                                    jakarta.servlet.http.HttpServletResponse response,
                                    List<String> attachmentFileIds) {
+        return startStream(graph, messagesInput, extra, config, userThreadId, userId, module,
+                response, attachmentFileIds, null);
+    }
+
+    /** 全参形态（ADR-013）：{@code treeHooks} 在闸门通过后调用一次——产出
+     * 树回写钩子（在记忆 capture 之前跑；两个钩子各自失败安全、互不影响；
+     * SSE 收尾路径不因钩子阻塞）。null 或返回 null = 无树面（旧语义）。 */
+    private SseEmitter startStream(CompiledGraph graph, List<ChatMessage> messagesInput,
+                                   Map<String, Object> extra, RunConfig config,
+                                   String userThreadId, String userId, String module,
+                                   jakarta.servlet.http.HttpServletResponse response,
+                                   List<String> attachmentFileIds,
+                                   java.util.function.Supplier<Runnable> treeHooks) {
         // SSE 代理头（对应 Python sse.py _SSE_HEADERS 挂在 StreamingResponse
         // 上）：no-cache 防中间层缓存事件流；X-Accel-Buffering 关掉 nginx 的
         // proxy_buffering——缺了它 delta 会被缓冲到流结束才一次性下发。
@@ -435,27 +650,28 @@ public class AgentsRoutes {
         // 取消全路径恰好一次）。
         boolean opened = false;
         try {
-            // 会话索引原子认领（S1）：标题取首条 human 消息前 60 字符。缺席则
-            // 按本用户插入，在席且属主一致则仅刷新 updated_at，属主不符则不
-            // 改动并以 404 拒绝——invoke 开头的预检与这里的认领之间属主被
-            // 并发改变（删除后被他人首发）由权威行兜底，属主永不翻转。
-            if (runtime.threadIndex() != null) {
-                String title = messagesInput.stream()
-                        .filter(m -> m instanceof UserMessage)
-                        .map(m -> MessageSerializers.extractText(m))
-                        .filter(t -> !t.isEmpty())
-                        .findFirst()
-                        .map(t -> t.substring(0, Math.min(60, t.length())))
-                        .orElse(userThreadId);
-                var claimed = runtime.threadIndex().claimThreadIndex(
-                        io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord.create(
-                                config.threadId(), userId, module, title));
-                if (!claimed.userId().equals(userId)) {
-                    throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
-                }
-            }
+            // 会话索引原子认领（S1）已上移到 invoke 的 treePrepare（ADR-013
+            // 接线：属主权威行必须先于树写临界区落定，审查 P1-1）——树缺席
+            // 时无需认领（无索引即无属主语义）。resume 端点以 threadOwnerOr404
+            // 校验属主，不经此处。
+            // 树准备（ADR-013）：闸门通过后执行（认领先于树写、429 不落树，
+            // 两个约束在这里交汇）。
+            Runnable treeHook = treeHooks == null ? null : treeHooks.get();
             // 记忆形成（M6c）：轮次正常完成后在后台跑抽取/整合/画像/摘要。
-            Runnable onComplete = buildCaptureHook(module, userThreadId, graph, config);
+            // 树回写（ADR-013）先于 capture（回写是毫秒级存储操作，capture
+            // 是秒级 LLM 管线——顺序不互相阻塞；两者失败安全互不影响）。
+            Runnable capture = buildCaptureHook(module, userThreadId, graph, config);
+            Runnable onComplete;
+            if (treeHook == null) {
+                onComplete = capture;
+            } else if (capture == null) {
+                onComplete = treeHook;
+            } else {
+                onComplete = () -> {
+                    treeHook.run();
+                    capture.run();
+                };
+            }
             // 附件元数据并入状态 extras（对应 Python 把 meta 挂在
             // HumanMessage.additional_kwargs 随 checkpoint 持久化；langchain4j
             // 消息对象无元数据承载，改由 extras 承载）。键用“绝对消息下标”
@@ -508,7 +724,8 @@ public class AgentsRoutes {
             // （int * 1000L，溢出不进门）。
             try {
                 SseEmitter emitter = SseStreams.open(graph, messagesInput, effectiveExtra, config, userThreadId,
-                        onComplete, runGate::exit, runtime.settings().agentSseTimeoutSeconds * 1000L);
+                        onComplete, runGate::exit, runtime.settings().agentSseTimeoutSeconds * 1000L,
+                        runtime.redis());
                 opened = true;
                 return emitter;
             } catch (RuntimeException e) {
@@ -717,8 +934,42 @@ public class AgentsRoutes {
         validateThreadId(threadId);
         CompiledGraph graph = graphOr404(module);
         threadOwnerOr404(module, threadId, userId);
-        GraphState snapshot = graph.getState(new RunConfig(new ThreadId(module, threadId).toString(),
-                userId, runtime.settings().agentRecursionLimit));
+        String fullThreadId = new ThreadId(module, threadId).toString();
+        RunConfig config = new RunConfig(fullThreadId, userId,
+                runtime.settings().agentRecursionLimit);
+        // 树在位（ADR-013）：从 message_nodes 沿活跃指针读——树是会话的
+        // 唯一事实源，每条消息带 node_id（前端树交互的锚点）。ensureThreadTree
+        // 是"见空即迁移"的写操作，必须持树写锁（审查 P1-2：并发首访——前端
+        // 恢复会话与树面板/双标签页——不持锁会各迁移一条根链，树永久污染）。
+        // 树缺席（存储后端不可用）降级为旧版 checkpointer 快照读取。
+        var treeStore = runtime.threadIndex();
+        if (treeStore != null) {
+            List<Map<String, Object>> messages;
+            try (TreeService.Lock ignored = TreeService.writeLock(runtime.redis(), fullThreadId)) {
+                List<MessageNodeRecord> nodes = TreeService.ensureThreadTree(
+                        treeStore, runtime.graph(module), config, fullThreadId);
+                String pointer = treeStore.getCurrentNode(fullThreadId);
+                List<MessageNodeRecord> path;
+                if (pointer == null) {
+                    path = List.of();
+                } else {
+                    try {
+                        path = TreeNodes.buildPath(nodes, pointer);
+                    } catch (TreeNodes.TreeError e) {
+                        path = List.of(); // 指针漂移：空历史（下轮物化自愈）
+                    }
+                }
+                messages = TreeNodes.historyNodes(path);
+            } catch (TreeService.TreeBusyError e) {
+                throw new HttpError(503, ErrorCode.THREAD_BUSY, e.getMessage());
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("thread_id", threadId);
+            out.put("module", module);
+            out.put("messages", messages);
+            return out;
+        }
+        GraphState snapshot = graph.getState(config);
         List<Map<String, Object>> messages = new ArrayList<>();
         if (snapshot != null) {
             Map<String, Object> extra = snapshot.extra();
@@ -738,6 +989,79 @@ public class AgentsRoutes {
         out.put("module", module);
         out.put("messages", messages);
         return out;
+    }
+
+    // ── GET /{module}/threads/{thread_id}/events：只读事件镜像（ADR-012）──
+
+    /**
+     * 线程事件的只读 SSE 镜像（ADR-012 Java 对等）：订阅 Redis 频道
+     * {@code sse:{thread_id}} 并转发镜像事件——多实例部署下可从任一实例
+     * 观察正在发生的对话轮。Pub/Sub 是 at-most-once：订阅建立前与 Redis
+     * 抖动期间的事件不补发；主对话流仍是 invoke/resume 请求内闭环，镜像
+     * 缺席不影响正确性。未启用 Redis 时 503（能力未开启，不是故障）。
+     *
+     * <p>形状差异（登记 docs/java-differences.md）：SSE event 名固定
+     * {@code mirror}（payload 是契约事件的 JSON）——Java 侧镜像管道在
+     * 出队点发布的是序列化文本，事件名反推需要反序列化往返，观察面（运维
+     * 旁路）不消费 event 名，前端主对话流不经此端点。
+     */
+    @org.springframework.web.bind.annotation.GetMapping(
+            "/{module}/threads/{thread_id}/events")
+    public org.springframework.web.servlet.mvc.method.annotation.SseEmitter observeThreadEvents(
+            @PathVariable("module") String module,
+            @PathVariable("thread_id") String threadId,
+            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
+        validateThreadId(threadId);
+        if (!knownModule(module)) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "unknown module '" + module + "'");
+        }
+        threadOwnerOr404(module, threadId, userId);
+        var redis = runtime.redis();
+        if (redis == null) {
+            throw new HttpError(503, ErrorCode.STORAGE_UNAVAILABLE,
+                    "SSE 事件镜像未启用（REDIS_ENABLED=false）");
+        }
+        var emitter = new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L);
+        var subscription = redis.subscribe(SseStreams.sseChannel(threadId));
+        AtomicBoolean closed = new AtomicBoolean(false);
+        Runnable close = () -> {
+            if (closed.compareAndSet(false, true)) {
+                subscription.close();
+            }
+        };
+        emitter.onCompletion(close);
+        emitter.onTimeout(close);
+        emitter.onError(t -> close.run());
+        Thread relay = new Thread(() -> {
+            try {
+                emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter
+                        .event().name("ping").data("{}"));
+                while (!closed.get()) {
+                    String payload = subscription.nextMessage(15);
+                    if (payload == null) {
+                        // 空闲心跳（对齐 Python _heartbeat 的 15s ping）。
+                        emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter
+                                .event().name("ping").data("{}"));
+                        continue;
+                    }
+                    emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter
+                            .event().name("mirror").data(payload));
+                }
+            } catch (Exception e) {
+                if (!closed.get()) {
+                    emitter.completeWithError(e);
+                }
+            } finally {
+                close.run();
+            }
+        }, "sse-mirror-relay");
+        relay.setDaemon(true);
+        relay.start();
+        return emitter;
     }
 
     // ── POST /{module}/threads/{thread_id}/steer：运行中插话（#7）────────
@@ -891,10 +1215,26 @@ public class AgentsRoutes {
         }
         // 空输入续跑：快照即全部上下文（startStream 的空标题回退 userThreadId）。
         // threadId/身份维持请求模块（决策 5——线程命名空间不变，仅执行图切换）。
+        // resume 轮的树回写：锚点取中断轮的 human（afterNodeId=null → 回写
+        // 钩子内部退化取指针叶子——中断轮的树尾部已落，续轮尾巴自动接上）。
+        final CompiledGraph execGraph = graph;
+        // resume 轮的树回写：无树准备（锚点取指针叶子——中断轮的树尾部已
+        // 落，续轮尾巴自动接上）；钩子同样在闸门后由 Supplier 产出。
+        final java.util.function.Supplier<Runnable> resumeTreeHooks =
+                runtime.threadIndex() == null ? null : () -> () -> {
+                    try (TreeService.Lock ignored =
+                             TreeService.writeLock(runtime.redis(), fullThreadId)) {
+                        GraphState tail = execGraph.getState(config);
+                        TreeService.appendTurnTail(runtime.threadIndex(), fullThreadId,
+                                tail == null ? List.of() : tail.messages(), null);
+                    } catch (RuntimeException e) {
+                        // 自弃（含锁等待超时）：下轮物化自愈。
+                    }
+                };
         return startStream(graph, List.of(), java.util.Map.of(),
                 new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit,
                         entryOverride),
-                threadId, userId, module, response, null);
+                threadId, userId, module, response, null, resumeTreeHooks);
     }
 
     // ── POST /{module}/threads/{thread_id}/approvals/{call_id}：审批决定 ─

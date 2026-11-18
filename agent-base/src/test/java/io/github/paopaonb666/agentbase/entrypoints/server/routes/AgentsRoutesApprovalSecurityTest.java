@@ -154,11 +154,23 @@ class AgentsRoutesApprovalSecurityTest {
                         return owner == null ? null
                                 : ThreadIndexRecord.create(fullThreadId, owner, "chat", "标题");
                     }
-                    // 原子认领：属主在席即返回权威行（startStream 的 claim
+                    // 原子认领：属主在席即返回权威行（treePrepare 的 claim
                     // 比对 claimed.userId()——null 会在生产语义之外 NPE）。
                     if ("claimThreadIndex".equals(method.getName())) {
                         return owner == null ? null
                                 : ThreadIndexRecord.create(fullThreadId, owner, "chat", "标题");
+                    }
+                    if ("nextNodeSeq".equals(method.getName())) {
+                        return 0;
+                    }
+                    if ("listNodes".equals(method.getName())) {
+                        return List.of();
+                    }
+                    if ("setCurrentNode".equals(method.getName())) {
+                        return Boolean.TRUE;
+                    }
+                    if ("updateNodeMeta".equals(method.getName())) {
+                        return Boolean.FALSE;
                     }
                     return null;
                 });

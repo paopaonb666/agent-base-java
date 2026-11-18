@@ -36,8 +36,40 @@ final class CoreStoreDdl {
               updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             )""";
 
+    /** message_nodes 的 sqlite DDL（逐条复制 Python ddl.py 的 _MESSAGE_NODES_SQLITE）。 */
+    static final String SQLITE_MESSAGE_NODES = """
+            CREATE TABLE IF NOT EXISTS message_nodes (
+              node_id VARCHAR(32) PRIMARY KEY,
+              seq INTEGER NOT NULL DEFAULT 0,
+              thread_id VARCHAR(190) NOT NULL,
+              parent_id VARCHAR(32),
+              msg_id VARCHAR(64) NOT NULL DEFAULT '',
+              role VARCHAR(16) NOT NULL,
+              content TEXT NOT NULL DEFAULT '',
+              content_json INTEGER NOT NULL DEFAULT 0,
+              tool_calls_json TEXT NOT NULL DEFAULT '[]',
+              tool_call_id VARCHAR(64) NOT NULL DEFAULT '',
+              name VARCHAR(128) NOT NULL DEFAULT '',
+              status VARCHAR(16) NOT NULL DEFAULT '',
+              attachments_json TEXT NOT NULL DEFAULT '[]',
+              label VARCHAR(120) NOT NULL DEFAULT '',
+              starred INTEGER NOT NULL DEFAULT 0,
+              archived INTEGER NOT NULL DEFAULT 0,
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              deleted_at TIMESTAMP
+            )""";
+
+    /** tree_pointers 的 sqlite DDL（逐条复制 Python ddl.py 的 _TREE_POINTERS_SQLITE）。 */
+    static final String SQLITE_TREE_POINTERS = """
+            CREATE TABLE IF NOT EXISTS tree_pointers (
+              thread_id VARCHAR(190) PRIMARY KEY,
+              current_node_id VARCHAR(32) NOT NULL,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )""";
+
     /** sqlite 建表自举顺序。 */
-    static final List<String> SQLITE_DDLS = List.of(SQLITE_THREAD_INDEX, SQLITE_PLAN_SNAPSHOTS);
+    static final List<String> SQLITE_DDLS = List.of(SQLITE_THREAD_INDEX, SQLITE_PLAN_SNAPSHOTS,
+            SQLITE_MESSAGE_NODES, SQLITE_TREE_POINTERS);
 
     /** 属主索引：线程列表按 (user_id, module, updated_at) 走索引。 */
     static final List<String> SQLITE_INDEXES = List.of(
@@ -69,6 +101,43 @@ final class CoreStoreDdl {
               PRIMARY KEY (`thread_id`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
 
+    /** message_nodes 的 MySQL DDL（逐条复制 Python ddl.py 的 _MESSAGE_NODES_MYSQL，
+     * 含 alembic 0010 的两枚索引——与仓库"惰性建表先行 + IF NOT EXISTS 幂等"惯例一致）。 */
+    static final String MYSQL_MESSAGE_NODES = """
+            CREATE TABLE IF NOT EXISTS `message_nodes` (
+              `node_id` VARCHAR(32) NOT NULL,
+              `seq` BIGINT NOT NULL DEFAULT 0,
+              `thread_id` VARCHAR(190) NOT NULL,
+              `parent_id` VARCHAR(32) NULL,
+              `msg_id` VARCHAR(64) NOT NULL DEFAULT '',
+              `role` VARCHAR(16) NOT NULL,
+              `content` LONGTEXT NOT NULL,
+              `content_json` INT NOT NULL DEFAULT 0,
+              `tool_calls_json` LONGTEXT NOT NULL,
+              `tool_call_id` VARCHAR(64) NOT NULL DEFAULT '',
+              `name` VARCHAR(128) NOT NULL DEFAULT '',
+              `status` VARCHAR(16) NOT NULL DEFAULT '',
+              `attachments_json` LONGTEXT NOT NULL,
+              `label` VARCHAR(120) NOT NULL DEFAULT '',
+              `starred` INT NOT NULL DEFAULT 0,
+              `archived` INT NOT NULL DEFAULT 0,
+              `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `deleted_at` TIMESTAMP NULL,
+              PRIMARY KEY (`node_id`),
+              KEY `idx_nodes_thread` (`thread_id`, `seq`),
+              KEY `idx_nodes_parent` (`thread_id`, `parent_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
+
+    /** tree_pointers 的 MySQL DDL（逐条复制 Python ddl.py 的 _TREE_POINTERS_MYSQL）。 */
+    static final String MYSQL_TREE_POINTERS = """
+            CREATE TABLE IF NOT EXISTS `tree_pointers` (
+              `thread_id` VARCHAR(190) NOT NULL,
+              `current_node_id` VARCHAR(32) NOT NULL,
+              `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`thread_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
+
     /** MySQL 建表顺序（运行时惰性执行，{@code CREATE TABLE IF NOT EXISTS} 幂等）。 */
-    static final List<String> MYSQL_DDLS = List.of(MYSQL_THREAD_INDEX, MYSQL_PLAN_SNAPSHOTS);
+    static final List<String> MYSQL_DDLS = List.of(MYSQL_THREAD_INDEX, MYSQL_PLAN_SNAPSHOTS,
+            MYSQL_MESSAGE_NODES, MYSQL_TREE_POINTERS);
 }

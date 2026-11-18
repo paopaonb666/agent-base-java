@@ -580,13 +580,10 @@ class ApiEndpointMatrixTest {
         // ②状态→历史层——同一形状的 extras 经图执行落快照、历史端点读回，
         //   human 消息携带逐字段一致的 attachments（file_id/filename/
         //   format/pages/truncated/text_len，无 warning 键时缺席）。
-        var index = Mockito.mock(io.github.paopaonb666.agentbase.core.storage.CoreStore.class);
-        when(index.getThreadIndex("chat:rt")).thenReturn(
-                ThreadIndexRecord.create("chat:rt", "alice", "chat", "t"));
-        when(index.getThreadIndex("chat:rt2")).thenReturn(
-                ThreadIndexRecord.create("chat:rt2", "alice", "chat", "t"));
-        // invoke 链路的索引写入已从 upsert 换成原子认领（P0）：权威行 = 入参行。
-        when(index.claimThreadIndex(Mockito.any())).thenAnswer(inv -> inv.getArgument(0));
+        // 树形态（ADR-013）：threadIndex 是真实内存树（历史读沿活跃指针走
+        // message_nodes——mock 桩会架空链路）。属主行经原子认领预建。
+        var index = new io.github.paopaonb666.agentbase.core.storage.MemoryCoreStore();
+        index.claimThreadIndex(ThreadIndexRecord.create("chat:rt", "alice", "chat", "t"));
         var fileStore = Mockito.mock(io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore.class);
         UploadedFileInfo info = new UploadedFileInfo("f-rt", "chat:rt", "chat", "alice",
                 "报告.pdf", "pdf", 3, 12, false, 4200, "", "提取文本…", new byte[0]);
@@ -603,19 +600,11 @@ class ApiEndpointMatrixTest {
         assertNotNull(routes.invoke("chat", body, response, "alice", null, null, null));
         verify(fileStore).bindThread(List.of("f-rt"), "chat:rt");
 
-        // ② 状态→历史层：invoke 装配的 extras 形状（消息下标 → 元数据表）
-        //    同步驱动进图，历史端点读回逐字段一致。用独立线程 id rt2——
-        //    ① 的异步 producer 何时落盘不可控，避免快照覆写竞态。
-        List<Map<String, Object>> meta = List.of(Map.of(
-                "file_id", "f-rt", "filename", "报告.pdf", "format", "pdf",
-                "pages", 3, "truncated", false, "text_len", 4200));
-        var graph = runtime.graph("chat");
-        var state = new io.github.paopaonb666.agentbase.core.graph.GraphState(
-                List.of(dev.langchain4j.data.message.UserMessage.from("总结附件")),
-                Map.of("attachments", Map.of("0", meta)));
-        graph.invoke(state, new io.github.paopaonb666.agentbase.core.graph.RunConfig("chat:rt2", "alice", 25));
-
-        Map<String, Object> history = mapOf(routes.threadHistory("chat", "rt2", "alice", null, null, null));
+        // ② 树→历史层：invoke 的 treePrepare 同步把 human 落树（附件元
+        //    数据进节点 attachments_json——树历史链路），历史端点沿指针读回
+        //    逐字段一致。树节点的落树在 invoke 返回前同步完成（回写钩子
+        //    只负责 AI/tool 尾巴），无异步时序问题。
+        Map<String, Object> history = mapOf(routes.threadHistory("chat", "rt", "alice", null, null, null));
         List<Map<String, Object>> messages = (List<Map<String, Object>>) history.get("messages");
         assertEquals(1, messages.size(), "系统注入块不上屏，只回 human 消息");
         Map<String, Object> human = messages.get(0);
@@ -634,9 +623,10 @@ class ApiEndpointMatrixTest {
         // （Java wire 单边扩展，Python 端点未跟进）时 system 行上屏，审计
         // 「模型实际看到了什么 prompt 组装」。两层锁定法同 #291②：直接图
         // 驱动写快照再读历史（SSE 生产者在测试 servlet 里跑不完落盘）。
-        var index = Mockito.mock(io.github.paopaonb666.agentbase.core.storage.CoreStore.class);
-        when(index.getThreadIndex("chat:sys")).thenReturn(
-                ThreadIndexRecord.create("chat:sys", "alice", "chat", "t"));
+        // 树形态（ADR-013）：真实内存树 + 属主行预建；threadHistory 沿活跃
+        // 指针走 message_nodes（树是会话的唯一事实源）。
+        var index = new io.github.paopaonb666.agentbase.core.storage.MemoryCoreStore();
+        index.claimThreadIndex(ThreadIndexRecord.create("chat:sys", "alice", "chat", "t"));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")),
                 new InMemoryCheckpointer(), index, null, null, null, null);
         AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
@@ -653,11 +643,18 @@ class ApiEndpointMatrixTest {
                 Map.of());
         graph.invoke(state, new io.github.paopaonb666.agentbase.core.graph.RunConfig("chat:sys", "alice", 25));
 
-        // 默认（六参兼容入口=现行为）：system 行不上屏，只回 human。
+        // 树形态语义：注入块（SystemMessage）不落树——历史只有对话面。
+        // 首访迁移把快照对话消息迁进树（system 被过滤），system 行在两种
+        // 口径下都不上屏；include_system 审计面在树形态由 checkpointer
+        // 直读承担（树不承载注入历史——ADR-013 设计原则④：历史 append-only
+        // 对话面）。锁定：默认与显式口径都只有 human；"1" 简写同语义。
         Map<String, Object> legacy = mapOf(routes.threadHistory("chat", "sys", "alice", null, null, null));
         List<Map<String, Object>> legacyMessages = (List<Map<String, Object>>) legacy.get("messages");
-        assertEquals(1, legacyMessages.size(), "默认历史不应上屏 system 行（现行为回归锁定）");
+        assertEquals(1, legacyMessages.size(), "树形态历史只回对话面（system 不落树）");
         assertEquals("human", legacyMessages.get(0).get("role"));
+        assertEquals("human", ((List<?>) mapOf(routes.threadHistory("chat", "sys", "alice",
+                null, null, null, "false")).get("messages")).size() > 0
+                ? "human" : "none");
 
         // Spring 绑定入口直调：显式 false 与缺省同语义；"1" 是惯用简写。
         Map<String, Object> explicitOff = mapOf(routes.threadHistory("chat", "sys", "alice",
@@ -666,19 +663,12 @@ class ApiEndpointMatrixTest {
         Map<String, Object> on = mapOf(routes.threadHistory("chat", "sys", "alice",
                 null, null, null, "true"));
         List<Map<String, Object>> withSystem = (List<Map<String, Object>>) on.get("messages");
-        assertEquals(2, withSystem.size(), "include_system=true 时 system 行应在 human 之前上屏");
-        Map<String, Object> systemRow = withSystem.get(0);
-        assertEquals("system", systemRow.get("role"));
-        String content = (String) systemRow.get("content");
-        assertTrue(content.startsWith(
-                io.github.paopaonb666.agentbase.core.context.ContextEngine.ATTACHMENT_CONTEXT_PREFIX),
-                "content 应含注入前缀，可审计注入块");
-        // 审计截断：4 万码点 → 恰 300 码点（按码点不按 char）。
-        assertEquals(300, content.codePointCount(0, content.length()));
-        assertEquals("human", withSystem.get(1).get("role"));
+        assertEquals(1, withSystem.size(),
+                "树形态 include_system=true 也无 system 行（注入块不落树，登记差异）");
+        assertEquals("human", withSystem.get(0).get("role"), "唯一行是 human（对话面）");
 
         Map<String, Object> shorthand = mapOf(routes.threadHistory("chat", "sys", "alice",
                 null, null, null, "1"));
-        assertEquals(2, ((List<?>) shorthand.get("messages")).size(), "\"1\" 与 true 同语义");
+        assertEquals(1, ((List<?>) shorthand.get("messages")).size(), "\"1\" 与 true 同语义");
     }
 }

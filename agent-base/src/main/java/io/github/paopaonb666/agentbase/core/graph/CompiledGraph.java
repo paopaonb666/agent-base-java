@@ -524,6 +524,19 @@ public final class CompiledGraph {
         return checkpointer == null ? null : checkpointer.get(config.threadId());
     }
 
+    /**
+     * 整行覆盖式写快照（消息树物化专用，ADR-013）：jump/分岔后按目标分支
+     * 的 parent 链重建消息列表直接落盘——checkpointer 保持"活跃路径的执
+     * 行缓存"定位（历史快照不可变语义由整行覆盖承接：Java 快照只有最新
+     * 一行，无 langgraph 的 checkpoint 版本链）。run 之外的写面；压缩写回
+     * 走 {@link #compactThread} 的互斥入口，树物化由调用方持树写锁串行。
+     */
+    public void putState(RunConfig config, GraphState state) {
+        if (checkpointer != null) {
+            checkpointer.put(config.threadId(), state.copy());
+        }
+    }
+
     /** 删除线程（checkpointer 缺席为无操作）。 */
     public void deleteThread(RunConfig config) {
         if (checkpointer != null) {

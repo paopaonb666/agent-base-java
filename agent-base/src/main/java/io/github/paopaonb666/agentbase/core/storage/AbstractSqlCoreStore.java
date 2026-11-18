@@ -293,4 +293,157 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     public void deletePlan(String threadId) {
         execute("DELETE FROM plan_snapshots WHERE thread_id = ?", threadId);
     }
+
+    // ── 会话消息树（message_nodes + tree_pointers；ADR-013 数据面） ────
+
+    /** 一行 message_nodes 的列清单（读取顺序与 {@link #nodeFromRow} 对齐）。 */
+    private static final String NODE_COLUMNS =
+            "node_id, seq, thread_id, parent_id, msg_id, role, content, content_json,"
+                    + " tool_calls_json, tool_call_id, name, status, attachments_json,"
+                    + " label, starred, archived, created_at, deleted_at";
+
+    private MessageNodeRecord nodeFromRow(Object[] row) {
+        Double deletedAt = row[17] == null ? null : fromSqlTs(row[17]);
+        return new MessageNodeRecord(
+                str(row[0]),
+                str(row[2]),
+                row[3] == null ? null : str(row[3]),
+                str(row[5]),
+                str(row[6]),
+                toInt(row[7]) != 0,
+                str(row[8]),
+                str(row[9]),
+                str(row[10]),
+                str(row[11]),
+                str(row[12]),
+                str(row[13]),
+                toInt(row[14]) != 0,
+                toInt(row[15]) != 0,
+                fromSqlTs(row[16]),
+                toInt(row[1]),
+                deletedAt,
+                str(row[4]));
+    }
+
+    @Override
+    public int nextNodeSeq(String threadId) {
+        List<Object[]> rows = fetchAll(
+                "SELECT COALESCE(MAX(seq), 0) FROM message_nodes WHERE thread_id = ?", threadId);
+        return toInt(rows.isEmpty() ? 0 : rows.get(0)[0]) + 1;
+    }
+
+    @Override
+    public void appendNode(MessageNodeRecord node) {
+        int seq = node.seq() > 0 ? node.seq() : nextNodeSeq(node.threadId());
+        execute("INSERT INTO message_nodes (" + NODE_COLUMNS + ") VALUES ("
+                        + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+                node.nodeId(), seq, node.threadId(), node.parentId(), node.msgId(), node.role(),
+                node.content(), node.contentJson() ? 1 : 0, node.toolCallsJson(),
+                node.toolCallId(), node.name(), node.status(), node.attachmentsJson(),
+                node.label(), node.starred() ? 1 : 0, node.archived() ? 1 : 0,
+                toSqlTs(node.createdAt()),
+                node.deletedAt() == null ? null : toSqlTs(node.deletedAt()));
+    }
+
+    @Override
+    public MessageNodeRecord getNode(String threadId, String nodeId) {
+        List<Object[]> rows = fetchAll(
+                "SELECT " + NODE_COLUMNS + " FROM message_nodes"
+                        + " WHERE thread_id = ? AND node_id = ?",
+                threadId, nodeId);
+        return rows.isEmpty() ? null : nodeFromRow(rows.get(0));
+    }
+
+    @Override
+    public List<MessageNodeRecord> listNodes(String threadId, boolean includeDeleted) {
+        StringBuilder sql = new StringBuilder("SELECT ").append(NODE_COLUMNS)
+                .append(" FROM message_nodes WHERE thread_id = ?");
+        if (!includeDeleted) {
+            sql.append(" AND deleted_at IS NULL");
+        }
+        sql.append(" ORDER BY seq");
+        List<Object[]> rows = fetchAll(sql.toString(), threadId);
+        List<MessageNodeRecord> out = new ArrayList<>();
+        for (Object[] row : rows) {
+            out.add(nodeFromRow(row));
+        }
+        return out;
+    }
+
+    @Override
+    public boolean updateNodeMeta(String threadId, String nodeId, String label,
+                                  Boolean starred, Boolean archived) {
+        // 按需更新（对应 Python update_node_meta）：null 的字段不动。
+        List<String> sets = new ArrayList<>();
+        List<Object> params = new ArrayList<>();
+        if (label != null) {
+            sets.add("label = ?");
+            params.add(label.length() > 120 ? label.substring(0, 120) : label);
+        }
+        if (starred != null) {
+            sets.add("starred = ?");
+            params.add(starred ? 1 : 0);
+        }
+        if (archived != null) {
+            sets.add("archived = ?");
+            params.add(archived ? 1 : 0);
+        }
+        if (sets.isEmpty()) {
+            return getNode(threadId, nodeId) != null;
+        }
+        params.add(threadId);
+        params.add(nodeId);
+        return execute("UPDATE message_nodes SET " + String.join(", ", sets)
+                + " WHERE thread_id = ? AND node_id = ?", params.toArray()) > 0;
+    }
+
+    @Override
+    public int setNodesDeleted(String threadId, List<String> nodeIds, boolean deleted) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            return 0;
+        }
+        // IN 子句逐节点展开占位符（对应 Python 实现）。节点数受树规模约束
+        // （一次删除的子树），sqlite 变量上限的旧驱动（999）对千节点子树
+        // 分批执行兜底。
+        int affected = 0;
+        Object marker = deleted ? toSqlTs(epochNow()) : null;
+        for (int from = 0; from < nodeIds.size(); from += 500) {
+            List<String> batch = nodeIds.subList(from, Math.min(from + 500, nodeIds.size()));
+            StringJoiner marks = new StringJoiner(", ");
+            for (int i = 0; i < batch.size(); i++) {
+                marks.add("?");
+            }
+            List<Object> params = new ArrayList<>();
+            params.add(marker);
+            params.add(threadId);
+            params.addAll(batch);
+            affected += execute("UPDATE message_nodes SET deleted_at = ?"
+                    + " WHERE thread_id = ? AND node_id IN (" + marks + ")", params.toArray());
+        }
+        return affected;
+    }
+
+    @Override
+    public boolean setCurrentNode(String threadId, String nodeId) {
+        if (nodeId == null) {
+            execute("DELETE FROM tree_pointers WHERE thread_id = ?", threadId);
+            return true;
+        }
+        execute(replaceInto("tree_pointers", "thread_id", "current_node_id", "updated_at"),
+                threadId, nodeId, toSqlTs(epochNow()));
+        return true;
+    }
+
+    @Override
+    public String getCurrentNode(String threadId) {
+        List<Object[]> rows = fetchAll(
+                "SELECT current_node_id FROM tree_pointers WHERE thread_id = ?", threadId);
+        return rows.isEmpty() ? null : str(rows.get(0)[0]);
+    }
+
+    @Override
+    public void deleteNodesForThread(String threadId) {
+        execute("DELETE FROM message_nodes WHERE thread_id = ?", threadId);
+        execute("DELETE FROM tree_pointers WHERE thread_id = ?", threadId);
+    }
 }
