@@ -91,6 +91,14 @@ class AgentsRoutesApprovalSecurityTest {
     private static AgentRuntime buildRuntime(Map<String, AgentModule> modules,
                                              Object checkpointer, Object threadIndex)
             throws Exception {
+        return buildRuntime(modules, checkpointer, threadIndex,
+                Settings.load(Map.of("ENV", "development")));
+    }
+
+    private static AgentRuntime buildRuntime(Map<String, AgentModule> modules,
+                                             Object checkpointer, Object threadIndex,
+                                             Settings settings)
+            throws Exception {
         Constructor<AgentRuntime> ctor = AgentRuntime.class.getDeclaredConstructor(
                 Settings.class, io.github.paopaonb666.agentbase.core.llm.ModelRuntime.class,
                 Map.class, io.github.paopaonb666.agentbase.core.tools.ToolPool.class,
@@ -101,7 +109,7 @@ class AgentsRoutesApprovalSecurityTest {
                 io.github.paopaonb666.agentbase.core.storage.CoreStore.class,
                 AgentModule.PlanStorePort.class);
         ctor.setAccessible(true);
-        return ctor.newInstance(Settings.load(Map.of("ENV", "development")), null, modules,
+        return ctor.newInstance(settings, null, modules,
                 null, checkpointer, null, null, null, threadIndex, null);
     }
 
@@ -210,6 +218,12 @@ class AgentsRoutesApprovalSecurityTest {
                 "chat", "asec1", "c1", Map.of("decision", "approve"),
                 "mallory", null, null, null));
         assertEquals(404, error.status());
+        // 钉力补强（质量门审计③）：注释声称"绝不能落账"——必须断言账本
+        // 确实没有 mallory 的决定（threadOwnerOr404 在 record 之前的顺序
+        // 被显式锁死，重排即此断言失败）。
+        assertEquals(io.github.paopaonb666.agentbase.core.tools.ApprovalLedger.Status.ABSENT,
+                io.github.paopaonb666.agentbase.core.tools.ApprovalLedger
+                        .status(new ThreadId("chat", "asec1").toString(), "c1", 0));
         // 属主正常落账。
         Map<String, Object> out = routes.approveToolCall(
                 "chat", "asec1", "c1", Map.of("decision", "approve"),
@@ -407,5 +421,53 @@ class AgentsRoutesApprovalSecurityTest {
         RunRegistry.LastRun trace = RunRegistry.lastRun(new ThreadId("chat", "asec7").toString());
         assertTrue(plannerRan.get(), "存量 execute 快照必须白名单路由到 planner 图（lastRun="
                 + (trace == null ? "null" : trace.termination()) + "）");
+    }
+
+    // ══ F-02：production 下线程索引缺席 → invoke 503 拒绝 ═════════════════
+
+    @Test
+    void invokeRejectsProductionWithoutThreadIndex() throws Exception {
+        // 索引缺席（null）+ production：无索引即无属主校验，写路径 503 拒绝
+        // （#82 读路径 fail-safe 的写侧对应物；修复前静默跳过预检与认领）。
+        Settings prod = Settings.load(java.util.Map.of(
+                "ENV", "production", "LLM_API_KEY", "sk-x", "RATE_LIMIT_PER_MINUTE", "60"));
+        AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", toolPauseMarker())),
+                new InMemoryCheckpointer(), null, prod);
+        AgentsRoutes routes = route(runtime);
+        HttpError error = assertThrows(HttpError.class, () -> routes.invoke(
+                "chat",
+                new AgentsRoutes.InvokeRequest("消息", "f02a", null, "chat", null, false),
+                new MockHttpServletResponse(), "owner-a", null, null, null));
+        assertEquals(503, error.status());
+        assertTrue(error.getMessage().contains("fail-safe"), error.getMessage());
+        // development：同形态放行（降级豁免——本地开发语义保留）。
+        AgentRuntime dev = buildRuntime(Map.of("chat", markerModule("chat", toolPauseMarker())),
+                new InMemoryCheckpointer(), null);
+        assertNotNull(route(dev).invoke("chat",
+                new AgentsRoutes.InvokeRequest("消息", "f02b", null, "chat", null, false),
+                new MockHttpServletResponse(), "owner-a", null, null, null));
+    }
+
+    // ══ F-13：preRegister 属主冲突 → 404 掩蔽（不再 500）══════════════════
+
+    @Test
+    void invokeTranslatesRegisterOwnerConflictTo404() throws Exception {
+        // 在途 run 句柄属主与本请求不一致（跨用户形态）：此前裸 ISE → 500
+        // 泄漏「他人活跃 run」；现在与其他线程面同款 404 掩蔽（register 本身
+        // 的 ISE 行为由 CompiledGraphTest 锁定，翻译只做在路由层）。
+        AgentRuntime runtime = buildRuntime(Map.of("chat", markerModule("chat", toolPauseMarker())),
+                new InMemoryCheckpointer(), proxyIndex("chat:f13a", "owner-a"));
+        String fullThreadId = new ThreadId("chat", "f13a").toString();
+        RunRegistry.RunHandle foreign = RunRegistry.register(fullThreadId, "mallory");
+        try {
+            AgentsRoutes routes = route(runtime);
+            HttpError error = assertThrows(HttpError.class, () -> routes.invoke(
+                    "chat",
+                    new AgentsRoutes.InvokeRequest("消息", "f13a", null, "chat", null, false),
+                    new MockHttpServletResponse(), "owner-a", null, null, null));
+            assertEquals(404, error.status());
+        } finally {
+            RunRegistry.unregister(fullThreadId, foreign);
+        }
     }
 }

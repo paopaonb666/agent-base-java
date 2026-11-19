@@ -48,12 +48,21 @@ public final class RedisServices {
                     "REDIS_URL scheme 'unix://' is not supported by the Java rewrite; "
                             + "use redis:// or rediss://, or set REDIS_ENABLED=false");
         }
-        RedisClient client = RedisClient.create(RedisURI.create(rs.url));
+        // REDIS_PASSWORD 优先于 URL 内嵌密码（契约见 Settings.RedisSettings.password
+        // 与 .env.example；审查 F-03：装配工厂此前漏读该字段，按文档配置独立密码
+        // 的部署会以无凭据会话连接）。
+        RedisURI uri = RedisURI.create(rs.url);
+        String password = rs.password.value().strip();
+        if (!password.isEmpty()) {
+            uri.setPassword(password.toCharArray());
+        }
+        RedisClient client = RedisClient.create(uri);
         client.setDefaultTimeout(Duration.ofMillis(Math.round(rs.socketTimeoutSeconds * 1000)));
         try {
             StatefulRedisConnection<String, String> conn = client.connect();
             conn.sync().ping();
-            LOG.info("redis: 治理状态外置已装配（{}，前缀 {}）", rs.url, rs.keyPrefix);
+            LOG.info("redis: 治理状态外置已装配（{}，前缀 {}）",
+                    Settings.maskUrlCredentials(rs.url), rs.keyPrefix);
             return new LettuceRedisService(client, conn, rs);
         } catch (Exception e) {
             try {
@@ -61,10 +70,12 @@ public final class RedisServices {
             } catch (RuntimeException ignored) {
                 // 握手失败的客户端释放（Python P2-4 的 Java 侧预防实现）。
             }
+            // 异常消息打掩码后的 URL（审查 F-04：URL 内嵌密码不得进日志）。
             throw new RedisService.RedisServiceError(
                     "REDIS_ENABLED=true but Redis is unreachable at '%s' (%s: %s); "
                             + "set REDIS_ENABLED=false for single-process deployments "
-                            + "or fix the connection".formatted(rs.url,
+                            + "or fix the connection".formatted(
+                            Settings.maskUrlCredentials(rs.url),
                             e.getClass().getSimpleName(), e.getMessage()),
                     e);
         }

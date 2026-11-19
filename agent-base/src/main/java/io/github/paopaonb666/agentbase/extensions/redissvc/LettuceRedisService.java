@@ -4,6 +4,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -52,7 +53,14 @@ final class LettuceRedisService implements RedisService {
     private final RedisCommands<String, String> sync;
     private final String prefix;
     private final long commandTimeoutMillis;
-    private volatile StatefulRedisPubSubConnection<String, String> pubsubConnection;
+    /**
+     * Pub/Sub 订阅连接上限（REDIS_POOL_MAX_CONNECTIONS 的 Java 语义映射）：
+     * 每个订阅独占一条连接（审查 F-08——共享连接实现里单个订阅 close 会
+     * 杀掉整条连接、其余订阅静默失联），信号量限界防订阅数失控。
+     */
+    private final Semaphore subscriptionPermits;
+    /** {@code MULTI/EXEC} 事务窗口的连接独占锁（见 {@link #incrByFloatWithTtl}）。 */
+    private final Object txLock = new Object();
     private volatile boolean closed;
 
     LettuceRedisService(RedisClient client, StatefulRedisConnection<String, String> commands,
@@ -62,6 +70,7 @@ final class LettuceRedisService implements RedisService {
         this.sync = commands.sync();
         this.prefix = settings.keyPrefix;
         this.commandTimeoutMillis = Math.round(settings.socketTimeoutSeconds * 1000);
+        this.subscriptionPermits = new Semaphore(settings.poolMaxConnections);
     }
 
     // ── 键 ─────────────────────────────────────────────────────────
@@ -83,6 +92,12 @@ final class LettuceRedisService implements RedisService {
     @Override
     public void ping() {
         sync.ping();
+    }
+
+    /** 测试观察面：TTL 读数（秒；键缺席 -2 / 无 TTL -1）——集成锁用，包内可见。 */
+    long ttlForTest(String key) {
+        Long ttl = sync.ttl(k(key));
+        return ttl == null ? -2 : ttl;
     }
 
     @Override
@@ -116,7 +131,10 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public long deletePrefix(String prefixKey) {
-        String pattern = prefix + prefixKey + "*";
+        // glob 元字符转义（审查 F-11）：prefixKey 来自调用方拼接的逻辑键料，
+        // 含 * ? [ ] 时 SCAN MATCH 会按 glob 语义扩大删除范围——转义后只按
+        // 字面前缀匹配（与 FakeRedisService 的 startsWith 语义对齐）。
+        String pattern = prefix + escapeGlob(prefixKey) + "*";
         List<String> matched = new ArrayList<>();
         ScanIterator<String> it = ScanIterator.scan(sync, ScanArgs.Builder.matches(pattern).limit(100));
         while (it.hasNext()) {
@@ -133,6 +151,19 @@ final class LettuceRedisService implements RedisService {
         return n == null ? 0 : n;
     }
 
+    /** SCAN MATCH 的 glob 元字符转义：{@code \ * ? [ ]} 逐字符前置反斜杠。 */
+    private static String escapeGlob(String prefixKey) {
+        StringBuilder sb = new StringBuilder(prefixKey.length());
+        for (int i = 0; i < prefixKey.length(); i++) {
+            char c = prefixKey.charAt(i);
+            if (c == '*' || c == '?' || c == '[' || c == ']' || c == '\\') {
+                sb.append('\\');
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
     @Override
     public double incrByFloat(String key, double amount) {
         Double value = sync.incrbyfloat(k(key), amount);
@@ -146,16 +177,24 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public void incrByFloatWithTtl(String key, double amount, long ttlSeconds) {
-        // 合并投递：关自动 flush → 两条命令排队 → 一次 flushCommands 发送
-        // （单 write，服务端按序执行——原子性由「一次网络投递」保证到
-        // 崩溃窗口无中间态的程度）。
-        commands.setAutoFlushCommands(false);
-        try {
-            sync.incrbyfloat(k(key), amount);
-            sync.expire(k(key), ttlSeconds);
-            commands.flushCommands();
-        } finally {
-            commands.setAutoFlushCommands(true);
+        // 事务合并投递（审查 F-09）：INCRBYFLOAT+EXPIRE 在 MULTI/EXEC 内原子
+        // 执行——计数路径崩溃窗口不会留下「累加了但无 TTL」的永生键。此前的
+        // setAutoFlushCommands(false→flush→true) 实现是连接级状态翻转：并发
+        // 调用方交错会把半截命令提前投递（永生键窗口重开）、并让其他线程的
+        // 同步命令在 autoFlush=false 窗口内排队悬挂。txLock 保证事务独占共享
+        // 连接的整个窗口（MULTI 是连接级状态——不加锁其他线程的命令会被吞进
+        // 本事务）；autoFlush 恒为 true，锁外命令不受影响。
+        synchronized (txLock) {
+            sync.multi();
+            try {
+                sync.incrbyfloat(k(key), amount);
+                sync.expire(k(key), ttlSeconds);
+            } finally {
+                // 即使队内命令抛错也要退出 MULTI 态（连接级状态残留会让后续
+                // 命令全部入队不执行）；连接已死时 exec 失败由 Lettuce 重连态
+                // 兜底，AUTO 后新连接不继承 MULTI。
+                sync.exec();
+            }
         }
     }
 
@@ -169,26 +208,24 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public PubSubSubscription subscribe(String channel) {
-        StatefulRedisPubSubConnection<String, String> conn = pubsubConnection();
-        conn.sync().subscribe(k(channel));
-        return new LettucePubSubSubscription(conn, k(channel));
-    }
-
-    /**
-     * Pub/Sub 共享连接惰性建立：Lettuce 的 Pub/Sub 连接进入订阅态后不能
-     * 再跑常规命令，但多条订阅可共用一条连接（Redis 协议按订阅归属分发）。
-     */
-    private StatefulRedisPubSubConnection<String, String> pubsubConnection() {
-        StatefulRedisPubSubConnection<String, String> conn = pubsubConnection;
-        if (conn == null) {
-            synchronized (this) {
-                if (pubsubConnection == null) {
-                    pubsubConnection = client.connectPubSub();
-                }
-                conn = pubsubConnection;
-            }
+        if (!subscriptionPermits.tryAcquire()) {
+            throw new RedisService.SubscriptionLimitException(
+                    "Redis 订阅连接已达上限（REDIS_POOL_MAX_CONNECTIONS="
+                            + subscriptionPermits.availablePermits() + " 个可用），请稍后重试");
         }
-        return conn;
+        StatefulRedisPubSubConnection<String, String> conn;
+        try {
+            // 每订阅独占一条连接（审查 F-08）：Lettuce 的 Pub/Sub 连接进入
+            // 订阅态后不能再跑常规命令；此前多条订阅共用一条连接，而单个
+            // 订阅的 close 会 conn.close() 整条连接——其余订阅静默失联
+            // （队列不再收消息、无错误信号）。
+            conn = client.connectPubSub();
+            conn.sync().subscribe(k(channel));
+        } catch (RuntimeException e) {
+            subscriptionPermits.release();
+            throw e;
+        }
+        return new LettucePubSubSubscription(conn, k(channel));
     }
 
     // ── 分布式锁 ────────────────────────────────────────────────────
@@ -240,29 +277,25 @@ final class LettuceRedisService implements RedisService {
             return;
         }
         closed = true;
-        StatefulRedisPubSubConnection<String, String> conn = pubsubConnection;
-        if (conn != null) {
-            try {
-                conn.close();
-            } catch (RuntimeException ignored) {
-                // 关闭路径不抛：底层 socket 可能已死。
-            }
-        }
+        // 订阅连接归各订阅者自有（审查 F-08 改造后无共享连接可关）——服务级
+        // close 只回收命令连接与客户端；存活订阅的连接随其 close 或进程退出释放。
         try {
             commands.close();
         } catch (RuntimeException ignored) {
-            // 同上。
+            // 关闭路径不抛：底层 socket 可能已死。
         }
         client.shutdown();
     }
 
     /**
-     * 单条订阅的拉取句柄：Lettuce Pub/Sub 是推送模型，这里经有界队列转成
-     * Python {@code get_message(timeout)} 的轮询语义——{@code nextMessage}
-     * 阻塞带超时，外层随时可放弃；队列满时丢最旧（镜像消费是 best-effort
-     * 观测面，丢事件优于撑爆内存，对齐 SSE 镜像 at-most-once 契约）。
+     * 单条订阅的拉取句柄：每订阅独占一条 Pub/Sub 连接（审查 F-08），Lettuce
+     * Pub/Sub 是推送模型，这里经有界队列转成 Python {@code get_message(timeout)}
+     * 的轮询语义——{@code nextMessage} 阻塞带超时，外层随时可放弃；队列满时
+     * 丢最旧（镜像消费是 best-effort 观测面，丢事件优于撑爆内存，对齐 SSE
+     * 镜像 at-most-once 契约）。close 退订并释放<b>自己的</b>连接与许可——
+     * 不影响其他订阅。
      */
-    private static final class LettucePubSubSubscription implements PubSubSubscription {
+    private final class LettucePubSubSubscription implements PubSubSubscription {
         private static final int QUEUE_CAPACITY = 512;
 
         private final StatefulRedisPubSubConnection<String, String> conn;
@@ -312,6 +345,7 @@ final class LettuceRedisService implements RedisService {
             } catch (RuntimeException ignored) {
                 // 同上。
             }
+            subscriptionPermits.release();
         }
     }
 }

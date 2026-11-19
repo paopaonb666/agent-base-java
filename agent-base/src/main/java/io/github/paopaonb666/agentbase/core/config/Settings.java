@@ -633,7 +633,8 @@ public final class Settings {
                         continue;
                     }
                     f.setAccessible(true);
-                    values.put(camelToSnake(f.getName()), sanitizeExportValue(f.get(section)));
+                    values.put(camelToSnake(f.getName()),
+                            sanitizeExportField(sectionField.getName(), f.getName(), f.get(section)));
                 }
                 out.put(sectionField.getName(), values);
             } catch (IllegalAccessException e) {
@@ -664,6 +665,83 @@ public final class Settings {
             return out;
         }
         return String.valueOf(value);
+    }
+
+    /**
+     * 导出字段级消毒（审查 F-05）：String 型字段里有两处凭据不经
+     * {@link Secret} 类型体系——redis.url 的 userinfo 凭据段与
+     * mcp.servers_json 各 server 的 env 值。按 (节名, 字段名) 定点脱敏，
+     * 连接串 host:port 与命令/参数保留可诊断；其余值走
+     * {@link #sanitizeExportValue}（Secret 掩码语义不变）。
+     */
+    private static Object sanitizeExportField(String section, String field, Object value) {
+        if ("redis".equals(section) && "url".equals(field) && value instanceof String url) {
+            return maskUrlCredentials(url);
+        }
+        if ("mcp".equals(section) && "serversJson".equals(field) && value instanceof String json) {
+            return maskMcpServersEnv(json);
+        }
+        return sanitizeExportValue(value);
+    }
+
+    /**
+     * 掩码 URL 的 userinfo 凭据段：{@code redis://user:pass@host:port/0}
+     * → {@code redis://***@host:port/0}（host/port/db 保留可读）；无
+     * userinfo 的 URL 原样返回。日志/异常面与诊断导出面共用（审查 F-04）。
+     */
+    public static String maskUrlCredentials(String url) {
+        return url == null ? "" : url.replaceAll("://[^/@]*@", "://***@");
+    }
+
+    /**
+     * mcp.servers_json 的凭据掩码（审查 F-05 + 对抗复审收口）：env 值逐键
+     * "***"；server.url 的 userinfo 凭据段经 {@link #maskUrlCredentials}；
+     * args 逐项过同一掩码（命令行里的带凭据 URL）。server 名、transport、
+     * 非凭据 args 保留可诊断。解析失败整体 "***"（不泄露原文片段）。
+     */
+    private static String maskMcpServersEnv(String json) {
+        try {
+            com.fasterxml.jackson.databind.JsonNode root =
+                    new com.fasterxml.jackson.databind.ObjectMapper().readTree(json);
+            if (!root.isObject()) {
+                return "***";
+            }
+            com.fasterxml.jackson.databind.node.ObjectNode masked =
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) root).deepCopy();
+            masked.fieldNames().forEachRemaining(name -> {
+                com.fasterxml.jackson.databind.JsonNode server = masked.get(name);
+                if (server == null || !server.isObject()) {
+                    return;
+                }
+                com.fasterxml.jackson.databind.node.ObjectNode serverNode =
+                        (com.fasterxml.jackson.databind.node.ObjectNode) server;
+                if (server.has("env") && server.get("env").isObject()) {
+                    com.fasterxml.jackson.databind.node.ObjectNode env =
+                            ((com.fasterxml.jackson.databind.node.ObjectNode) server.get("env")).deepCopy();
+                    env.fieldNames().forEachRemaining(key -> env.put(key, "***"));
+                    serverNode.set("env", env);
+                }
+                // 对抗复审：url 内嵌凭据（如 https://ops:token@host/mcp）与
+                // args 里的带凭据 URL 同样泄露——过 userinfo 掩码。
+                if (server.has("url") && server.get("url").isTextual()) {
+                    serverNode.put("url", maskUrlCredentials(server.get("url").asText()));
+                }
+                if (server.has("args") && server.get("args").isArray()) {
+                    com.fasterxml.jackson.databind.node.ArrayNode args =
+                            ((com.fasterxml.jackson.databind.node.ArrayNode) server.get("args")).deepCopy();
+                    for (int i = 0; i < args.size(); i++) {
+                        if (args.get(i).isTextual()) {
+                            args.set(i, com.fasterxml.jackson.databind.node.TextNode
+                                    .valueOf(maskUrlCredentials(args.get(i).asText())));
+                        }
+                    }
+                    serverNode.set("args", args);
+                }
+            });
+            return masked.toString();
+        } catch (Exception e) {
+            return "***";
+        }
     }
 
     /** camelCase → snake_case（导出键与 env 键约定一致）。 */

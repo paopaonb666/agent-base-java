@@ -4,6 +4,7 @@ import io.github.paopaonb666.agentbase.core.AgentModule;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.tools.AgentTool;
+import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -69,7 +70,7 @@ class SystemRoutesHealthTest {
 
     @SuppressWarnings("unchecked")
     private static SystemRoutes routes(AgentRuntime runtime, CostGovernor governor) {
-        return new SystemRoutes(runtime, providerOf(governor));
+        return new SystemRoutes(runtime, new AuthBackends.HmacHeaderAuth(), providerOf(governor));
     }
 
     @SuppressWarnings("unchecked")
@@ -315,7 +316,7 @@ class SystemRoutesHealthTest {
         AgentRuntime withPool = ctor.newInstance(settingsWith("", "http://tools-endpoint", false),
                 null, Map.of(), pool, checkpointer, null, null, null, null, null);
         Map<String, Object> out = new SystemRoutes(withPool,
-                providerOf(null)).listTools();
+                new AuthBackends.HmacHeaderAuth(), providerOf(null)).listTools();
         List<?> tools = (List<?>) out.get("tools");
         assertEquals(2, tools.size());
         Map<?, ?> first = (Map<?, ?>) tools.get(0);
@@ -328,7 +329,7 @@ class SystemRoutesHealthTest {
         // 池缺席 → 空表（runtime 无池）。
         Map<String, Object> empty = new SystemRoutes(buildRuntime(
                 settingsWith("", "http://tools-empty", false), null, null),
-                providerOf(null)).listTools();
+                new AuthBackends.HmacHeaderAuth(), providerOf(null)).listTools();
         assertEquals(List.of(), empty.get("tools"));
     }
 

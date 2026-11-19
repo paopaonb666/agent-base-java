@@ -58,10 +58,14 @@ public class SystemRoutes {
 
     private final AgentRuntime runtime;
     private final CostGovernor governor;
+    /** 审查 F-05：诊断导出面接统一鉴权入口（与其他端点同款身份解析）。 */
+    private final io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth;
 
     public SystemRoutes(AgentRuntime runtime,
+                        io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth,
                         org.springframework.beans.factory.ObjectProvider<CostGovernor> governorProvider) {
         this.runtime = runtime;
+        this.auth = auth;
         // COST_ENABLED=false 时 governor bean 缺席（null）——可选注入。
         this.governor = governorProvider.getIfAvailable();
     }
@@ -171,9 +175,23 @@ public class SystemRoutes {
 
     // ── GET /v1/system/config：诊断配置导出（A-#118，敏感键已掩码）──────
 
-    /** Settings.exportForDiagnostics 的端点壳——Secret 族逐键掩码见其 javadoc。 */
+    /**
+     * 诊断配置导出（A-#118，审查 F-05 加固）：接统一鉴权入口——development
+     * 无 secret 时 default 用户放行（行为不变）；production 配 secret 后
+     * 未签名 401。Secret 族逐键掩码与字段级脱敏（redis.url 的 userinfo /
+     * mcp env 值）在 {@code Settings.exportForDiagnostics} 内做。
+     */
     @GetMapping("/v1/system/config")
-    public Map<String, Object> configDiagnostics() {
+    public Map<String, Object> configDiagnostics(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false)
+            String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false)
+            String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false)
+            String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false)
+            String nonceHeader) {
+        auth.authenticate(userIdHeader, sigHeader, tsHeader, nonceHeader, runtime.settings());
         return runtime.settings().exportForDiagnostics();
     }
 

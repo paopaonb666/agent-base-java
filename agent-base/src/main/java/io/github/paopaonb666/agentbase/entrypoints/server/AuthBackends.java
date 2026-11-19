@@ -184,6 +184,15 @@ public final class AuthBackends {
                         }
                         nonce = rawNonce;
                     }
+                    // 审查 F-06：无 nonce 的合法签名在时间窗内可自由重放（防重放
+                    // 记账只在带 nonce 时进行）——production 强制要求携带；
+                    // development 保持兼容（既有用例锁定「空 nonce 合法」，全部
+                    // 跑在默认 development 下）。Java 对 Python 的单边分歧，
+                    // 登记 docs/java-differences.md。
+                    if (nonce.isEmpty() && "production".equals(settings.env)) {
+                        throw new HttpError(401, ErrorCode.UNAUTHORIZED,
+                                "缺少 X-User-Nonce：生产环境已启用防重放（时间窗内必须携带一次性 nonce）");
+                    }
                     String message = userId + "\n" + timestamp + "\n" + nonce;
                     verifySignature(sigHeader, secret, message);
                     if (!nonce.isEmpty()) {

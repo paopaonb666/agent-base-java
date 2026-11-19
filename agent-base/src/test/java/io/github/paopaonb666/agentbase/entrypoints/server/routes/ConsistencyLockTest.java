@@ -81,7 +81,7 @@ class ConsistencyLockTest {
     @Test
     void modulesEndpointReturnsNameDescriptionWithSupervisorAppended() throws Exception {
         AgentRuntime runtime = runtime(Map.of("chat", moduleReturning(Mockito.mock(CompiledGraph.class))));
-        SystemRoutes routes = new SystemRoutes(runtime, providerOf(null));
+        SystemRoutes routes = new SystemRoutes(runtime, new AuthBackends.HmacHeaderAuth(), providerOf(null));
 
         @SuppressWarnings("unchecked")
         Map<String, Object> body = (Map<String, Object>) routes.listModules();

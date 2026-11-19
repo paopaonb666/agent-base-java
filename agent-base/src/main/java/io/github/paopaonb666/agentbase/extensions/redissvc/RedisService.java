@@ -34,6 +34,15 @@ public interface RedisService extends AutoCloseable {
         public RedisServiceError(String message, Throwable cause) { super(message, cause); }
     }
 
+    /**
+     * Pub/Sub 订阅连接数达上限（{@code REDIS_POOL_MAX_CONNECTIONS} 语义映射
+     * ——每个订阅独占一条常驻连接）。调用方（/events 观察端点）映射 429，
+     * 让客户端按 SSE 惯例退避重连。
+     */
+    class SubscriptionLimitException extends RuntimeException {
+        public SubscriptionLimitException(String message) { super(message); }
+    }
+
     /** 握手探活（/health 与装配复用）。 */
     void ping();
 

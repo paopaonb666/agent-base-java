@@ -984,7 +984,7 @@ class AgentsRoutesTest {
 
     @Test
     void toolCallsClampsLimitAndMasksOwner() throws Exception {
-        List<String> calls = new ArrayList<>();
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>(); // 后台树回写钩子线程并发 add（普通 ArrayList 会 CME——树工作 43e5c70 后的时序竞态）
         Object recorder = Proxy.newProxyInstance(
                 io.github.paopaonb666.agentbase.extensions.toollog.ToolCallRecorder.class.getClassLoader(),
                 new Class<?>[]{io.github.paopaonb666.agentbase.extensions.toollog.ToolCallRecorder.class},
@@ -1011,7 +1011,7 @@ class AgentsRoutesTest {
     void deleteThreadCascadeRunsInDocumentedOrder() throws Exception {
         // 级联顺序（#213 基线）：checkpointer → fileStore →
         // threadIndex(deleteThreadIndex + deletePlan) → memory.purgeThread。
-        List<String> calls = new ArrayList<>();
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>(); // 后台树回写钩子线程并发 add（普通 ArrayList 会 CME——树工作 43e5c70 后的时序竞态）
         Object index = Proxy.newProxyInstance(
                 io.github.paopaonb666.agentbase.core.storage.CoreStore.class.getClassLoader(),
                 new Class<?>[]{io.github.paopaonb666.agentbase.core.storage.CoreStore.class},
@@ -1072,7 +1072,7 @@ class AgentsRoutesTest {
         // #172：删线程默认保留跨会话记忆（purge_memories 缺省 false）；
         // "true"/"1" 才透传给 memory.purgeThread 两参重载（连 memories 一起
         // 删），其余值与缺省一律视为 false。级联顺序不变（#213 基线）。
-        List<String> calls = new ArrayList<>();
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>(); // 后台树回写钩子线程并发 add（普通 ArrayList 会 CME——树工作 43e5c70 后的时序竞态）
         Object index = Proxy.newProxyInstance(
                 io.github.paopaonb666.agentbase.core.storage.CoreStore.class.getClassLoader(),
                 new Class<?>[]{io.github.paopaonb666.agentbase.core.storage.CoreStore.class},
@@ -1129,7 +1129,7 @@ class AgentsRoutesTest {
         // #141 语义保持 + P0 认领化：索引写入收敛到 startStream 单次
         // claimThreadIndex——预检的 getThreadIndex 是读不算写，旧 upsert
         // 路径已移除。
-        List<String> calls = new ArrayList<>();
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>(); // 后台树回写钩子线程并发 add（普通 ArrayList 会 CME——树工作 43e5c70 后的时序竞态）
         Object index = Proxy.newProxyInstance(
                 io.github.paopaonb666.agentbase.core.storage.CoreStore.class.getClassLoader(),
                 new Class<?>[]{io.github.paopaonb666.agentbase.core.storage.CoreStore.class},
@@ -1157,7 +1157,7 @@ class AgentsRoutesTest {
         // ——不触发 claim（索引写入）、不绑定附件、不进图（对应 Python
         // test_invoke_rejects_foreign_thread）。缺席行放行（新线程首发）、
         // 属主放行。
-        List<String> calls = new ArrayList<>();
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>(); // 后台树回写钩子线程并发 add（普通 ArrayList 会 CME——树工作 43e5c70 后的时序竞态）
         Object index = Proxy.newProxyInstance(
                 io.github.paopaonb666.agentbase.core.storage.CoreStore.class.getClassLoader(),
                 new Class<?>[]{io.github.paopaonb666.agentbase.core.storage.CoreStore.class},

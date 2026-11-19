@@ -113,6 +113,14 @@ public final class SupervisorGraphs {
         // 条目 15 / R2-F1 收口：SYSTEM 域扣减——窗口生效时 DEFAULT_PROMPT 计入
         // 预算（window=0 原样，逐字节兼容）；窗口=0 的旧口径不变。
         int maxTokens = ContextEngine.budgetAfterSystem(ctx.settings(), ctx.llm(), DEFAULT_PROMPT);
+        // 审查 F-14：子代理回答的工具结果装饰（spill 外置 + TOOL_RESULTS 域
+        // 观测）两参在构建期固化进闭包（Graphs :80-82 同款模式）。
+        io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore handoffFileStore =
+                ctx.fileStore();
+        int handoffSpillThresholdChars = ctx.settings() == null
+                ? 0 : ctx.settings().toolkit.toolResultSpillThreshold;
+        int handoffToolResultCapTokens = ctx.settings() == null
+                ? 0 : ctx.settings().memory.contextBudgetToolResultTokens;
 
         return GraphBuilder.begin()
                 // #68：run 级 handoff 预算的清零点——每轮 invoke 从 entry
@@ -176,7 +184,9 @@ public final class SupervisorGraphs {
                             budgetExhausted = true;
                             output = handoffBudgetExhaustedText(count + executed, limit);
                         } else {
-                            output = runHandoff(request, state.messages(), subgraphs, nodeCtx);
+                            output = runHandoff(request, state.messages(), subgraphs, nodeCtx,
+                                    handoffFileStore, handoffSpillThresholdChars,
+                                    handoffToolResultCapTokens);
                             executed++;
                             lastTarget = request.name() == null ? lastTarget
                                     : request.name().substring(
@@ -243,7 +253,9 @@ public final class SupervisorGraphs {
      * 父线程上落账的决定——一次批准即放行。
      */
     private static String runHandoff(ToolExecutionRequest request, List<ChatMessage> messages,
-                                     Map<String, CompiledGraph> subgraphs, NodeContext nodeCtx) {
+                                     Map<String, CompiledGraph> subgraphs, NodeContext nodeCtx,
+                                     io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore fileStore,
+                                     int spillThresholdChars, int toolResultCapTokens) {
         String toolName = request.name() == null ? "" : request.name();
         String target = toolName.startsWith(HANDOFF_TOOL_PREFIX)
                 ? toolName.substring(HANDOFF_TOOL_PREFIX.length())
@@ -311,7 +323,14 @@ public final class SupervisorGraphs {
             return "tool execution failed: handoff to '" + target
                     + "' produced an empty answer";
         }
-        return text;
+        // 审查 F-14：子代理回答与普通工具结果同规——先 spill 后 warn（与
+        // Graphs.decorateOutput / ExecuteNode 同规则）。wrapUntrusted 有意
+        // 不加：transfer_to_* 不在外部数据集合，子代理是同用户自己的图，
+        // 强制包裹会改既有上下文字节（登记为有意取舍）。
+        String decorated = ContextEngine.spillIfNeeded(toolName, text, fileStore,
+                nodeCtx.config().threadId(), nodeCtx.config().userId(), spillThresholdChars);
+        ContextEngine.warnIfToolResultOverCap(toolName, decorated, toolResultCapTokens);
+        return decorated;
     }
 
     /** 最后一条 AiMessage（不存在返回 null）。 */

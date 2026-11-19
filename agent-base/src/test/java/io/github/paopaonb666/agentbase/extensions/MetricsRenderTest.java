@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.SystemRoutes;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
@@ -325,7 +326,7 @@ class MetricsRenderTest {
         String model = uniq("m");
         Metrics.cost().observeTokens(model, "main", "input", 7);
 
-        SystemRoutes routes = new SystemRoutes(null, providerOf(null));
+        SystemRoutes routes = new SystemRoutes(null, new AuthBackends.HmacHeaderAuth(), providerOf(null));
         ResponseEntity<String> response = routes.metrics();
         String body = response.getBody();
         assertTrue(body.contains("http_requests_total{method=\"GET\",route=\"" + route + "\""));

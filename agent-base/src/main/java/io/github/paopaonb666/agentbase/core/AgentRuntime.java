@@ -420,6 +420,18 @@ public final class AgentRuntime {
             LOG.warn("core store: 装配失败（线程索引/计划快照降级为不可用）", e);
             coreStore = null;
         }
+        // 审查 F-02（fail-safe 而非 fail-open）：production 下线程索引缺席即无
+        // 属主校验——invoke 写路径退化为按 threadId 字符串的跨用户读写面
+        // （#82 读路径 503 的写侧对应物）。development 保留降级 WARN（本地
+        // 开发豁免），与 requireIndexForDegradedPath 的读写双保险配套。
+        if (coreStore == null && "production".equals(resolved.env)) {
+            throw new IllegalStateException(
+                    "core store unavailable in production (backend '"
+                            + resolved.checkpointer.backend
+                            + "'): thread ownership cannot be enforced without the thread "
+                            + "index; refusing to start (fail-safe). Fix the storage and "
+                            + "restart, or run ENV=development for local debugging.");
+        }
         // 快档侧（成本治理）：非 all_main 时为形成管线装配限流回退包装
         // （抽取/画像/摘要走它，整合裁决按 profile 决定）。LLM_FAST_* 未
         // 配置时 buildLlm("fast") 回落主力配置的工具安全形态（#128，对齐

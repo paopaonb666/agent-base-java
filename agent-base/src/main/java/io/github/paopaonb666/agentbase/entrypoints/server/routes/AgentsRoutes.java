@@ -259,6 +259,10 @@ public class AgentsRoutes {
                     + " 次/分钟，请稍后重试（RATE_LIMIT_PER_MINUTE）");
         }
         String fullThreadId = new ThreadId(module, userThreadId).toString();
+        // 审查 F-02：索引缺席时 invoke 写路径不再静默 fail-open——production
+        // 503 拒绝（无索引即无属主校验，#82 语义），development 保留降级豁免
+        // 并 WARN。resume 端点经 threadOwnerOr404 已间接覆盖，这里是唯一缺口。
+        requireIndexForDegradedPath("对话写入");
         // 属主预检（S1/P0）：已认证 ≠ 有权访问该线程。invoke 的全部副作用
         // （busy 探针、plan 快照读取、记忆注入、附件绑定、checkpoint 写入）
         // 都必须在通过之后。404 文案与 threadOwnerOr404 一致，不泄露存在性
@@ -717,8 +721,17 @@ public class AgentsRoutes {
             // 之前——「响应已可见、注册仍在异步图任务里」的窗口内到达的
             // steer 会被 404 掩蔽。RunRegistry.register 幂等：图执行线程
             // 复用同一句柄；open 失败由 catch 注销（finally 还闸门许可照旧）。
-            RunRegistry.RunHandle preRegistered =
-                    RunRegistry.register(config.threadId(), config.userId());
+            // 审查 F-13：属主冲突（在途句柄属主与本请求不一致）此前裸 ISE
+            // 落 500——泄漏「该线程有他人活跃 run」且与其余线程面的 404 掩蔽
+            // 不一致；register 自身的 ISE 行为被 CompiledGraphTest 锁定，
+            // 翻译在路由层做（属主校验已在上方 claim 通过，冲突=异常残迹，
+            // 统一掩蔽）。
+            RunRegistry.RunHandle preRegistered;
+            try {
+                preRegistered = RunRegistry.register(config.threadId(), config.userId());
+            } catch (IllegalStateException e) {
+                throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
+            }
             // R1-F7：SSE emitter 可选超时（0 = 关闭，行为不变）——半开连接
             // （无 RST）不再无限占 #79 闸门额度。秒 → 毫秒：先升 long 再乘
             // （int * 1000L，溢出不进门）。
@@ -1025,8 +1038,19 @@ public class AgentsRoutes {
             throw new HttpError(503, ErrorCode.STORAGE_UNAVAILABLE,
                     "SSE 事件镜像未启用（REDIS_ENABLED=false）");
         }
-        var emitter = new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L);
-        var subscription = redis.subscribe(SseStreams.sseChannel(threadId));
+        // 订阅连接数超限 → 429（审查 F-08/N-1：每订阅独占一条 Pub/Sub 连接，
+        // REDIS_POOL_MAX_CONNECTIONS 限界；客户端按 SSE 惯例退避重连）。
+        io.github.paopaonb666.agentbase.extensions.redissvc.RedisService.PubSubSubscription subscription;
+        try {
+            subscription = redis.subscribe(SseStreams.sseChannel(threadId));
+        } catch (io.github.paopaonb666.agentbase.extensions.redissvc.RedisService.SubscriptionLimitException e) {
+            throw new HttpError(429, ErrorCode.RATE_LIMITED, String.valueOf(e.getMessage()));
+        }
+        // emitter 超时与 invoke 流同口径（审查 N-1）：0 = 不超时；配置后半开
+        // 连接（客户端断网无 RST）到点触发 onTimeout → close，不再永久占用
+        // 订阅连接额度与 relay 线程。
+        var emitter = new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(
+                Math.max(0, runtime.settings().agentSseTimeoutSeconds) * 1000L);
         AtomicBoolean closed = new AtomicBoolean(false);
         Runnable close = () -> {
             if (closed.compareAndSet(false, true)) {

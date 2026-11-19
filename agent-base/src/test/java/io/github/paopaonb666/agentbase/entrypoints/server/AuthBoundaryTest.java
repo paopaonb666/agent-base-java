@@ -208,4 +208,30 @@ class AuthBoundaryTest {
         assertEquals("alice", auth.authenticate("alice", sig("alice"), null, null, s, 1000000));
         assertTrue(true);
     }
+
+    @Test
+    void productionRequiresNonceWhenWindowEnabled() {
+        // 审查 F-06：production 下窗口>0 且缺 X-User-Nonce → 401（无 nonce
+        // 的合法签名在时间窗内可自由重放——防重放记账只在带 nonce 时进行）。
+        AuthBackends.HmacHeaderAuth auth = new AuthBackends.HmacHeaderAuth();
+        Settings prod = settings(120);
+        prod.env = "production";
+        long ts = 999_990L;
+        String noNonceSig = sig("alice\n" + ts + "\n");
+        HttpError error = assertThrows(HttpError.class, () -> auth.authenticate(
+                "alice", noNonceSig, String.valueOf(ts), null, prod, 1_000_000));
+        assertEquals(401, error.status());
+        assertTrue(error.getMessage().contains("X-User-Nonce"), error.getMessage());
+        // 空串同缺省语义（nonceHeader 为空串时同样强制）。
+        assertEquals(401, statusOf(() -> auth.authenticate(
+                "alice", noNonceSig, String.valueOf(ts), "", prod, 1_000_000)));
+        // 带合法 nonce → 通过，且防重放记账生效（重放 401）。
+        assertEquals("alice", auth.authenticate("alice",
+                sig("alice\n" + ts + "\nn1"), String.valueOf(ts), "n1", prod, 1_000_000));
+        assertEquals(401, statusOf(() -> auth.authenticate("alice",
+                sig("alice\n" + ts + "\nn1"), String.valueOf(ts), "n1", prod, 1_000_000)));
+        // development 不受影响（既有「空 nonce 合法」兼容语义保持）。
+        assertEquals("alice", auth.authenticate("alice", noNonceSig,
+                String.valueOf(ts), null, settings(120), 1_000_000));
+    }
 }

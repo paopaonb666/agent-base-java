@@ -1,5 +1,8 @@
 package io.github.paopaonb666.agentbase.core.tools;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -50,6 +53,17 @@ public final class ApprovalLedger {
      */
     private static final ConcurrentHashMap<String, Decision> BY_TOOL = new ConcurrentHashMap<>();
 
+    /**
+     * 账本容量上限（审查 F-12）：进程级常驻 map（与 THREAD_LOCKS 同口径）
+     * 此前无界增长——APPROVED 决定没有任何清除点，键空间随线程数 × call
+     * 数缓慢膨胀。超限按决定时刻淘汰最旧一批。
+     *
+     * <p><b>方向安全</b>：淘汰 APPROVED 决定 = 门判定回到 ABSENT → 重新
+     * 暂停等审批（绝不产生未授权执行）；淘汰 REJECTED = 用户需再答一次
+     * （体验侧）。包私有非 final 供测试注入小容量。
+     */
+    static int MAX_ENTRIES = 10_000;
+
     private ApprovalLedger() {
     }
 
@@ -61,18 +75,41 @@ public final class ApprovalLedger {
         return threadId + "|" + toolName;
     }
 
+    /** 有界写入：put 后超限淘汰最旧决定（按 decidedAtMillis，批量 ~10%）。 */
+    private static void putBounded(ConcurrentHashMap<String, Decision> map, String key,
+                                   Decision decision) {
+        map.put(key, decision);
+        evictIfOverflow(map);
+    }
+
+    private static void evictIfOverflow(ConcurrentHashMap<String, Decision> map) {
+        if (map.size() <= MAX_ENTRIES) {
+            return;
+        }
+        // 触发频率 = 每越限一次（淘汰后回落到 MAX 以下，约每 MAX/10 次插入
+        // 一次），全量排序成本可接受；条件删除防并发窗口误删刚 record 的新值
+        // （与 status 的 P2-9 同款语义）。
+        List<Map.Entry<String, Decision>> entries = new ArrayList<>(map.entrySet());
+        entries.sort(Comparator.comparingLong(e -> e.getValue().decidedAtMillis()));
+        int toRemove = Math.max(1, MAX_ENTRIES / 10);
+        for (int i = 0; i < Math.min(toRemove, entries.size()); i++) {
+            Map.Entry<String, Decision> entry = entries.get(i);
+            map.remove(entry.getKey(), entry.getValue());
+        }
+    }
+
     /** 记录审批决定（审批端点调用；重复决定覆盖——最后一次为准）。 */
     public static void record(String threadId, String callId, boolean approved) {
-        LEDGER.put(key(threadId, callId), new Decision(approved, System.currentTimeMillis()));
+        putBounded(LEDGER, key(threadId, callId), new Decision(approved, System.currentTimeMillis()));
     }
 
     /** 记录审批决定并同步 byTool 副索引（R3-D2：审批端点携带工具名时用）。 */
     public static void recordWithTool(String threadId, String callId, String toolName,
                                       boolean approved) {
         Decision decision = new Decision(approved, System.currentTimeMillis());
-        LEDGER.put(key(threadId, callId), decision);
+        putBounded(LEDGER, key(threadId, callId), decision);
         if (toolName != null && !toolName.isEmpty()) {
-            BY_TOOL.put(toolKey(threadId, toolName), decision);
+            putBounded(BY_TOOL, toolKey(threadId, toolName), decision);
         }
     }
 
@@ -88,7 +125,7 @@ public final class ApprovalLedger {
         recordWithTool(threadId, callId, toolName, approved);
         if (toolName != null && !toolName.isEmpty()
                 && moduleScope != null && !moduleScope.isEmpty()) {
-            BY_TOOL.put(toolKey(threadId + "@" + moduleScope, toolName),
+            putBounded(BY_TOOL, toolKey(threadId + "@" + moduleScope, toolName),
                     new Decision(approved, System.currentTimeMillis()));
         }
     }
@@ -96,7 +133,23 @@ public final class ApprovalLedger {
     /** 测试注记形态：显式决定时刻（超时路径的确定性验证）。 */
     public static void recordAt(String threadId, String callId, boolean approved,
                                 long decidedAtMillis) {
-        LEDGER.put(key(threadId, callId), new Decision(approved, decidedAtMillis));
+        putBounded(LEDGER, key(threadId, callId), new Decision(approved, decidedAtMillis));
+    }
+
+    /** 测试注记形态：recordWithTool 的显式决定时刻（淘汰序的确定性验证）。 */
+    static void recordWithToolAt(String threadId, String callId, String toolName,
+                                 boolean approved, long decidedAtMillis) {
+        Decision decision = new Decision(approved, decidedAtMillis);
+        putBounded(LEDGER, key(threadId, callId), decision);
+        if (toolName != null && !toolName.isEmpty()) {
+            putBounded(BY_TOOL, toolKey(threadId, toolName), decision);
+        }
+    }
+
+    /** 测试清理：清空两账（JVM 级静态 map——容量语义测试需要空表基准）。 */
+    static void clearAllForTest() {
+        LEDGER.clear();
+        BY_TOOL.clear();
     }
 
     /**
