@@ -2,10 +2,6 @@ package io.github.paopaonb666.agentbase.core.graph;
 
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -14,10 +10,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * A-#305 CheckpointerFactory 预检测试：memory/sqlite(可写与不可写路径)/
- * 未知后端的装配分支——sqlite 的「路径可写性预检」在启动期给出可读配置
- * 错误（坏路径不会以存储原始异常在会话中途爆出）；mysql 无活体服务器，
- * 启动自检的快速失败语义由「坏 host 建连失败」间接锁定。
+ * A-#305 CheckpointerFactory 预检测试：memory / 未知后端的装配分支；
+ * mysql 无活体服务器，启动自检的快速失败语义由「坏 host 建连失败」间接
+ * 锁定。ADR-016 起 sqlite 后端已移除（Settings 层报迁移指引）。
  */
 class CheckpointerFactoryPreflightTest {
 
@@ -26,30 +21,6 @@ class CheckpointerFactoryPreflightTest {
         Settings settings = Settings.load(Map.of("ENV", "development",
                 "CHECKPOINTER_BACKEND", "memory"), null);
         assertInstanceOf(InMemoryCheckpointer.class, CheckpointerFactory.build(settings));
-    }
-
-    @Test
-    void sqliteBackendRejectsUnwritablePathAtStartup(@TempDir Path tempDir) throws Exception {
-        // 跨平台构造不可写路径：父路径是普通文件而非目录（Windows 的 Z:\ 在
-        // Linux 上会被当成相对文件名，不能作为跨平台用例的坏路径）。
-        Path blocker = tempDir.resolve("not-a-directory");
-        Files.writeString(blocker, "x");
-        Settings settings = Settings.load(Map.of("ENV", "development",
-                "CHECKPOINTER_BACKEND", "sqlite",
-                "CHECKPOINTER_SQLITE_PATH", blocker.resolve("state.db").toString()), null);
-        Settings.SettingsError error = assertThrows(Settings.SettingsError.class,
-                () -> CheckpointerFactory.build(settings));
-        assertTrue(error.getMessage().contains("is not writable"), error.getMessage());
-    }
-
-    @Test
-    void sqliteBackendBuildsAtWritablePath(@TempDir Path tempDir) {
-        Settings settings = Settings.load(Map.of("ENV", "development",
-                "CHECKPOINTER_BACKEND", "sqlite",
-                "CHECKPOINTER_SQLITE_PATH", tempDir.resolve("state.db").toString()), null);
-        Checkpointer checkpointer = CheckpointerFactory.build(settings);
-        assertInstanceOf(SqliteCheckpointer.class, checkpointer);
-        checkpointer.close();
     }
 
     @Test

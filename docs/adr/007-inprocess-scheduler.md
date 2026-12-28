@@ -52,8 +52,8 @@ Python 侧在 0.3.x 落地了进程内事件触发器（ADR-007）与保留期�
 - `ThreadDataPurger` 额外删除 supervisor 派生键 `<thread>@<module>`（对齐
   Java `deleteThread` P2-12；Python `purge_thread_data` 不删派生键），且暂未
   接入 `AgentsRoutes.deleteThread`（既有测试锁定旧级联顺序，W2.4 统一）。
-- `ToolCallRecorder` sqlite 后端为 Java 单边（Python 仅 memory/mysql），
-  `deleteOlderThan` 按 UTC `created_at` 比较且 insert 显式写入 `created_at`。
+- `ToolCallRecorder` 仅 memory/mysql（sqlite 后端随 ADR-016 移除），
+  `deleteOlderThan` 按 `created_at` 比较且 insert 显式写入 `created_at`。
 - `Scheduler.trigger` 经 cached thread pool 而非 Python `spawn_background`
   队列；`Scheduler` 生命周期单次（stop 后不重启，Spring 关闭即停）。
 - `ThreadDataPurger` 无 `purge_nodes` 节点摘要级联（Java 无 `node_summaries`

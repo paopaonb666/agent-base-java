@@ -82,7 +82,7 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
     （双 bundle 实测 0.8189 / 0.8187）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
 - W1.4 缺陷猎捕修复（对齐 Python `1052c65` / `9855f62` / `fb24336` / `b0a036e` / `9ce76d4`）：
   - 配置：旧键 `LLM_HEALTH_PROBE_MODEL` 精确路由到 `observability.health_probe_model`（F2）；
-    `requireFloat` 拒绝 inf/nan（F4）；`CHECKPOINTER_SQLITE_PATH` 空串拒绝（F5）；
+    `requireFloat` 拒绝 inf/nan（F4）；`CHECKPOINTER_SQLITE_PATH` 空串拒绝（F5；W2.3 随 sqlite 后端移除）；
     `AGENT_MODULES` 非空且去重（F6）；点号键 `memory.enabled` 归位（F7）；宿主裸 `ENV`
     剔除（F8）；非 deepseek provider 必须显式 `LLM_BASE_URL`（F9）；dotenv/env 空串按未设置
     过滤（F10）；新增 `LLM_REQUEST_TIMEOUT_SECONDS`（默认 300，`LLM_MAIN_TIMEOUT` 兼容别名，X5）。
@@ -151,6 +151,23 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
     `AbstractSqlCoreStore.toEpochSeconds` 改为微秒精度（对齐 Python `datetime.timestamp()`）。
   - 新增静态锁 `CoreStoreDdlTest`；MySQL 基准记录未在 Java 侧单独跑（复用 Python
     bench 场景，登记 N/A）。
+
+- W2.3 移除 SQLite 后端（ADR-016，对齐 Python `c60f4b8` / `f5d87ef` / `e279be5` / `099b19a` / `8784d9b`）：
+  - **Breaking**：默认 `CHECKPOINTER_BACKEND` 由 `sqlite` 改为 `mysql`；合法后端
+    集合收敛为 `memory` / `mysql`；残留 `CHECKPOINTER_BACKEND=sqlite` 启动报迁移
+    指引（设 `mysql` + `CHECKPOINTER_MYSQL_*`，见 `docs/deployment.md`；现有
+    SQLite 数据不迁移）；删除 `CHECKPOINTER_SQLITE_PATH` 配置。
+  - 删除 `SqliteCheckpointer` / `SqliteCoreStore` / `SqliteMemoryStore` /
+    `SqliteUploadedFileStore` / `SqliteToolCallRecorder` 与 `sqlite-jdbc` 依赖；
+    `AbstractSqlCoreStore` / `AbstractSqlMemoryStore` 简化为纯 MySQL（`REPLACE
+    INTO` / `INSERT IGNORE INTO`、`seq DESC` tiebreak、移除 FTS 同步钩子）；
+    `CoreStoreDdl` / `MemoryDdl` / `UploadedFileStores` / `ToolCallLoggers` 删除
+    SQLite DDL；`AbstractSqlMemoryStore.toBlob` 兼容 `java.sql.Blob`。
+  - `CoreStoreDdl` 新增 `outbox_events` / `task_idempotency`（对齐 alembic 0012）
+    与 `MYSQL_MIGRATIONS`（0011 drop `cost_usage`、0012 中间件表）；`MysqlCoreStore`
+    经 `SchemaMigrations` 记录到 `core_schema_versions`（已应用跳过、失败 fail-fast）。
+  - 测试层改用 H2 MySQL 兼容模式（test scope）覆盖 `AbstractSql*` SQL 层，替代
+    已删除的 SQLite 测试；生产运行时仍只用 MySQL。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）
 

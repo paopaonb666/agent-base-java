@@ -14,9 +14,8 @@ import java.util.Map;
  *   <li><b>写入绝不拖垮对话</b>：{@code record()} 同步、非阻塞，内部各自
  *       消化并发；写失败只记日志。</li>
  *   <li><b>存储后端跟随 checkpointer</b>：memory → 进程内环形缓冲（重启
- *       即丢）；sqlite → 同一文件里的 {@code tool_call_records} 表；
- *       mysql → JDBC 写表（建表 DDL 与 alembic 0002 一致，未跑迁移的库
- *       也能自举）。</li>
+ *       即丢）；mysql → JDBC 写表（建表 DDL 与 alembic 0002 一致，未跑
+ *       迁移的库也能自举）。</li>
  *   <li><b>截断防膨胀</b>：result 4k / args 2k / error 500 字符封顶。</li>
  * </ul>
  */
@@ -118,7 +117,7 @@ public final class ToolCallRecord {
         }
     }
 
-    /** 行查询结果 → asDict 同构视图（sqlite/mysql 后端共用）。 */
+    /** 行查询结果 → asDict 同构视图（mysql 后端使用）。 */
     public static Map<String, Object> rowToDict(Object[] row) {
         // LinkedHashMap 而非 Map.entry/ofEntries：error 为 null（成功调用的
         // 常态）时 Map.entry 会 NPE——与 #298 的 asDict 同病，读回路径漏改。
@@ -136,7 +135,7 @@ public final class ToolCallRecord {
         return out;
     }
 
-    /** INSERT 列清单（sqlite 与 MySQL 的占位符由各实现决定）。 */
+    /** INSERT 列清单（MySQL 后端使用）。 */
     public static final List<String> INSERT_COLUMNS = List.of(
             "call_id", "thread_id", "module", "request_id", "tool",
             "args_json", "result_text", "status", "error_text", "duration_ms", "created_at");

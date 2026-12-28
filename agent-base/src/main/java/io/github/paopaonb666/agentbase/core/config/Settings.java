@@ -46,7 +46,7 @@ public final class Settings {
     /** 基座知道如何装配的 openai 兼容 provider（仅用于防止配置拼写错误）。 */
     public static final Set<String> KNOWN_PROVIDERS = Set.of("deepseek", "zhipu", "openai-compatible");
     /** 基座识别的 checkpointer 后端。 */
-    public static final Set<String> KNOWN_CHECKPOINTER_BACKENDS = Set.of("memory", "sqlite", "mysql");
+    public static final Set<String> KNOWN_CHECKPOINTER_BACKENDS = Set.of("memory", "mysql");
     /**
      * 注册表全部工具名（与 Python 注册表的键集一致，含未迁移条目）。
      * #103：名单单源下放到 Settings——TOOLKIT_ENABLED 在配置期即校验，
@@ -222,8 +222,7 @@ public final class Settings {
 
     /** 对话状态（checkpointer）配置节：env 前缀 {@code CHECKPOINTER_}。 */
     public static final class CheckpointerSettings {
-        public String backend = "sqlite";
-        public String sqlitePath = "./agent_base_state.db";
+        public String backend = "mysql";
         public String mysqlHost = "127.0.0.1";
         public int mysqlPort = 3306;
         public String mysqlUser = "root";
@@ -412,14 +411,14 @@ public final class Settings {
         /**
          * 向量下推（#324/旧 #35）：启用后召回的混合打分候选池 = 向量 KNN
          * top-100 ∪ 无向量候选（检索容量天花板的结构性出口）。默认关闭
-         * ——全量打分语义不变；sqlite-vec 真下推（#323）就绪后按需打开。
+         * ——全量打分语义不变；外置向量库真下推（#323）就绪后按需打开。
          */
         public boolean vectorPushdown = false;
         /**
          * 关键词下推（#326/327/旧 #36）：启用后召回候选池先经
          * {@code MemoryStore.searchMemoryIds} 的关键词 top-200 收窄——
-         * sqlite 走 FTS5 bigram 表、MySQL 走 ngram FULLTEXT（Java 单边
-         * 增强，Python 侧无下推）。默认关闭——全量打分语义不变；与
+         * MySQL 走 ngram FULLTEXT（Java 单边增强，Python 侧无下推）。
+         * 默认关闭——全量打分语义不变；与
          * vectorPushdown 独立（可只开一个，都开时候选池 = 两者并集）。
          */
         public boolean bm25Pushdown = false;
@@ -1319,17 +1318,17 @@ public final class Settings {
         if (v.containsKey("backend")) {
             String value = v.get("backend");
             if (!KNOWN_CHECKPOINTER_BACKENDS.contains(value)) {
+                if ("sqlite".equals(value)) {
+                    // 用户 .env 里留着旧值时的迁移指引（ADR-016，Breaking）。
+                    throw new SettingsError(
+                            "CHECKPOINTER_BACKEND='sqlite' was removed in ADR-016; "
+                                    + "set CHECKPOINTER_BACKEND=mysql and configure CHECKPOINTER_MYSQL_*, "
+                                    + "see docs/deployment.md (existing SQLite data is not migrated)");
+                }
                 throw new SettingsError("unknown CHECKPOINTER_BACKEND '%s'; expected one of %s"
                         .formatted(value, sorted(KNOWN_CHECKPOINTER_BACKENDS)));
             }
             t.backend = value;
-        }
-        if (v.containsKey("sqlite_path")) {
-            String value = v.get("sqlite_path");
-            if (value == null || value.strip().isEmpty()) {
-                throw new SettingsError("CHECKPOINTER_SQLITE_PATH must not be empty");
-            }
-            t.sqlitePath = value;
         }
         if (v.containsKey("mysql_host")) t.mysqlHost = v.get("mysql_host");
         if (v.containsKey("mysql_port")) t.mysqlPort = requireInt("mysql_port", v.get("mysql_port"));

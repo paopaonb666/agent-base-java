@@ -15,8 +15,8 @@ import java.util.Map;
  * 让 plan 检查端点读表而非图状态——chat 轮穿插不再重置计划。这两张表在
  * {@code MEMORY_ENABLED=false} 时仍然要工作。
  *
- * <p>SQL 实现用"整行覆盖式 upsert"（sqlite {@code INSERT OR REPLACE} /
- * MySQL {@code REPLACE INTO}，同为删旧插新的原子语义）。
+ * <p>SQL 实现用"整行覆盖式 upsert"（MySQL {@code REPLACE INTO}，删旧插新
+ * 的原子语义）。
  */
 public interface CoreStore extends AutoCloseable {
 

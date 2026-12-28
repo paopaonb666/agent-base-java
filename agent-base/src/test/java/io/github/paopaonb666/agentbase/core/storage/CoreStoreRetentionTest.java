@@ -1,9 +1,6 @@
 package io.github.paopaonb666.agentbase.core.storage;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
-import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -15,13 +12,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class CoreStoreRetentionTest {
 
-    @TempDir
-    Path tempDir;
-
     @Test
-    void sqliteListsIdleThreadsOldestFirstWithLimit() {
-        try (SqliteCoreStore store = new SqliteCoreStore(
-                tempDir.resolve("retention.db").toString())) {
+    void sqlListsIdleThreadsOldestFirstWithLimit() {
+        try (H2CoreStore store = new H2CoreStore()) {
             store.upsertThreadIndex(new ThreadIndexRecord(
                     "chat:old2", "u1", "chat", "t", 100.0, 200.0));
             store.upsertThreadIndex(new ThreadIndexRecord(

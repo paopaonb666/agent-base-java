@@ -48,8 +48,9 @@ cp .env.example .env
 
 - **LLM**：`LLM_PROVIDER` / `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`；
   快档 `LLM_FAST_*`；回落链、熔断、超时等 Java 侧扩展见 `.env.example` 注释。
-- **持久化**：`CHECKPOINTER_BACKEND`（当前支持 `memory` / `sqlite` / `mysql`；
-  生产使用 `mysql`）、`CHECKPOINTER_MYSQL_*`、`MYSQL_*`、`MEMORY_MYSQL_*`。
+- **持久化**：`CHECKPOINTER_BACKEND`（支持 `memory` / `mysql`，默认 `mysql`；
+  ADR-016 起 `sqlite` 已移除，残留旧值启动报迁移指引）、
+  `CHECKPOINTER_MYSQL_*`、`MYSQL_*`、`MEMORY_MYSQL_*`。
 - **Redis**：`REDIS_ENABLED`（默认 `true`，启用即承诺——连不上拒绝启动）、
   `REDIS_URL`、`REDIS_PASSWORD`、`REDIS_KEY_PREFIX` 等。
 - **记忆**：`MEMORY_ENABLED`、`MEMORY_AUTH_SECRET`、`MEMORY_EMBEDDING_*`（含
@@ -68,12 +69,20 @@ cp .env.example .env
 
 ## 4. 数据库与表结构
 
-- Java 侧**没有 alembic**：表结构由 `SchemaMigrations` 在服务启动时按声明式
-  DDL 自举（`thread_index` / `plan_snapshots` / `message_nodes` /
-  `tree_pointers` / `uploaded_files` / `tool_call_records` / 记忆六表等），
-  与 Python 的 alembic 链（含 `0010_message_tree`）保持对齐。
+- Java 侧**没有 alembic**：MySQL 表结构由各存储后端在首次操作时惰性自举
+  （`CREATE TABLE IF NOT EXISTS` 幂等；`thread_index` / `plan_snapshots` /
+  `message_nodes` / `tree_pointers` / `outbox_events` / `task_idempotency` /
+  `uploaded_files` / `tool_call_records` / 记忆六表等），与 Python 的 alembic
+  链（含 `0010_message_tree` / `0011_drop_cost_usage` /
+  `0012_middleware_tables`）保持对齐。core store 的 0011/0012 迁移经
+  `SchemaMigrations` 记录到 `core_schema_versions`（已应用跳过、失败
+  fail-fast）。
+- ADR-016 起 SQLite 后端已移除：`CHECKPOINTER_BACKEND=sqlite` 与
+  `CHECKPOINTER_SQLITE_PATH` 不再合法；既有 SQLite 数据文件不自动迁移
+  （需手工清理或自行搬运到 MySQL）。
 - 对话状态快照存于 Java 自有的 `ab_thread_states` 表（JSON 快照，带版本头
-  `v=1` 与损坏隔离），不读写 LangGraph 的 msgpack superstep 表。
+  `v=1`；MySQL 侧损坏行仅 ERROR 日志后原行保留，无隔离表），不读写
+  LangGraph 的 msgpack superstep 表。
 - 与 Python 版共用同一 MySQL 库时，业务表可共享；`ab_thread_states` 与
   LangGraph checkpoint 表各自独立管理。
 - 数据库账号建议最小权限：应用账号只需业务表的读写权限；审计/账本表

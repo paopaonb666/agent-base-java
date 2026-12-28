@@ -30,7 +30,7 @@ Java 提交历史），后续独立演进；与 Python 实现的差异登记在
 │   └── entrypoints/       # cli（java -jar）+ server（Spring Boot：routes/auth/sse）
 └── agent-base-memory/     # 记忆子系统（对应 Python packages/agent-base-memory，独立发行包）
     └── memory/
-        ├── store/         # 六张记忆表模型 + MemoryStore SPI + InMemory/Sqlite/Mysql
+        ├── store/         # 六张记忆表模型 + MemoryStore SPI + InMemory/Mysql
         ├── textkit/       # chunk_text 段落感知切块 + ChunkSpan + 画像截断
         ├── retrieval/     # 混合检索：向量余弦+BM25(中文二元组)+时间半衰+显著度
         ├── embeddings/    # openai 兼容客户端（永不抛异常+60s 冷却+探活缓存）
@@ -62,8 +62,9 @@ mvn -s mvn-settings.xml install   # 构建 fat jar（-exec 分类器）并刷新
 
 容器部署：`Dockerfile` 多阶段构建同一产物（非 root、HEALTHCHECK `/health`，
 入口为完整形态 jar）。可单独 `docker build -t agent-base-java .`，或用
-`docker compose up --build`（共享 MySQL 与 `.env`；Java 侧无 alembic，表结构
-由 SchemaMigrations 启动自举）。
+`docker compose up --build`（共享 MySQL 与 `.env`；Java 侧无 alembic，MySQL
+运行时惰性建表，core store 的 0011/0012 迁移由 SchemaMigrations 记录到
+`core_schema_versions`）。
 
 ## 运行
 
@@ -138,7 +139,7 @@ tool_calls；不绑工具的调用（纯对话、记忆形成管线）不受影�
 | 差异 | 说明 |
 | --- | --- |
 | 删线程的 `purge_memories` 参数 | **隐私语义（#172）**：`DELETE /v1/agents/{module}/threads/{thread_id}` 默认只清滚动摘要、知识库分块与注入快照——**删线程不删长期记忆**，memories 行独立于线程存活、出处字段 `source_thread_id` 原样保留（与 Python 版同语义同保留）。Java 单边扩展：可选 `?purge_memories=true|1` 才连跨会话记忆一起清（GDPR 式彻底删除）；Python 端点暂未跟进（行为分歧登记 #315），默认行为两侧一致、无 breaking |
-| 对话状态存储 | Java 用自有 `ab_thread_states` JSON 快照表（checkpointer SPI 三后端：memory/sqlite/mysql），不读写 LangGraph 的 msgpack superstep 表。HTTP 行为等价；业务表 DDL 逐条一致，可与 Python 版共用同一 MySQL 库（checkpointer 表除外） |
+| 对话状态存储 | Java 用自有 `ab_thread_states` JSON 快照表（checkpointer SPI 两后端：memory/mysql；ADR-016 起 sqlite 已移除，残留 `CHECKPOINTER_BACKEND=sqlite` 启动报迁移指引），不读写 LangGraph 的 msgpack superstep 表。HTTP 行为等价；业务表 DDL 逐条一致，可与 Python 版共用同一 MySQL 库（checkpointer 表除外） |
 | 运行时 | 自建迷你图运行时复刻本项目实际用到的 LangGraph 语义子集（节点/条件边/三通道流式/按线程状态快照/recursion limit）；supervisor 以 handoff 工具模式自实现（决策记录：`docs/adr/004-java-mini-graph-engine.md`） |
 | 未迁移项 | python_repl（专用「未迁移」错误）/ DuckDuckGo 引擎（构建期报错）——启用即承诺契约保留，默认配置不受影响。MCP 已完整迁移（stdio + HTTP/SSE transport + 池准入 + 健康重连；websocket transport 显式拒绝） |
 | 多进程口径 | 与 Python 版一致：metrics / nonce 防重放缓存均为单进程口径，多实例部署需在采集/网关侧聚合 |

@@ -38,6 +38,20 @@ class CoreStoreDdlTest {
     }
 
     @Test
+    void mysqlDdlsIncludeMiddlewareTablesAndMigrations() {
+        assertTrue(CoreStoreDdl.MYSQL_DDLS.contains(CoreStoreDdl.MYSQL_OUTBOX_EVENTS));
+        assertTrue(CoreStoreDdl.MYSQL_DDLS.contains(CoreStoreDdl.MYSQL_TASK_IDEMPOTENCY));
+        assertTrue(CoreStoreDdl.MYSQL_OUTBOX_EVENTS.contains("`event_id` VARCHAR(32)"));
+        assertTrue(CoreStoreDdl.MYSQL_TASK_IDEMPOTENCY.contains("`task_id` VARCHAR(128)"));
+        assertEquals(2, CoreStoreDdl.MYSQL_MIGRATIONS.size());
+        assertEquals("0011_drop_cost_usage", CoreStoreDdl.MYSQL_MIGRATIONS.get(0).id());
+        assertTrue(CoreStoreDdl.MYSQL_MIGRATIONS.get(0).statements().get(0)
+                .contains("DROP TABLE IF EXISTS `cost_usage`"));
+        assertEquals("0012_middleware_tables", CoreStoreDdl.MYSQL_MIGRATIONS.get(1).id());
+        assertEquals(2, CoreStoreDdl.MYSQL_MIGRATIONS.get(1).statements().size());
+    }
+
+    @Test
     void mysqlUrlUsesFoundRowsSemantics() {
         assertTrue(MySqlPools.jdbcUrl("h", 3306, "db").contains("useAffectedRows=false"));
     }

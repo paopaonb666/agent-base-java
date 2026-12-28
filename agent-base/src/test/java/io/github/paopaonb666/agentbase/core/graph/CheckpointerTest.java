@@ -10,12 +10,6 @@ import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
-import java.nio.file.Path;
-import java.sql.DriverManager;
-import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,15 +23,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * checkpointer 三后端的存储往返测试：工厂分派、put/get/delete/
- * listThreadIds/healthy 生命周期、含 tool_calls 的 AiMessage 与多段
- * UserMessage（文本 + 图片块）的序列化往返。sqlite 用临时目录文件；
- * 不依赖网络/MySQL。
+ * checkpointer 存储往返测试：工厂分派、put/get/delete/listThreadIds/healthy
+ * 生命周期、含 tool_calls 的 AiMessage 与多段 UserMessage（文本 + 图片块）
+ * 的序列化往返。ADR-016 起 sqlite 后端已移除；MySQL 需活体服务器，由集成
+ * 环境覆盖。
  */
 class CheckpointerTest {
-
-    @TempDir
-    Path tempDir;
 
     // ── 工厂 ─────────────────────────────────────────────────────────
 
@@ -46,16 +37,6 @@ class CheckpointerTest {
         Settings settings = new Settings();
         settings.checkpointer.backend = "memory";
         assertInstanceOf(InMemoryCheckpointer.class, CheckpointerFactory.build(settings));
-    }
-
-    @Test
-    void factoryBuildsSqliteBackend() {
-        Settings settings = new Settings();
-        settings.checkpointer.backend = "sqlite";
-        settings.checkpointer.sqlitePath = tempDir.resolve("factory.db").toString();
-        try (Checkpointer checkpointer = CheckpointerFactory.build(settings)) {
-            assertInstanceOf(SqliteCheckpointer.class, checkpointer);
-        }
     }
 
     @Test
@@ -68,100 +49,12 @@ class CheckpointerTest {
         assertTrue(error.getMessage().contains("unknown CHECKPOINTER_BACKEND"));
     }
 
-    @Test
-    void factoryRejectsUnwritableSqlitePath() {
-        Settings settings = new Settings();
-        settings.checkpointer.backend = "sqlite";
-        settings.checkpointer.sqlitePath =
-                tempDir.resolve("missing-dir").resolve("state.db").toString();
-        // 移植 Python 的启动期路径预检：坏路径给可读的配置错误。
-        Settings.SettingsError error = assertThrows(Settings.SettingsError.class,
-                () -> CheckpointerFactory.build(settings));
-        assertTrue(error.getMessage().contains("is not writable"));
-    }
-
     // ── 往返与生命周期 ───────────────────────────────────────────────
 
     @Test
     void memoryRoundtripAndLifecycle() {
         try (InMemoryCheckpointer checkpointer = new InMemoryCheckpointer()) {
             roundtripAndLifecycle(checkpointer);
-        }
-    }
-
-    @Test
-    void sqliteRoundtripAndLifecycle() {
-        Path db = tempDir.resolve("state.db");
-        try (SqliteCheckpointer checkpointer = new SqliteCheckpointer(db.toString())) {
-            roundtripAndLifecycle(checkpointer);
-        }
-    }
-
-    @Test
-    void sqliteToleratesCorruptedRow() throws SQLException {
-        Path db = tempDir.resolve("broken.db");
-        try (SqliteCheckpointer checkpointer = new SqliteCheckpointer(db.toString())) {
-            // 直接用第二条连接塞入损坏行（绕过 put 的序列化）。
-            try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-                 Statement st = conn.createStatement()) {
-                st.execute("INSERT INTO ab_thread_states (thread_id, state_json, updated_at) "
-                        + "VALUES ('broken', 'not-json{', '2026-01-01T00:00:00')");
-            }
-            // 损坏行按缺失处理：get 返回 null，健康探针不受影响。
-            assertNull(checkpointer.get("broken"));
-            assertTrue(checkpointer.healthy());
-        }
-    }
-
-    @Test
-    void corruptedRowIsQuarantinedNotRehit() throws SQLException {
-        // #235：损坏行隔离到 quarantine 表并移出主表——后续 get 不再命中，
-        // 原文可查（静默当「无历史」变成留痕的显式事件）。
-        Path db = tempDir.resolve("quarantine.db");
-        try (SqliteCheckpointer checkpointer = new SqliteCheckpointer(db.toString())) {
-            try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-                 Statement st = conn.createStatement()) {
-                st.execute("INSERT INTO ab_thread_states (thread_id, state_json, updated_at) "
-                        + "VALUES ('chat:bad', '{broken', '2026-01-01T00:00:00')");
-            }
-            assertNull(checkpointer.get("chat:bad"));
-            try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-                 Statement stMain = conn.createStatement();
-                 Statement stQuar = conn.createStatement();
-                 var main = stMain.executeQuery(
-                         "SELECT COUNT(*) FROM ab_thread_states WHERE thread_id='chat:bad'");
-                 var quar = stQuar.executeQuery(
-                         "SELECT thread_id, state_json FROM ab_thread_states_quarantine "
-                                 + "WHERE thread_id='chat:bad'")) {
-                main.next();
-                assertEquals(0, main.getInt(1), "损坏行应移出主表");
-                quar.next();
-                assertEquals("chat:bad", quar.getString(1));
-                assertEquals("{broken", quar.getString(2), "原文保留在隔离表");
-            }
-        }
-    }
-
-    @Test
-    void unknownVersionSnapshotRefusesToLoadAndKeepsTheRow() throws SQLException {
-        // #200：未知版本拒载（返回 null）但原行保留——升级窗口里旧代码
-        // 不把新格式快照静默当「无历史」覆盖掉。
-        Path db = tempDir.resolve("version.db");
-        try (SqliteCheckpointer checkpointer = new SqliteCheckpointer(db.toString())) {
-            checkpointer.put("chat:t1", sampleState());
-            try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-                 Statement st = conn.createStatement()) {
-                st.execute("UPDATE ab_thread_states SET state_json='{\"v\":99,\"messages\":[],\"extra\":{}}' "
-                        + "WHERE thread_id='chat:t1'");
-            }
-            assertNull(checkpointer.get("chat:t1"), "未知版本拒载");
-            try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-                 Statement st = conn.createStatement();
-                 var rs = st.executeQuery(
-                         "SELECT COUNT(*) FROM ab_thread_states WHERE thread_id='chat:t1'")) {
-                rs.next();
-                assertEquals(1, rs.getInt(1), "原行保留等迁移");
-            }
         }
     }
 

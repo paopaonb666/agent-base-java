@@ -28,8 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * 消息树服务层的全协议回归（ADR-013 Java 对等移植）：消息↔节点往返、
  * 遗留迁移、分支物化、轮尾回写的对齐游标与条件推指针、树锁双路径超时。
- * 存储用真实 {@link MemoryCoreStore} + @TempDir sqlite 之外的最轻内存形态
- * （全协议往返模式——与 MemoryStoreBackendTest 同款惯例）。
+ * 存储用真实 {@link MemoryCoreStore} 的最轻内存形态（全协议往返模式——
+ * 与 MemoryStoreBackendTest 同款惯例）。
  */
 class TreeServiceTest {
 

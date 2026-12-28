@@ -2,9 +2,7 @@ package io.github.paopaonb666.agentbase.memory.store;
 
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -14,26 +12,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 时间戳矩阵 + 同秒并列 tiebreak + 跨后端语义矩阵（roadmap #301，#171
- * 并入）：两个 SQL 方言的 toSqlTs/fromSqlTs 往返与容错、同秒并列 ops 的
- * 稳定排序（sqlite rowid DESC / InMemory 插入序）、以及 InMemory 与
- * sqlite 在同一固定种子协议下产出一致的观察视图。MySQL 后端不在此跑
- * 活体协议（需服务器），其方言差异收敛在时间戳转换层单独锁定。
+ * 并入）：H2 MySQL 兼容模式（测试专用）与 InMemory 的 toSqlTs/fromSqlTs
+ * 往返与容错、同秒并列 ops 的稳定排序（seq DESC / InMemory 插入序）、以及
+ * 两后端在同一固定种子协议下产出一致的观察视图。MySQL 后端不在此跑活体
+ * 协议（需服务器），其方言差异收敛在时间戳转换层单独锁定。
  */
 class MemoryStoreTimestampMatrixTest {
 
-    @TempDir
-    Path tempDir;
-
-    // ── sqlite 时间戳矩阵 ─────────────────────────────────────────────────
+    // ── H2 时间戳矩阵（与 MySQL 同口径转换层） ────────────────────────────
 
     @Test
-    void sqliteTimestampsRoundTripAtMicrosecondPrecision() {
-        try (SqliteMemoryStore store = new SqliteMemoryStore(
-                tempDir.resolve("ts-" + System.nanoTime() + ".db").toString())) {
+    void h2TimestampsRoundTripAtMicrosecondPrecision() {
+        try (H2MemoryStore store = new H2MemoryStore()) {
             for (double epoch : new double[]{0.0, 1000.5, 1700000000.123456, 32503680000.0}) {
                 Object written = store.toSqlTs(epoch);
-                assertTrue(String.valueOf(written).matches(
-                        "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{6}"), String.valueOf(written));
+                assertTrue(written instanceof LocalDateTime, String.valueOf(written));
                 double back = store.fromSqlTs(written);
                 assertEquals(epoch, back, 1e-6, "epoch=" + epoch);
             }
@@ -49,9 +42,8 @@ class MemoryStoreTimestampMatrixTest {
     }
 
     @Test
-    void sqliteMalformedTimestampFallsBackToNowWithWarning() {
-        try (SqliteMemoryStore store = new SqliteMemoryStore(
-                tempDir.resolve("ts-bad-" + System.nanoTime() + ".db").toString())) {
+    void h2MalformedTimestampFallsBackToNowWithWarning() {
+        try (H2MemoryStore store = new H2MemoryStore()) {
             double before = System.currentTimeMillis() / 1000.0;
             double fallback = store.fromSqlTs("not-a-timestamp");
             double after = System.currentTimeMillis() / 1000.0;
@@ -95,7 +87,7 @@ class MemoryStoreTimestampMatrixTest {
 
     @Test
     void sameSecondOpsOrderNewestFirstOnBothBackends() {
-        // 同一 createdAt 的两条 op：后写者在前（sqlite rowid DESC；
+        // 同一 createdAt 的两条 op：后写者在前（H2/MySQL seq DESC；
         // InMemory (op, 插入序) 二元组）——语义跨后端一致。
         Models.MemoryOp first = new Models.MemoryOp("o-first", "extract", "u", "chat",
                 "chat:t", Map.of(), "ok", "", 1, 5000.0);
@@ -106,24 +98,22 @@ class MemoryStoreTimestampMatrixTest {
         inMemory.recordOp(first);
         inMemory.recordOp(second);
 
-        try (SqliteMemoryStore sqlite = new SqliteMemoryStore(
-                tempDir.resolve("tie-" + System.nanoTime() + ".db").toString())) {
-            sqlite.recordOp(first);
-            sqlite.recordOp(second);
+        try (H2MemoryStore sql = new H2MemoryStore()) {
+            sql.recordOp(first);
+            sql.recordOp(second);
             assertEquals(List.of("o-second", "o-first"),
                     inMemory.listOps("u", 10).stream().map(Models.MemoryOp::opId).toList());
             assertEquals(List.of("o-second", "o-first"),
-                    sqlite.listOps("u", 10).stream().map(Models.MemoryOp::opId).toList());
+                    sql.listOps("u", 10).stream().map(Models.MemoryOp::opId).toList());
         }
     }
 
     @Test
-    void sameMillisecondMemoryOrderStableAcrossSqliteReplace() {
+    void sameMillisecondMemoryOrderStableAcrossSqlReplace() {
         // review B-P3：memories 的 updated_at 同刻并列组必须有确定性次序键
-        // ——sqlite 的 INSERT OR REPLACE 是删旧插新，重写即翻 rowid，修复前
-        // 同刻并列组的返回序在两次查询间互换（RRF 通道排名/top-k 边界随之
-        // 漂移，候选序是排序与并列判定的底序）。修复=ORDER BY 追加
-        // memory_id DESC（与 ops 的 opsTiebreak 同款收口）。
+        // ——REPLACE INTO 是删旧插新，重写会改变内部行序，修复前同刻并列组
+        // 的返回序在两次查询间互换（RRF 通道排名/top-k 边界随之漂移，候选序
+        // 是排序与并列判定的底序）。修复=ORDER BY 追加 memory_id DESC。
         double same = 5000.0;
         Models.MemoryRecord a = new Models.MemoryRecord("m-aaa", "u", "chat", "semantic",
                 "内容甲", List.of(), null, null, 0.5, "active", "", List.of(),
@@ -131,16 +121,15 @@ class MemoryStoreTimestampMatrixTest {
         Models.MemoryRecord b = new Models.MemoryRecord("m-bbb", "u", "chat", "semantic",
                 "内容乙", List.of(), null, null, 0.5, "active", "", List.of(),
                 same, same, null, 0);
-        try (SqliteMemoryStore sqlite = new SqliteMemoryStore(
-                tempDir.resolve("tie-mem-" + System.nanoTime() + ".db").toString())) {
-            sqlite.upsertMemory(a);
-            sqlite.upsertMemory(b);
-            List<String> before = sqlite.listMemories("u", null, true, null,
+        try (H2MemoryStore sql = new H2MemoryStore()) {
+            sql.upsertMemory(a);
+            sql.upsertMemory(b);
+            List<String> before = sql.listMemories("u", null, true, null,
                     List.of("active"), 100, false).stream()
                     .map(Models.MemoryRecord::memoryId).toList();
-            // 重写 m-aaa（REPLACE 翻 rowid）：返回序必须不变（memory_id tiebreak）。
-            sqlite.upsertMemory(a);
-            List<String> after = sqlite.listMemories("u", null, true, null,
+            // 重写 m-aaa（REPLACE 删旧插新）：返回序必须不变（memory_id tiebreak）。
+            sql.upsertMemory(a);
+            List<String> after = sql.listMemories("u", null, true, null,
                     List.of("active"), 100, false).stream()
                     .map(Models.MemoryRecord::memoryId).toList();
             assertEquals(before, after, "同刻并列组的返回序在重写后不得翻转");
@@ -157,9 +146,8 @@ class MemoryStoreTimestampMatrixTest {
         // 2 条最新但过期的 episodic + 3 条活行、limit=3 → 满额活候选
         //（修复前 InMemory 只返回 1 条，本测试必红）。
         InMemoryMemoryStore inMemory = new InMemoryMemoryStore();
-        try (SqliteMemoryStore sqlite = new SqliteMemoryStore(
-                tempDir.resolve("ttl-limit-" + System.nanoTime() + ".db").toString())) {
-            for (MemoryStore store : List.of(inMemory, sqlite)) {
+        try (H2MemoryStore sql = new H2MemoryStore()) {
+            for (MemoryStore store : List.of(inMemory, sql)) {
                 store.upsertMemory(new Models.MemoryRecord("stale-1", "u", "chat", "episodic",
                         "过期一", List.of(), null, null, 0.5, "active", "", List.of(),
                         4900.0, 4900.0, null, 0));
@@ -176,7 +164,7 @@ class MemoryStoreTimestampMatrixTest {
                         "活三", List.of(), null, null, 0.5, "active", "", List.of(),
                         1000.0, 1000.0, null, 0));
             }
-            for (MemoryStore store : List.of(inMemory, sqlite)) {
+            for (MemoryStore store : List.of(inMemory, sql)) {
                 List<Models.MemoryRecord> view = store.listMemories("u", null, true, null,
                         List.of("active"), 3, false, 5000.0);
                 assertEquals(List.of("live-1", "live-2", "live-3"),
@@ -195,9 +183,8 @@ class MemoryStoreTimestampMatrixTest {
         // 真判据：SQL 后端同组合不炸且与 InMemory 视图一致（修复前必红：
         // SQLException）。
         InMemoryMemoryStore inMemory = new InMemoryMemoryStore();
-        try (SqliteMemoryStore sqlite = new SqliteMemoryStore(
-                tempDir.resolve("ops-null-user-" + System.nanoTime() + ".db").toString())) {
-            for (MemoryStore store : List.of(inMemory, sqlite)) {
+        try (H2MemoryStore sql = new H2MemoryStore()) {
+            for (MemoryStore store : List.of(inMemory, sql)) {
                 store.recordOp(new Models.MemoryOp("o1", "extract", "u1", "chat", "chat:t1",
                         Map.of(), "ok", "", 1, 5000.0));
                 store.recordOp(new Models.MemoryOp("o2", "extract", "u2", "chat", "chat:t1",
@@ -208,9 +195,9 @@ class MemoryStoreTimestampMatrixTest {
             List<String> expected = inMemory.listOps(null, "chat:t1", null, null, 10).stream()
                     .map(Models.MemoryOp::opId).toList();
             assertEquals(List.of("o2", "o1"), expected,
-                    "InMemory 基线：跨用户按 thread 过滤（同刻 tiebreak rowid/插入序 DESC）");
+                    "InMemory 基线：跨用户按 thread 过滤（同刻 tiebreak 插入序 DESC）");
             assertEquals(expected,
-                    sqlite.listOps(null, "chat:t1", null, null, 10).stream()
+                    sql.listOps(null, "chat:t1", null, null, 10).stream()
                             .map(Models.MemoryOp::opId).toList(),
                     "SQL 后端同组合不得炸非法 SQL、语义与 InMemory 一致");
         }
@@ -219,26 +206,25 @@ class MemoryStoreTimestampMatrixTest {
     // ── 跨后端语义矩阵：固定种子 → 相同观察视图 ──────────────────────────
 
     @Test
-    void inMemoryAndSqliteProduceIdenticalViewsForSameSeed() {
-        try (SqliteMemoryStore sqlite = new SqliteMemoryStore(
-                tempDir.resolve("sem-" + System.nanoTime() + ".db").toString())) {
+    void inMemoryAndSqlProduceIdenticalViewsForSameSeed() {
+        try (H2MemoryStore sql = new H2MemoryStore()) {
             InMemoryMemoryStore inMemory = new InMemoryMemoryStore();
             seed(inMemory);
-            seed(sqlite);
+            seed(sql);
 
             // memories：updated_at 降序的 id 序一致。
-            assertEquals(memoryIds(inMemory), memoryIds(sqlite));
+            assertEquals(memoryIds(inMemory), memoryIds(sql));
             // blocks：label 升序；字段逐项一致（无 byte[] 组件，record 直接比）。
-            assertEquals(inMemory.listBlocks("u", "chat"), sqlite.listBlocks("u", "chat"));
+            assertEquals(inMemory.listBlocks("u", "chat"), sql.listBlocks("u", "chat"));
             // summaries：逐项一致。
-            assertEquals(inMemory.getSummary("u", "chat:t1"), sqlite.getSummary("u", "chat:t1"));
+            assertEquals(inMemory.getSummary("u", "chat:t1"), sql.getSummary("u", "chat:t1"));
             // chunks：file/ordinal 排序的 id 序一致；标量字段一致。
-            assertEquals(chunkIds(inMemory), chunkIds(sqlite));
+            assertEquals(chunkIds(inMemory), chunkIds(sql));
             // ops：created_at 降序（含同秒 tiebreak）逐项一致。
-            assertEquals(inMemory.listOps(null, 100), sqlite.listOps(null, 100));
+            assertEquals(inMemory.listOps(null, 100), sql.listOps(null, 100));
             // versions：新→旧。
             assertEquals(inMemory.listVersions("m1", 50).stream().map(Models.MemoryVersion::versionId).toList(),
-                    sqlite.listVersions("m1", 50).stream().map(Models.MemoryVersion::versionId).toList());
+                    sql.listVersions("m1", 50).stream().map(Models.MemoryVersion::versionId).toList());
         }
     }
 
@@ -247,10 +233,9 @@ class MemoryStoreTimestampMatrixTest {
         // #168 矩阵种子 2：InMemory 覆写 8 参 TTL 下推后，与 SQL 的
         // 「过期 episodic 不占候选名额（恰等边界行保留）」语义一致；
         // recordOp 的 detail 是快照（调用方事后 mutate 不回溯审计行）。
-        try (SqliteMemoryStore sqlite = new SqliteMemoryStore(
-                tempDir.resolve("ttl-" + System.nanoTime() + ".db").toString())) {
+        try (H2MemoryStore sql = new H2MemoryStore()) {
             InMemoryMemoryStore inMemory = new InMemoryMemoryStore();
-            for (MemoryStore store : List.of(inMemory, sqlite)) {
+            for (MemoryStore store : List.of(inMemory, sql)) {
                 store.upsertMemory(new Models.MemoryRecord("fresh", "u", "chat", "episodic",
                         "新事件", List.of(), null, null, 0.5, "active", "", List.of(),
                         5000.0, 5000.0, null, 0));
@@ -265,7 +250,7 @@ class MemoryStoreTimestampMatrixTest {
                         "旧但非 episodic（不受 TTL 影响）", List.of(), null, null,
                         0.5, "active", "", List.of(), 2000.0, 2000.0, null, 0));
             }
-            for (MemoryStore store : List.of(inMemory, sqlite)) {
+            for (MemoryStore store : List.of(inMemory, sql)) {
                 List<Models.MemoryRecord> view = store.listMemories("u", null, true, null,
                         List.of("active"), 100, false, 4000.0);
                 assertEquals(List.of("fresh", "boundary", "old-semantic"),
@@ -274,7 +259,7 @@ class MemoryStoreTimestampMatrixTest {
             }
 
             // detail 快照：recordOp 后 mutate 原 Map，listOps 读回不变（两后端）。
-            for (MemoryStore store : List.of(inMemory, sqlite)) {
+            for (MemoryStore store : List.of(inMemory, sql)) {
                 java.util.Map<String, Object> detail = new java.util.LinkedHashMap<>();
                 detail.put("k", "v");
                 store.recordOp(new Models.MemoryOp("mx", "extract", "mu", "chat", "",
@@ -287,7 +272,7 @@ class MemoryStoreTimestampMatrixTest {
         }
     }
 
-    /** 固定时间戳的种子数据（µs 可表示值，避免 sqlite 微秒精度漂移）。 */
+    /** 固定时间戳的种子数据（µs 可表示值，避免时间戳精度漂移）。 */
     private static void seed(MemoryStore store) {
         store.upsertMemory(new Models.MemoryRecord("m1", "u", "chat", "semantic", "内容一",
                 List.of("t"), null, null, 0.5, "active", "chat:t1", List.of(), 1000.0, 1002.0, null, 0));

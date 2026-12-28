@@ -26,7 +26,7 @@ public final class SchemaMigrations {
         }
     }
 
-    /** 目标库的执行通道（sqlite/mysql 方言差异由调用方适配）。 */
+    /** 目标库的执行通道（方言差异由调用方适配）。 */
     public interface Executor {
 
         /** 幂等创建版本表。 */

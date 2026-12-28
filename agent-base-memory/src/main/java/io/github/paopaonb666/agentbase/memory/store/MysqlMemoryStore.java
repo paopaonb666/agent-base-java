@@ -41,7 +41,6 @@ public final class MysqlMemoryStore extends AbstractSqlMemoryStore {
 
     /** 连接参数全部来自配置（CHECKPOINTER_MYSQL_*；与对话状态同一服务器）。 */
     public MysqlMemoryStore(Settings settings) {
-        super("REPLACE");
         Settings.CheckpointerSettings s = settings.checkpointer;
         // A-5：URL 规范串单源 MySqlPools.jdbcUrl（此前内联同参串，杜绝漂移）。
         this.url = io.github.paopaonb666.agentbase.core.storage.MySqlPools
@@ -204,7 +203,7 @@ public final class MysqlMemoryStore extends AbstractSqlMemoryStore {
         }
         if (value instanceof java.sql.Timestamp timestamp) {
             // getTime() 只有毫秒精度（nanos 被 getTime 丢掉）——经共享转换
-            // 器走微秒口径，与 sqlite 读取对齐（#301）。
+            // 器走微秒口径（#301）。
             return toEpochSeconds(timestamp.toLocalDateTime());
         }
         try {
@@ -213,17 +212,6 @@ public final class MysqlMemoryStore extends AbstractSqlMemoryStore {
             LOG.warn("mysql memory store: 无法解析时间戳 {}，按当前时间兜底", value);
             return epochNow();
         }
-    }
-
-    @Override
-    protected String opsTiebreak() {
-        // 同一秒内多条 op 的稳定次序：MySQL 用自增 seq（sqlite 用 rowid）。
-        return "seq DESC";
-    }
-
-    @Override
-    protected String versionsTiebreak() {
-        return "seq DESC";
     }
 
     /** 无常驻资源可释放（每操作短连接用完即关；对应 Python aclose 关池）。 */

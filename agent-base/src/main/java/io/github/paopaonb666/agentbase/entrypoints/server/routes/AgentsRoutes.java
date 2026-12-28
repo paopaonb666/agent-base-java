@@ -1787,7 +1787,7 @@ public class AgentsRoutes {
         String fullThreadId = new ThreadId(module, threadId).toString();
         runtime.checkpointer().deleteThread(fullThreadId);
         // supervisor 派生键快照级联（审查 P2-12）：子线程快照落在
-        // <父线程>@<module> 命名空间——删父线程不级联会留 sqlite 孤儿，
+        // <父线程>@<module> 命名空间——删父线程不级联会留存储孤儿，
         // 同 id 重建线程时 runHandoff 的先删后跑会自愈，期间是存储垃圾。
         // 逐模块枚举派生键删除（有界：AGENT_MODULES 清单大小）。
         for (String moduleName : runtime.modules().keySet()) {

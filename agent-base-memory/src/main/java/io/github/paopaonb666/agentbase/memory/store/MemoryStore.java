@@ -126,7 +126,7 @@ public interface MemoryStore extends AutoCloseable {
      * {@code threadId} 非空按 thread_id 精确匹配；{@code sinceEpochSeconds}
      * 为 epoch 秒、含边界（created_at &gt;= since，口径与列写入一致——
      * toSqlTs）；{@code before} 为上一页边界，语义是严格早于该边界行
-     * （同秒并列按 opsTiebreak 前移，sqlite=rowid / mysql=seq）。排序与
+     * （同秒并列按 seq 前移，MySQL 自增列）。排序与
      * limit 语义同旧签名。默认实现忽略过滤委托旧签名（过滤由调用方内存
      * 兜底）；SQL 后端与 InMemory 后端覆写以获得下推收益。
      */

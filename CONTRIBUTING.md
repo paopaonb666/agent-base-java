@@ -9,7 +9,7 @@
 - JDK 21（`pom.xml` 的 `maven.compiler.release=21`，enforcer 要求 Java ≥ 21）
 - Maven 3.9+（项目级 `mvn-settings.xml` 提供阿里云 https 镜像与本地仓库配置）
 - 可选：Docker（验证容器构建与 compose 配置时需要）
-- MySQL 8.0（运行 MySQL 集成测试时需要；当前测试以内存/SQLite 替身为主）
+- MySQL 8.0（运行 MySQL 集成测试时需要；当前测试以内存/H2 MySQL 兼容模式替身为主）
 
 ```bash
 cp .env.example .env                 # 跑需要 LLM 的示例时填 LLM_API_KEY

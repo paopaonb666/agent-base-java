@@ -31,7 +31,7 @@ import io.github.paopaonb666.agentbase.extensions.Observability;
  * </pre>
  *
  * <p>对话状态：每个会话都在一个 thread_id 下运行，checkpointer 按
- * thread 持久化历史。传入 --thread-id 可恢复之前的对话——使用 sqlite
+ * thread 持久化历史。传入 --thread-id 可恢复之前的对话——使用 mysql
  * 后端时，进程重启后依然存在。每一轮只发送<b>新</b>的消息；历史从
  * checkpointer 回放，CLI 从不重发。
  *

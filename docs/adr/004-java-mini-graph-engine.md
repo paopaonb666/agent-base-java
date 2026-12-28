@@ -31,11 +31,11 @@ Java 侧**自研迷你图运行时**（`S/core/graph/`：`GraphBuilder` →
 | --- | --- |
 | 节点 + 条件边 | `GraphBuilder`（node/edge/conditionalEdge），编译期拓扑校验 |
 | 三通道流式 | 对应 LangGraph `astream(stream_mode=["messages","updates","custom"])`，SSE 事件契约逐字节对齐 Python 版 |
-| checkpointer 三后端 | memory / sqlite / mysql（SPI：`Checkpointer`），快照格式自管（见下） |
+| checkpointer 两后端 | memory / mysql（SPI：`Checkpointer`；ADR-016 起 sqlite 已移除），快照格式自管（见下） |
 | recursionLimit + H5 预算推导 | 步数超 `RunConfig.recursionLimit` 抛 `GraphRecursionError`；planner 最坏步数编译期推导 `Graphs.plannerWorstSteps` = `8 + 2 * maxSubtasks * (subtaskToolRounds + 1)`（默认 98），组合根启动期不足即 WARN（#229；`S/core/graphs/Graphs.java:47-55`、`S/core/AgentRuntime.java:267-278`） |
 | 编译期拓扑校验 | `GraphBuilder.compile` 三类 `IllegalStateException`：入口未设置/未注册（:94-99）、边后继未注册（:100-104）、节点缺出边（:105-109）（`S/core/graph/GraphBuilder.java:87-113`）。**已知缺口（#202）**：条件边未知目标目前由运行期兜底、执行语义由 #285 基线锁定——编译期声明式目标集校验是后续演进项 |
 | per-thread 互斥 | `CompiledGraph` per-threadId `ReentrantLock`，第二个 run `tryLock` 快速失败 `ThreadBusyError` → 路由层 409（#197） |
-| 快照版本化与损坏隔离 | `toJson` 带 `v=1`；`fromJsonDetail` 分类 ok/corrupt/version，未知版本拒载保留原行；sqlite 损坏行进 `ab_thread_states_quarantine` 隔离表（#200/201/235） |
+| 快照版本化与损坏隔离 | `toJson` 带 `v=1`；`fromJsonDetail` 分类 ok/corrupt/version，未知版本拒载保留原行；MySQL 侧损坏行仅 ERROR 日志后原行保留（无隔离表；sqlite 后端已按 ADR-016 移除） |
 | 工具池编译期绑定 | `ToolPool` 是 `compile` 参数不是编译后可覆写字段（消除 post-compile volatile 覆写的竞态面，#238/131；`GraphBuilder.java:87-91`） |
 
 执行语义由 `CompiledGraphTest` 11 用例锁定（#285：递归触顶/步事件序/取消/
