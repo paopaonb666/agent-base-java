@@ -188,8 +188,6 @@ class AgentsRoutesTest {
         AgentsRoutes routes = route(runtime);
 
         for (AgentsRoutes.InvokeRequest bad : List.of(
-                invokeBody(null, null, null, null, null),          // message 缺失
-                invokeBody("", null, null, null, null),            // message 空
                 invokeBody("hi", "bad id!", null, null, null),     // thread_id 非法字符
                 invokeBody("hi", null, List.of("a", "b", "c", "d", "e", "f"), null, null), // >5
                 invokeBody("hi", null, null, "research", null),    // mode 非法
@@ -208,6 +206,27 @@ class AgentsRoutesTest {
         for (String profile : io.github.paopaonb666.agentbase.core.llm.LlmFactory.PROFILES) {
             assertTrue(profileError.getMessage().contains(profile), profileError.getMessage());
         }
+    }
+
+    @Test
+    void invokeEmptyMessageGives400UnlessRegenerate() throws Exception {
+        // 对齐 Python：message 允许空串（regenerate 重发树上既有 human 原文），
+        // 非 regenerate 的空消息在路由后以 400 拒绝（不是 422 校验错误）。
+        AgentRuntime runtime = buildRuntime(Map.of("chat", stubModule("chat")),
+                new InMemoryCheckpointer(), null, null, null, null, null);
+        AgentsRoutes routes = route(runtime);
+        for (AgentsRoutes.InvokeRequest empty : List.of(
+                invokeBody(null, null, null, null, null),
+                invokeBody("", null, null, null, null),
+                invokeBody("   ", null, null, null, null))) {
+            HttpError error = httpErrorOf(() -> invoke(routes, "chat", empty, "u1"));
+            assertEquals(400, error.status(), error.getMessage());
+            assertEquals("消息不能为空", error.getMessage());
+        }
+        // regenerate 空消息放行（树缺席时按空路由文本走 chat 图）。
+        assertNotNull(invoke(routes, "chat",
+                new AgentsRoutes.InvokeRequest("", "regen-empty", null, "chat", null, false, null, true),
+                "u1"));
     }
 
     @Test

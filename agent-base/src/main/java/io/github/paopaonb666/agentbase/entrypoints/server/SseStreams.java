@@ -112,6 +112,24 @@ public final class SseStreams {
     private SseStreams() {}
 
     /**
+     * 完成态空转流（continue 端点非 miner 图用）：只发首帧 ping 与 done，
+     * 不执行图、不调用模型——对应 Python 已完成线程 astream(None) 的空转语义。
+     */
+    public static SseEmitter openDoneOnly(String userThreadId, Events.RunTermination termination) {
+        SseEmitter emitter = new SseEmitter(0L);
+        try {
+            Events.PingEvent ping = new Events.PingEvent();
+            emitter.send(SseEmitter.event().name(Events.typeOf(ping)).data(Events.dataJson(ping)));
+            Events.DoneEvent done = new Events.DoneEvent(userThreadId, termination);
+            emitter.send(SseEmitter.event().name(Events.typeOf(done)).data(Events.dataJson(done)));
+            emitter.complete();
+        } catch (Exception e) {
+            emitter.completeWithError(e);
+        }
+        return emitter;
+    }
+
+    /**
      * 打开一次对话轮的 SSE 流（对应 _event_stream 的 StreamingResponse）。
      *
      * @param graph         已编译图

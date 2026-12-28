@@ -130,6 +130,10 @@ public final class Settings {
     public final DocParseSettings docParse = new DocParseSettings();
     public final MemorySettings memory = new MemorySettings();
     public final PlannerSettings planner = new PlannerSettings();
+    public final MinerSettings miner = new MinerSettings();
+    public final TaskRoutingSettings taskRouting = new TaskRoutingSettings();
+    public final SchedulerSettings scheduler = new SchedulerSettings();
+    public final RetentionSettings retention = new RetentionSettings();
     public final ObservabilitySettings observability = new ObservabilitySettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
@@ -505,6 +509,86 @@ public final class Settings {
         public String verdict = "";
     }
 
+    /**
+     * miner 模块（ADR-014 数据挖掘管线）的预算与防护：env 前缀 {@code MINER_}。
+     *
+     * <p>super-step 语义与 planner 同源：抽取扇出内联在节点里（有界并发），
+     * 外层图恒定 5 个节点步，recursion_limit 不随候选数膨胀。抓正文工具来自
+     * MCP（{@code MCP_SERVERS_JSON} 的 fetch server），{@code fetchToolName}
+     * 是它在共享池里的完整名字（默认 {@code web_fetch} = server 名 {@code web}
+     * + 工具名 {@code fetch}）；池里缺席时 extract 降级为「仅用搜索摘要抽取」
+     * 并逐候选记录降级原因，不会失败。
+     */
+    public static final class MinerSettings {
+        /** 发现阶段的候选实体上限（发现无界、抽取有界——单轮成本的硬闸）。 */
+        public int maxCandidates = 40;
+        /** scope 阶段产出的种子查询数上限。 */
+        public int seedQueryCount = 6;
+        /** extract 节点内并发抓取/抽取的协程数上限。 */
+        public int extractConcurrency = 4;
+        /** 抓回正文送 LLM 前的字符截断（同时约束单次 fetch 与模型输入）。 */
+        public int fetchMaxChars = 20000;
+        /** fetch 工具在共享池里的完整名字（MCP server 名 + 工具名）。 */
+        public String fetchToolName = "web_fetch";
+        /** 产物目录（csv/json/md 三份）。相对路径相对进程 cwd。 */
+        public String artifactDir = "./artifacts/miner";
+        /** 薄记录补源：首源只抽出骨架行（非空字段 ≤1）时定向补搜一次。 */
+        public boolean thinExtractRetry = true;
+    }
+
+    /**
+     * 长任务路由（ADR-014 决策 9）：env 前缀 {@code TASK_ROUTING_}。
+     *
+     * <p>chat 主入口的「挖掘意图 → miner 图」自动分流（与 planner 的难度
+     * 分流同一条 auto 链，挖掘优先级更高）。判定是规则（可配置正则），
+     * 不用 LLM verdict；{@code mode="chat"} 显式绕过；miner 模块缺席时静默
+     * 降级。
+     */
+    public static final class TaskRoutingSettings {
+        /** auto 模式下启用挖掘意图检测。 */
+        public boolean enabled = true;
+        /** 挖掘意图正则（find 命中即路由 miner）。 */
+        public String patterns = "\\A(?!.*(不要|不想|不需要|不用|无需|暂不|先不)).*"
+                + "(?:"
+                + "(挖掘|采集|抓取|爬取|搜集|收集|盘点|梳理|汇总|整理|抽取)"
+                + "[^\\n]{0,24}"
+                + "(名单|名录|获奖者|获得者|专家|人才|学者|院士|领军|企业|机构)"
+                + "|"
+                + "(姓名|单位|职务|导师|研究领域|入选年份)[^\\n]{0,20}"
+                + "(单位|职务|导师|研究领域|入选年份)[^\\n]{0,20}"
+                + "(职务|导师|研究领域|入选年份|联系方式)"
+                + "|"
+                + "(名单|名录|获奖者|获得者|专家|人才|学者|院士)"
+                + "[^\\n]{0,16}"
+                + "(表格|结构化|csv|CSV|数据集)"
+                + ")";
+    }
+
+    /** 事件触发器（ADR-007）配置节：env 前缀 {@code SCHEDULER_}。 */
+    public static final class SchedulerSettings {
+        /** 总开关（默认关闭；启用但任务声明为空 = 空转关闭，不报错）。 */
+        public boolean enabled = false;
+        /** 任务声明（JSON 数组）：[{"name","type","schedule","params"}]。 */
+        public String jobsJson = "";
+    }
+
+    /**
+     * 对话保留期清理配置节：env 前缀 {@code RETENTION_}（perf B2 / WP2 条目 19）。
+     *
+     * <p>删数据的功能默认关闭、且默认 dry_run：两道闸都要显式打开。
+     */
+    public static final class RetentionSettings {
+        public boolean enabled = false;
+        public boolean dryRun = true;
+        /** 线程超过这么多天没有新对话即视为过期（下限 1）。 */
+        public int maxIdleDays = 90;
+        /** 单次运行最多处理的线程数。 */
+        public int batchSize = 50;
+        /** 审计/版本表保留期（WP2 条目 19）：默认关闭 + 默认 dry_run。 */
+        public boolean auditEnabled = false;
+        public int auditDays = 90;
+    }
+
     /** 可观测性配置节：env {@code LOG_JSON} / {@code HEALTH_PROBE_MODEL}。 */
     public static final class ObservabilitySettings {
         public boolean logJson = false;
@@ -765,6 +849,10 @@ public final class Settings {
                 Map.entry("doc_parse_", "doc_parse"),
                 Map.entry("memory_", "memory"),
                 Map.entry("planner_", "planner"),
+                Map.entry("miner_", "miner"),
+                Map.entry("task_routing_", "task_routing"),
+                Map.entry("scheduler_", "scheduler"),
+                Map.entry("retention_", "retention"),
                 Map.entry("log_json", "observability"),
                 Map.entry("health_probe_model", "observability"));
         // TOOL_*/观测整键迁移到节内的新名字。
@@ -888,6 +976,10 @@ public final class Settings {
                 case "doc_parse" -> applyDocParse(s, vals);
                 case "memory" -> applyMemory(s, vals);
                 case "planner" -> applyPlanner(s, vals);
+                case "miner" -> applyMiner(s, vals);
+                case "task_routing" -> applyTaskRouting(s, vals);
+                case "scheduler" -> applyScheduler(s, vals);
+                case "retention" -> applyRetention(s, vals);
                 case "observability" -> applyObservability(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
@@ -1668,6 +1760,77 @@ public final class Settings {
                         "PLANNER_VERDICT must be one of '', 'off', 'llm', got '%s'".formatted(value));
             }
             t.verdict = "llm".equals(value) ? "llm" : "";
+        }
+    }
+
+    private static void applyMiner(Settings s, Map<String, String> v) {
+        MinerSettings t = s.miner;
+        if (v.containsKey("max_candidates")) {
+            int value = requireInt("max_candidates", v.get("max_candidates"));
+            if (value < 1) throw new SettingsError("max_candidates must be >= 1, got %d".formatted(value));
+            t.maxCandidates = value;
+        }
+        if (v.containsKey("seed_query_count")) {
+            int value = requireInt("seed_query_count", v.get("seed_query_count"));
+            if (value < 1) throw new SettingsError("seed_query_count must be >= 1, got %d".formatted(value));
+            t.seedQueryCount = value;
+        }
+        if (v.containsKey("extract_concurrency")) {
+            int value = requireInt("extract_concurrency", v.get("extract_concurrency"));
+            if (value < 1) throw new SettingsError("extract_concurrency must be >= 1, got %d".formatted(value));
+            t.extractConcurrency = value;
+        }
+        if (v.containsKey("fetch_max_chars")) {
+            int value = requireInt("fetch_max_chars", v.get("fetch_max_chars"));
+            if (value < 1000) throw new SettingsError("MINER_FETCH_MAX_CHARS must be >= 1000, got %d".formatted(value));
+            t.fetchMaxChars = value;
+        }
+        if (v.containsKey("fetch_tool_name")) t.fetchToolName = requireStr("fetch_tool_name", v.get("fetch_tool_name"));
+        if (v.containsKey("artifact_dir")) t.artifactDir = requireStr("artifact_dir", v.get("artifact_dir"));
+        if (v.containsKey("thin_extract_retry")) {
+            t.thinExtractRetry = requireBool("thin_extract_retry", v.get("thin_extract_retry"));
+        }
+    }
+
+    private static void applyTaskRouting(Settings s, Map<String, String> v) {
+        TaskRoutingSettings t = s.taskRouting;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("patterns")) {
+            String value = requireStr("patterns", v.get("patterns"));
+            try {
+                java.util.regex.Pattern.compile(value);
+            } catch (java.util.regex.PatternSyntaxException e) {
+                throw new SettingsError("TASK_ROUTING_PATTERNS is not a valid regex: " + e.getMessage());
+            }
+            t.patterns = value;
+        }
+    }
+
+    private static void applyScheduler(Settings s, Map<String, String> v) {
+        SchedulerSettings t = s.scheduler;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("jobs_json")) t.jobsJson = requireStr("jobs_json", v.get("jobs_json"));
+    }
+
+    private static void applyRetention(Settings s, Map<String, String> v) {
+        RetentionSettings t = s.retention;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("dry_run")) t.dryRun = requireBool("dry_run", v.get("dry_run"));
+        if (v.containsKey("max_idle_days")) {
+            int value = requireInt("max_idle_days", v.get("max_idle_days"));
+            if (value < 1) throw new SettingsError("RETENTION_MAX_IDLE_DAYS must be >= 1, got %d".formatted(value));
+            t.maxIdleDays = value;
+        }
+        if (v.containsKey("batch_size")) {
+            int value = requireInt("batch_size", v.get("batch_size"));
+            if (value < 1) throw new SettingsError("RETENTION_BATCH_SIZE must be >= 1, got %d".formatted(value));
+            t.batchSize = value;
+        }
+        if (v.containsKey("audit_enabled")) t.auditEnabled = requireBool("audit_enabled", v.get("audit_enabled"));
+        if (v.containsKey("audit_days")) {
+            int value = requireInt("audit_days", v.get("audit_days"));
+            if (value < 1) throw new SettingsError("RETENTION_AUDIT_DAYS must be >= 1, got %d".formatted(value));
+            t.auditDays = value;
         }
     }
 

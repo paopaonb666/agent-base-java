@@ -40,8 +40,25 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   `llm_calls_total{profile}`（profile 封闭枚举 main/fast，direction 封闭枚举
   input/output，非法 profile 抛 `IllegalArgumentException`），`build_llm` /
   fallback 链 / 快档视图无条件挂载 `UsageSinks.llmMetricsSink`（只记不限）。
-- 质量基线：全量测试 972 全绿（765 基座 + 207 记忆包）；JaCoCo 行覆盖门 0.78
-  （双 bundle 实测 0.7859 / 0.7915）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
+- ADR-014 miner 数据挖掘管线（对齐 Python `44c5883` / `69b9a83` / `9ce76d4`）：
+  新增 `modules/miner/`（`MinerModule` + 五阶段图 `scope → discover → extract →
+  merge → report`，入口 `route` 节点按 `stage`/`__continue__` 路由支持断点续跑）；
+  `MINER_*` 配置节（`max_candidates=40` / `seed_query_count=6` /
+  `extract_concurrency=4` / `fetch_max_chars=20000` / `fetch_tool_name=web_fetch` /
+  `artifact_dir=./artifacts/miner` / `thin_extract_retry=true`）；结构化输出经
+  JSON Schema 提示 + 平衡括号解析（`MinerStructured`）；抽取有界并发、同 URL
+  抓取共享、锚定窗口、垃圾文本防护、薄记录补源、候选级旁路落表与收割；
+  merge NFKC 去重 + `[冲突]` 披露 + 组内最低置信度；report 写 CSV（utf-8-sig）/
+  JSON / Markdown 产物，空产出不写产物不标 `finished`；`POST
+  /v1/agents/{module}/threads/{thread_id}/continue` 断点续跑端点（未知线程 404、
+  忙线程 409、完成态空转零模型调用）；`TASK_ROUTING_*` 配置节与
+  `core/TaskRouting` 规则判定，`mode=auto` 优先级 miner > planner > chat，
+  `mode=chat` 显式绕过，miner 缺席静默降级；regenerate 空 message 回溯树上
+  human 原文路由（账本 C5/C6），附件 id 去重（C8）且 regenerate 忽略新附件（C9）；
+  invoke 空消息由 422 改为 400「消息不能为空」（对齐 Python，regenerate 放行）。
+  同步新增 `SCHEDULER_*` / `RETENTION_*` 配置节（调度器实现见后续 W1.5 条目）。
+- 质量基线：全量测试 1018 全绿（811 基座 + 207 记忆包）；JaCoCo 行覆盖门 0.78
+  （双 bundle 实测 0.8168 / 0.8156）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）
 
