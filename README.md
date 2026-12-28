@@ -24,7 +24,7 @@ Java 提交历史），后续独立演进；与 Python 实现的差异登记在
 │   │                      # · tools（工具池）/ storage（thread_index+plan_snapshots）
 │   │                      # · memory（ServiceLoader SPI 装配点）
 │   ├── extensions/        # observability / events（SSE 契约）/ metrics / toollog
-│   │                      # / costmeter / filestore / collab（supervisor）
+│   │                      # / filestore / collab（supervisor）
 │   ├── toolkit/           # current_time / calculator / json_query / web_search(Tavily) / parsing
 │   ├── modules/           # chat / writer / hello / planner（与 Python 侧一一对应）
 │   └── entrypoints/       # cli（java -jar）+ server（Spring Boot：routes/auth/sse）
@@ -90,7 +90,7 @@ jar 的 CI 冒烟用同一旗标。旗标被 CliMain 识别（不会落「未知
 tool_call/plan/sources/done/error`）、端点路径与状态码语义与 Python 版逐
 字节对齐（见 Python 仓库 README 的「事件契约（SSE）」节）。Java 侧扩展
 （#91，向后兼容加键）：HTTP 错误体与 `error` 事件在人类可读 `detail`/`message`
-旁挂结构化 `code`（封闭枚举 `rate_limited/budget_blocked/run_gate_saturated/
+旁挂结构化 `code`（封闭枚举 `rate_limited/run_gate_saturated/
 thread_busy/unauthorized/not_found/validation/bad_request/module_unavailable/
 storage_unavailable/llm_unavailable/recursion_limit/internal_error` 等）——
 前端只认 code 不认文案；缺省场景省键（旧 wire 逐字节不变），Python 版无
@@ -141,7 +141,7 @@ tool_calls；不绑工具的调用（纯对话、记忆形成管线）不受影�
 | 对话状态存储 | Java 用自有 `ab_thread_states` JSON 快照表（checkpointer SPI 三后端：memory/sqlite/mysql），不读写 LangGraph 的 msgpack superstep 表。HTTP 行为等价；业务表 DDL 逐条一致，可与 Python 版共用同一 MySQL 库（checkpointer 表除外） |
 | 运行时 | 自建迷你图运行时复刻本项目实际用到的 LangGraph 语义子集（节点/条件边/三通道流式/按线程状态快照/recursion limit）；supervisor 以 handoff 工具模式自实现（决策记录：`docs/adr/004-java-mini-graph-engine.md`） |
 | 未迁移项 | python_repl（专用「未迁移」错误）/ DuckDuckGo 引擎（构建期报错）——启用即承诺契约保留，默认配置不受影响。MCP 已完整迁移（stdio + HTTP/SSE transport + 池准入 + 健康重连；websocket transport 显式拒绝） |
-| 多进程口径 | 与 Python 版一致：metrics / 预算 / nonce 防重放缓存均为单进程口径，多实例部署需在采集/网关侧聚合 |
+| 多进程口径 | 与 Python 版一致：metrics / nonce 防重放缓存均为单进程口径，多实例部署需在采集/网关侧聚合 |
 
 其余差异（日志毫秒分隔符、422 文案语言、`_raw` 降级载荷、score 舍入层级、
 supervisor 派生线程键、web_search/knowledge_search 引用格式扩展等）全部
@@ -151,7 +151,7 @@ supervisor 派生线程键、web_search/knowledge_search 引用格式扩展等�
 
 Java 侧质量门为 `mvn verify`（JUnit 5 + JaCoCo）：核心行为测试覆盖配置契约、
 HMAC 签名防重放（golden 向量与 Python `scripts/memory_user_sig.py` 交叉验证）、
-SSE 事件帧逐字节、混合检索打分、token 预算修剪、预算熔断、文档切块、
+SSE 事件帧逐字节、混合检索打分、token 预算修剪、LLM 用量观测、文档切块、
 线程命名空间、图执行（scripted 模型）、服务器路由契约；JaCoCo 行覆盖门
 生效（`pom.xml`）。CI（`.github/workflows/ci.yml`）已接入：`java` job
 跑 `mvn verify` + memory exec jar 产物冒烟（`/health` 200 + `/v1/memory`

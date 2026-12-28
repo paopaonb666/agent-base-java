@@ -47,8 +47,8 @@ public final class LlmFactory {
      * @param settings 已校验的配置（provider 拼写等已由 Settings 校验）
      * @param profile  {@code "main"} 或 {@code "fast"}；其他值抛
      *                 {@link IllegalArgumentException}（对应 Python ValueError）
-     * @param usageSink usage 回调 {@code (model, usage)}（对应 Python 在
-     *                  cost.enabled 时挂的 CostMeterHandler；null 视为 no-op）
+     * @param usageSink usage 回调 {@code (model, usage)}（对应 Python 恒挂的
+     *                  LlmUsageMeter；null 视为 no-op）
      * @return ModelRuntime（恒非 null）。{@code profile="fast"} 且
      *         {@code LLM_FAST_*} 未配置（base_url 与 model 任一为空）时
      *         用主力配置构建——对齐 Python {@code build_llm(profile="fast")

@@ -12,12 +12,8 @@ import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.ErrorCode;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostBudgetExceededException;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -49,31 +45,6 @@ class AgentsRoutesTest {
     private static final AuthBackends.AuthBackend PASS_THROUGH_AUTH =
             (userId, sig, ts, nonce, settings) ->
                     userId == null || userId.isEmpty() ? "default" : userId;
-
-    private static ObjectProvider<CostGovernor> providerOf(CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override
-            public CostGovernor getObject() {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getObject(Object... args) {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getIfAvailable() {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getIfUnique() {
-                return governor;
-            }
-        };
-    }
-
     /** 反射构造 AgentRuntime（包私有构造器，测试专用）。 */
     private static AgentRuntime buildRuntime(Map<String, AgentModule> modules,
                                              Object checkpointer,
@@ -170,7 +141,7 @@ class AgentsRoutesTest {
     }
 
     private static AgentsRoutes route(AgentRuntime runtime) {
-        return new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        return new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
     }
 
     private static AgentsRoutes.InvokeRequest invokeBody(String message, String threadId,
@@ -644,20 +615,6 @@ class AgentsRoutesTest {
         assertEquals(400, error.status());
         // 排序后 f1 在前（请求顺序是 f2,f1）。
         assertEquals("附件不存在或无权访问：f1，f2；请重新上传", error.getMessage());
-    }
-
-    @Test
-    void budgetExceededGives429BeforeStreamOpens() throws Exception {
-        CostGovernor exhausted = Mockito.mock(CostGovernor.class);
-        Mockito.doThrow(new CostBudgetExceededException("日预算已用尽"))
-                .when(exhausted).check();
-        AgentRuntime runtime = buildRuntime(Map.of("chat", stubModule("chat")),
-                null, null, null, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(exhausted));
-        HttpError error = httpErrorOf(() ->
-                invoke(routes, "chat", invokeBody("hi", null, null, null, null), "u1"));
-        assertEquals(429, error.status());
-        assertTrue(error.getMessage().contains("预算"));
     }
 
     // ── 线程端点：列表 / 属主掩蔽 / 审计 / 删除级联 ───────────────────────
@@ -1206,7 +1163,7 @@ class AgentsRoutesTest {
                 "MEMORY_ENABLED", "false"));
         AgentRuntime prodRuntime = buildRuntime(production, Map.of("chat", stubModule("chat")),
                 new InMemoryCheckpointer(), null, null, null, null, null);
-        AgentsRoutes prodRoutes = new AgentsRoutes(prodRuntime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes prodRoutes = new AgentsRoutes(prodRuntime, PASS_THROUGH_AUTH);
 
         HttpError history = httpErrorOf(() ->
                 prodRoutes.threadHistory("chat", "t1", "u1", null, null, null));
@@ -1225,8 +1182,7 @@ class AgentsRoutesTest {
         devRuntime.checkpointer().put("chat:t1",
                 new io.github.paopaonb666.agentbase.core.graph.GraphState(
                         List.of(dev.langchain4j.data.message.UserMessage.from("本地")), Map.of()));
-        Map<String, Object> out = new AgentsRoutes(devRuntime, PASS_THROUGH_AUTH,
-                providerOf(null)).listThreads("chat", 50, 0, "u1", null, null, null);
+        Map<String, Object> out = new AgentsRoutes(devRuntime, PASS_THROUGH_AUTH).listThreads("chat", 50, 0, "u1", null, null, null);
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> threads = (List<Map<String, Object>>) out.get("threads");
         assertEquals(1, threads.size());

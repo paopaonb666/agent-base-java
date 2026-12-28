@@ -19,8 +19,8 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   短名单 min-max 归一 + spread 信息门）、高显著度召回豁免（#181）、
   去重余弦预筛（#38）、关键词/向量下推（#326/#327/#324）。
 - LLM 弹性：回落链（#71）、自研熔断器（#72）、流式 idle 看门狗、
-  per-model 窗口（#4）、token 修正系数与 estimated_input 对账指标
-  （#340/L88）、上下文窗口压力仪表（#19）。
+  per-model 窗口（#4）、token 修正系数（#340/L88）、上下文窗口压力仪表
+  （#19）。
 - 治理与护栏：per-user 限流（#78）、全局 run 并发闸门（#79）、
   SSE 可选超时（L82）、工具循环检测（#5）、工具结果外置 + 分页回读
   （#6/#23）、不可信结果标记（#84）、四域上下文预算（#15）、
@@ -31,7 +31,16 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
 
 ### Changed
 
-- 质量基线：全量测试 1000 全绿（793 基座 + 207 记忆包）；JaCoCo 行覆盖门 0.78
+- 成本治理模块整体下线（对齐 Python `44c5883`）：删除 `extensions/costmeter`
+  （CostGovernor / CostMeter / CostLedger / RedisCostCounters）、`COST_*` 配置节
+  与 `cost_usage` 表、invoke 的 429 `budget_blocked` 预算门、`/health` 的 `cost`
+  组件、`/metrics` 的 `llm_cost_cny_total` 与 `estimated_input` 指标；残留
+  `COST_*` env 按 Python `extra=ignore` 语义静默忽略。新增纯观测计数器
+  `LlmMetrics`：`llm_tokens_total{profile,direction}` 与
+  `llm_calls_total{profile}`（profile 封闭枚举 main/fast，direction 封闭枚举
+  input/output，非法 profile 抛 `IllegalArgumentException`），`build_llm` /
+  fallback 链 / 快档视图无条件挂载 `UsageSinks.llmMetricsSink`（只记不限）。
+- 质量基线：全量测试 972 全绿（765 基座 + 207 记忆包）；JaCoCo 行覆盖门 0.78
   （双 bundle 实测 0.7859 / 0.7915）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）

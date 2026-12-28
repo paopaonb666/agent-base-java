@@ -8,13 +8,11 @@ import io.github.paopaonb666.agentbase.core.graph.InMemoryCheckpointer;
 import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo;
 import io.github.paopaonb666.agentbase.extensions.toollog.ToolCallRecord;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockMultipartFile;
 
@@ -48,15 +46,6 @@ class ApiEndpointMatrixTest {
     private static final AuthBackends.AuthBackend PASS_THROUGH_AUTH =
             (userId, sig, ts, nonce, settings) ->
                     userId == null || userId.isEmpty() ? "default" : userId;
-
-    private static ObjectProvider<CostGovernor> providerOf(CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override public CostGovernor getObject() { return governor; }
-            @Override public CostGovernor getObject(Object... args) { return governor; }
-            @Override public CostGovernor getIfAvailable() { return governor; }
-            @Override public CostGovernor getIfUnique() { return governor; }
-        };
-    }
 
     private static AgentModule graphStub(String name) {
         return new AgentModule() {
@@ -116,7 +105,7 @@ class ApiEndpointMatrixTest {
                 new ThreadIndexRecord("legacy-raw", "alice", "", "", 0.0, 0.0)));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")), null, index,
                 null, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         Map<String, Object> out = mapOf(routes.listThreads("chat", 50, 0, "alice", null, null, null));
         @SuppressWarnings("unchecked")
@@ -156,7 +145,7 @@ class ApiEndpointMatrixTest {
                 });
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")), null, index,
                 null, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         // 第一页：2 条 + next_offset=2。
         Map<String, Object> page1 = mapOf(routes.listThreads("chat", 2, 0, "alice", null, null, null));
@@ -192,7 +181,7 @@ class ApiEndpointMatrixTest {
                         ((String) inv.getArgument(0)).substring("chat:t".length()))) * 1000));
         AgentRuntime degraded = runtime(Map.of("chat", graphStub("chat")), checkpointer, null,
                 null, null, null, null);
-        AgentsRoutes degradedRoutes = new AgentsRoutes(degraded, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes degradedRoutes = new AgentsRoutes(degraded, PASS_THROUGH_AUTH);
         Map<String, Object> dPage = mapOf(degradedRoutes.listThreads("chat", 2, 2, "alice", null, null, null));
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> dt = (List<Map<String, Object>>) dPage.get("threads");
@@ -207,7 +196,7 @@ class ApiEndpointMatrixTest {
                 .thenReturn(ThreadIndexRecord.create("chat:t1", "alice", "chat", "t"));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")),
                 new InMemoryCheckpointer(), index, null, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         // 无快照 → 空消息列表（形状完整）。
         Map<String, Object> out = mapOf(routes.threadHistory("chat", "t1", "alice", null, null, null));
@@ -233,7 +222,7 @@ class ApiEndpointMatrixTest {
                 "tasks", List.of(Map.of("goal", "x")), "cursor", 2, "replans", 1));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat"), "planner", graphStub("planner")),
                 new InMemoryCheckpointer(), index, null, null, null, planStore);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         Map<String, Object> out = mapOf(routes.threadPlan("chat", "t1", "alice", null, null, null));
         assertEquals(2, out.get("cursor"));
@@ -243,13 +232,13 @@ class ApiEndpointMatrixTest {
         // planner 模块缺席 → 503。
         AgentRuntime noPlanner = runtime(Map.of("chat", graphStub("chat")), null, index,
                 null, null, null, planStore);
-        AgentsRoutes noPlannerRoutes = new AgentsRoutes(noPlanner, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes noPlannerRoutes = new AgentsRoutes(noPlanner, PASS_THROUGH_AUTH);
         assertEquals(503, statusOf(() -> noPlannerRoutes.threadPlan("chat", "t1", "alice", null, null, null)));
 
         // planStore 缺席 → 回退图状态：从未跑过 plan 返回空默认值。
         AgentRuntime fallback = runtime(Map.of("chat", graphStub("chat"), "planner", graphStub("planner")),
                 new InMemoryCheckpointer(), index, null, null, null, null);
-        AgentsRoutes fallbackRoutes = new AgentsRoutes(fallback, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes fallbackRoutes = new AgentsRoutes(fallback, PASS_THROUGH_AUTH);
         Map<String, Object> empty = mapOf(fallbackRoutes.threadPlan("chat", "t1", "alice", null, null, null));
         assertEquals(List.of(), empty.get("tasks"));
         assertEquals(0, empty.get("cursor"));
@@ -267,7 +256,7 @@ class ApiEndpointMatrixTest {
                         "chat:t1", "chat", "req").asDict()));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")), null, index,
                 null, null, recorder, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         Map<String, Object> out = mapOf(routes.toolCalls("chat", "t1", 5000, "alice", null, null, null));
         @SuppressWarnings("unchecked")
@@ -299,7 +288,7 @@ class ApiEndpointMatrixTest {
         }
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")), null, null,
                 null, null, recorder, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         Map<String, Object> page1 = mapOf(routes.toolCalls("chat", "t1", 2, 0,
                 "alice", null, null, null));
@@ -322,7 +311,7 @@ class ApiEndpointMatrixTest {
         AgentRuntime bare = runtime(Map.of("chat", graphStub("chat")), null, index,
                 null, null, null, null);
         Map<String, Object> emptyOut = mapOf(
-                new AgentsRoutes(bare, PASS_THROUGH_AUTH, providerOf(null))
+                new AgentsRoutes(bare, PASS_THROUGH_AUTH)
                         .toolCalls("chat", "t1", 100, "alice", null, null, null));
         assertEquals(List.of(), emptyOut.get("tool_calls"));
     }
@@ -334,7 +323,7 @@ class ApiEndpointMatrixTest {
                 .thenReturn(ThreadIndexRecord.create("chat:t1", "alice", "chat", "t"));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")), null, index,
                 null, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
         Map<String, Object> out = mapOf(routes.deleteThread("chat", "t1", "alice", null, null, null));
         assertEquals(false, out.get("deleted"));
         assertEquals("checkpointer unconfigured", out.get("reason"));
@@ -590,7 +579,7 @@ class ApiEndpointMatrixTest {
         when(fileStore.getMany(List.of("f-rt"))).thenReturn(List.of(info));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")),
                 new InMemoryCheckpointer(), index, fileStore, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         // ① 路由层：附件存在且属主匹配 → 走完装配（bindThread 同步可验）。
         AgentsRoutes.InvokeRequest body = new AgentsRoutes.InvokeRequest(
@@ -629,7 +618,7 @@ class ApiEndpointMatrixTest {
         index.claimThreadIndex(ThreadIndexRecord.create("chat:sys", "alice", "chat", "t"));
         AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")),
                 new InMemoryCheckpointer(), index, null, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         // 图驱动写快照：附件注入块形状的 system 消息（ATTACHMENT_CONTEXT_PREFIX
         // 开头，正文按 maxOutputChars 默认 5 万字符量级的巨型提取文本）+ human。

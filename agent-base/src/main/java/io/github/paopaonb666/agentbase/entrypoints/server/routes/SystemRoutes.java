@@ -8,10 +8,8 @@ import java.util.Map;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.llm.LlmFactory;
 import io.github.paopaonb666.agentbase.entrypoints.server.Background;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostMeters;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.extensions.Metrics;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,17 +55,13 @@ public class SystemRoutes {
     };
 
     private final AgentRuntime runtime;
-    private final CostGovernor governor;
     /** 审查 F-05：诊断导出面接统一鉴权入口（与其他端点同款身份解析）。 */
     private final io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth;
 
     public SystemRoutes(AgentRuntime runtime,
-                        io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth,
-                        org.springframework.beans.factory.ObjectProvider<CostGovernor> governorProvider) {
+                        io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth) {
         this.runtime = runtime;
         this.auth = auth;
-        // COST_ENABLED=false 时 governor bean 缺席（null）——可选注入。
-        this.governor = governorProvider.getIfAvailable();
     }
 
     /**
@@ -242,10 +236,6 @@ public class SystemRoutes {
                 components.put("redis", "error");
             }
         }
-        // 成本治理：仅在 COST_ENABLED=true 时出现；warn/blocked → degraded。
-        if (governor != null) {
-            components.put("cost", governor.status());
-        }
         // MCP（#29）：启用即承诺——server 断开即 degraded（模型面已缺工具，
         // 惰性重连在下次调用自愈）。未启用组件缺席（与 memory 可选先例同构）。
         var mcpHealth = runtime.mcpServerHealth();
@@ -263,10 +253,9 @@ public class SystemRoutes {
             }
         }
         // 池水位（#81）：有界池家族的运行计数——工具池（在飞/排队/泄漏累计）、
-        // Background 队列、成本账本丢弃。观测数值段，不参与 ok/degraded 判定
-        // （与 snapshot debt 同哲学：数值是排障线索，不是健康语义）。
-        var pools = new StringBuilder("bg_pending:").append(Background.pending())
-                .append(",cost_dropped:").append(CostMeters.cost().droppedRecordCount());
+        // Background 队列。观测数值段，不参与 ok/degraded 判定（与 snapshot
+        // debt 同哲学：数值是排障线索，不是健康语义）。
+        var pools = new StringBuilder("bg_pending:").append(Background.pending());
         if (runtime.tools() != null) {
             pools.insert(0, "tool:" + runtime.tools().activeThreadCount()
                     + "/" + runtime.tools().queuedCount()
@@ -287,14 +276,14 @@ public class SystemRoutes {
         return Map.of("status", allOk ? "ok" : "degraded", "components", components);
     }
 
-    // ── GET /metrics：Prometheus 文本（HTTP + tool + memory + cost 四段） ─
+    // ── GET /metrics：Prometheus 文本（HTTP + tool + memory + llm + events + context） ─
 
     @GetMapping(value = "/metrics", produces = "text/plain; version=0.0.4; charset=utf-8")
     public ResponseEntity<String> metrics() {
         String body = Metrics.http().render()
                 + Metrics.tool().renderToolMetrics()
                 + Metrics.memory().renderMemoryMetrics()
-                + Metrics.cost().renderCostMetrics()
+                + Metrics.llm().renderLlmMetrics()
                 + Metrics.events().renderEventDropMetrics()
                 + Metrics.context().renderContextMetrics()
                 + Metrics.renderEmbeddingCooldownMetrics();

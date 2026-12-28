@@ -592,16 +592,14 @@ public final class ContextEngine {
      * 固定开销，乘 {@code tokenFactor} 后四舍五入取整，逐条求和。
      *
      * <p>用途：LangChain4jRuntime 在每次真实调用的 usage 记账（usageSink）
-     * 时刻发射 {@code llm_tokens_total{kind="estimated_input"}}，运维把它
-     * 与 cost_usage.prompt_tokens（kind="input"）按 {@code {model, profile}}
-     * 对照，校准 LLM_TOKEN_FACTOR——估算乘 tokenFactor 就是为了对齐
-     * provider 自有分词相对 JTokkit 口径的系统性偏差。1.0 = JTokkit 原始
-     * 口径（与 buildModelInput 逐字节一致）；因子语义与
-     * {@code ModelRuntime.tokenFactor()} 相同（随 profile 走）。
+     * 时刻用它换算窗口压力（{@code llm_context_pressure}），估算乘
+     * tokenFactor 就是为了对齐 provider 自有分词相对 JTokkit 口径的系统性
+     * 偏差。1.0 = JTokkit 原始口径（与 buildModelInput 逐字节一致）；因子
+     * 语义与 {@code ModelRuntime.tokenFactor()} 相同（随 profile 走）。
      *
      * <p>计量对象是<b>最终发给模型的输入列表</b>（调用方已经过
-     * buildModelInput 修剪/注入去重/冻结置顶的形态）——与 cost_usage 行的
-     * 1:1 对齐建立在这个前提上。{@code messages} 为 null/空返回 0。
+     * buildModelInput 修剪/注入去重/冻结置顶的形态）。{@code messages}
+     * 为 null/空返回 0。
      */
     public static int estimateInputTokens(List<ChatMessage> messages, double tokenFactor) {
         if (messages == null || messages.isEmpty()) {

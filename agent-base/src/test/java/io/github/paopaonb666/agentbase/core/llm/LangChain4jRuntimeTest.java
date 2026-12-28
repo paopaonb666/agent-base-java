@@ -31,9 +31,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>tool-safe 快档：绑工具退非流式（对应 _ToolSafeStreamChatOpenAI），
  *       纯聊天仍流式。</li>
  *   <li>usage 钩子：每次调用结束投递 (model, usage)。</li>
- *   <li>#340 对账观测：invoke / 原生流式 / 非流式回退三条真实调用路径都在
- *       usage 记账时刻发射 estimated_input（与 buildModelInput 逐条计量
- *       同源，乘 tokenFactor），按 {model, profile} 分面可断言。</li>
+ *   <li>usage 观测：invoke / 原生流式 / 非流式回退三条真实调用路径都投递
+ *       usageSink；{@link UsageSinks#llmMetricsSink} 把 usage 转投
+ *       {@link Metrics#llm()}（llm_tokens_total / llm_calls_total）。</li>
  * </ul>
  */
 class LangChain4jRuntimeTest {
@@ -338,11 +338,11 @@ class LangChain4jRuntimeTest {
         assertEquals("ScriptedChatModel: no more responses", exc.getMessage());
     }
 
-    // ── #340 对账观测：estimated_input 发射 ────────────────────────────────
+    // ── LLM 用量观测（UsageSinks.llmMetricsSink） ───────────────────────────
 
     @AfterEach
     void restoreDefaultCounter() {
-        // estimated_input 口径经 ContextEngine 的全局计量器：用后恢复默认
+        // 估算口径经 ContextEngine 的全局计量器：用后恢复默认
         //（JTokkit cl100k），防串扰（ContextEngineTest 同款约定）。
         ContextEngine.setTokenCounter(null);
     }
@@ -352,15 +352,9 @@ class LangChain4jRuntimeTest {
         ContextEngine.setTokenCounter(EstimatingTokenCounter.INSTANCE);
     }
 
-    /** 20 个 ASCII 字符：估算器口径 5 token，+4/条 固定开销 → 每条 9（对账公式可手算）。 */
+    /** 20 个 ASCII 字符：估算器口径 5 token，+4/条 固定开销 → 每条 9（估算公式可手算）。 */
     private static UserMessage meteredHuman() {
         return UserMessage.from("x".repeat(20));
-    }
-
-    /** llm_tokens_total{kind="estimated_input"} 的期望行形状（MetricsRenderTest 同款 contains 断言）。 */
-    private static String estimatedInputLine(String model, String profile, long expected) {
-        return "llm_tokens_total{model=\"" + model + "\",profile=\"" + profile
-                + "\",kind=\"estimated_input\"} " + expected;
     }
 
     @Test
@@ -377,74 +371,55 @@ class LangChain4jRuntimeTest {
                 "旧 5 参形态缺省主档");
     }
 
-    @Test
-    void invokeEmitsEstimatedInputToMetrics() {
-        // #340 对账：invoke 在 usageSink 记账同一时刻发射 estimated_input，
-        // 值 = Σ(估算 + 4) × factor（与 buildModelInput 逐条计量单源同式）。
-        // 两条 20-ASCII 消息：(5+4)×1.0 = 9/条 → 18。脚本不投递 usage——
-        // 估算只依赖消息列表，与 provider 是否回报 usage 无关。
-        useEstimator();
-        ScriptedModels.ScriptedChatModel chat =
-                new ScriptedModels.ScriptedChatModel(List.of(ScriptedModels.ScriptedResponse.of("ok")));
-        String model = "est-main-" + System.nanoTime(); // 独特 model 名防进程级单例串扰
-        LangChain4jRuntime runtime = new LangChain4jRuntime(
-                chat, null, model, false, 0, 0, 1.0, null, "main");
-        runtime.invoke(List.of(meteredHuman(), meteredHuman()));
-        assertTrue(Metrics.cost().renderCostMetrics()
-                        .contains(estimatedInputLine(model, "main", 18)),
-                "invoke 应发射 {model, profile=main, estimated_input}=18");
+    /** 从 Prometheus 文本中读取指定前缀行的数值（无该行返回 0）。 */
+    private static long metricValue(String body, String linePrefix) {
+        for (String line : body.split("\n")) {
+            if (line.startsWith(linePrefix)) {
+                return Long.parseLong(line.substring(linePrefix.length()).trim());
+            }
+        }
+        return 0;
     }
 
     @Test
-    void streamNativeEmitsEstimatedInputWithProfileFacet() {
-        // 快档（profile="fast"）纯聊天不绑工具 → 原生流式路径同样发射；
-        // 分面来自构造参数（9 参 canonical 尾参承载）。
-        useEstimator();
-        ScriptedModels.ScriptedStreamingModel streaming = new ScriptedModels.ScriptedStreamingModel(
-                List.of(ScriptedModels.ScriptedResponse.of("hi")));
-        ScriptedModels.ScriptedChatModel chat = new ScriptedModels.ScriptedChatModel(List.of());
-        String model = "est-fast-" + System.nanoTime();
-        LangChain4jRuntime runtime = new LangChain4jRuntime(
-                chat, streaming, model, true, 0, 0, 1.0, null, "fast");
-        runtime.stream(List.of(meteredHuman(), meteredHuman()), List.of(), new DeltaCapture());
-        assertTrue(Metrics.cost().renderCostMetrics()
-                        .contains(estimatedInputLine(model, "fast", 18)),
-                "原生流式应发射 {model, profile=fast, estimated_input}=18");
+    void llmMetricsSinkRecordsTokensAndCalls() {
+        // UsageSinks.llmMetricsSink 把 (model, usage) 转投 Metrics.llm()：
+        // input/output 分列累加，每次调用 calls +1；usage=null 只计次数。
+        String inPrefix = "llm_tokens_total{direction=\"input\",profile=\"main\"} ";
+        String outPrefix = "llm_tokens_total{direction=\"output\",profile=\"main\"} ";
+        String callsPrefix = "llm_calls_total{profile=\"main\"} ";
+        String before = Metrics.llm().renderLlmMetrics();
+        long inBefore = metricValue(before, inPrefix);
+        long outBefore = metricValue(before, outPrefix);
+        long callsBefore = metricValue(before, callsPrefix);
+
+        var sink = UsageSinks.llmMetricsSink("main");
+        sink.accept("model-a", new TokenUsage(11, 7));
+        sink.accept("model-b", null);
+
+        String after = Metrics.llm().renderLlmMetrics();
+        assertEquals(inBefore + 11, metricValue(after, inPrefix));
+        assertEquals(outBefore + 7, metricValue(after, outPrefix));
+        assertEquals(callsBefore + 2, metricValue(after, callsPrefix));
     }
 
     @Test
-    void estimatedInputFollowsTokenFactorScaling() {
-        // 估算乘 tokenFactor（LLM_TOKEN_FACTOR 对齐 provider 分词的口径）：
-        // factor=2.0 → (5+4)×2 = 18/条 → 36。
-        useEstimator();
-        ScriptedModels.ScriptedChatModel chat =
-                new ScriptedModels.ScriptedChatModel(List.of(ScriptedModels.ScriptedResponse.of("ok")));
-        String model = "est-factor-" + System.nanoTime();
-        LangChain4jRuntime runtime = new LangChain4jRuntime(
-                chat, null, model, false, 0, 0, 2.0, null, "main");
-        runtime.invoke(List.of(meteredHuman(), meteredHuman()));
-        assertTrue(Metrics.cost().renderCostMetrics()
-                        .contains(estimatedInputLine(model, "main", 36)),
-                "estimated_input 应随 tokenFactor 缩放（2×9/条）");
+    void llmMetricsSinkRejectsUnknownProfile() {
+        assertThrows(IllegalArgumentException.class, () -> UsageSinks.llmMetricsSink("turbo"));
     }
 
     @Test
-    void nonStreamFallbackEmitsEstimatedInputToo() {
-        // 非流式回退同样是真实调用（cost_usage 行在此产出）：同一时刻发射
-        // 保持 attempt 级 1:1——缺了这里，快档工具轮（回退高频形态）将
-        // 永久缺失对账分母。单条 20-ASCII 消息 → 9。
-        useEstimator();
+    void nonStreamFallbackDeliversUsageToSink() {
+        // 非流式回退（streaming 缺席）同样是真实调用：usage 照常投递 sink。
+        TokenUsage usage = new TokenUsage(4, 6);
         ScriptedModels.ScriptedChatModel chat = new ScriptedModels.ScriptedChatModel(
-                List.of(ScriptedModels.ScriptedResponse.withToolCalls("", List.of(echoCall()))));
-        ScriptedModels.ScriptedStreamingModel streaming =
-                new ScriptedModels.ScriptedStreamingModel(List.of());
-        String model = "est-fallback-" + System.nanoTime();
+                List.of(ScriptedModels.ScriptedResponse.of("fallback text", usage)));
+        List<TokenUsage> usages = new ArrayList<>();
         LangChain4jRuntime runtime = new LangChain4jRuntime(
-                chat, streaming, model, true, 0, 0, 1.0, null, "fast");
-        runtime.stream(List.of(meteredHuman()), List.of(echoTool()), new DeltaCapture());
-        assertTrue(Metrics.cost().renderCostMetrics()
-                        .contains(estimatedInputLine(model, "fast", 9)),
-                "非流式回退路径应发射 {model, profile=fast, estimated_input}=9");
+                chat, null, "scripted-main", false, (model, u) -> usages.add(u));
+        runtime.stream(MESSAGES, List.of(), new DeltaCapture());
+        assertEquals(1, usages.size());
+        assertSame(usage, usages.get(0));
     }
 
     // ── 缓做池 #19：上下文窗口压力观测（est / contextWindowTokens） ────────
@@ -497,10 +472,7 @@ class LangChain4jRuntimeTest {
         LangChain4jRuntime runtime = new LangChain4jRuntime(
                 chat, null, model, false, 0, 0, 1.0, null, "main");
         runtime.invoke(List.of(meteredHuman(), meteredHuman()));
-        // estimated_input 照常发射（对账不依赖窗口），压力键缺席。
-        assertTrue(Metrics.cost().renderCostMetrics()
-                        .contains(estimatedInputLine(model, "main", 18)),
-                "estimated_input 与窗口配置无关，照常发射");
+        // 窗口未配置：压力键缺席（估算口径与窗口无关，只是不发射）。
         assertFalse(Metrics.context().renderContextMetrics().contains("model=\"" + model + "\""),
                 "window=0 不应产生压力键");
     }

@@ -6,7 +6,6 @@ import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.web.MockHttpServletResponse;
 
 import dev.langchain4j.data.message.AiMessage;
@@ -43,32 +42,6 @@ class TreeRoutesEndpointTest {
             return userIdHeader == null || userIdHeader.isEmpty() ? "default" : userIdHeader;
         }
     };
-
-    private static ObjectProvider<io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor>
-            providerOf(io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getObject() {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getObject(
-                    Object... args) {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getIfAvailable() {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getIfUnique() {
-                return governor;
-            }
-        };
-    }
 
     private static AgentRuntime buildRuntime(Map<String, AgentModule> modules,
                                              CoreStore threadIndex) throws Exception {

@@ -6,16 +6,10 @@ import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.memory.MemoryPlugins;
 import io.github.paopaonb666.agentbase.extensions.Observability;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostLedger;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostLedgers;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostMeters;
-import io.github.paopaonb666.agentbase.extensions.costmeter.UsageRecord;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
-import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
@@ -28,22 +22,17 @@ import jakarta.servlet.DispatcherType;
  * 服务装配（对应 Python 侧 {@code create_app} + lifespan）：
  *
  * <ul>
- *   <li>Settings / AgentRuntime / AuthBackend / CostGovernor 单例 bean；</li>
- *   <li>成本治理：COST_ENABLED=true 时配置价目表 → 按后端选账本 → 重启
- *       恢复（totalsByDay 回放）→ 预算门；关闭时 governor 为 null；</li>
+ *   <li>Settings / AgentRuntime / AuthBackend 单例 bean；</li>
  *   <li>CORS / request-id / metrics 过滤器与全局异常处理；</li>
  *   <li>记忆路由注册：MEMORY_ENABLED=true 时经 SPI 发现控制器类并注册
  *       （未启用不注册——HTTP 层 404 语义）；</li>
- *   <li>关闭时：取消 flush、最终落账、runtime.close()。</li>
+ *   <li>关闭时：runtime.close()。</li>
  * </ul>
  */
 @Configuration
 public class ServerConfiguration {
 
     private static final Logger LOG = LoggerFactory.getLogger(ServerConfiguration.class);
-
-    /** 成本明细 flush 周期（秒）——对应 Python 的 _COST_FLUSH_INTERVAL_SECONDS=5。 */
-    private static final long COST_FLUSH_INTERVAL_SECONDS = 5;
 
     @Bean
     public Settings settings() {
@@ -63,74 +52,6 @@ public class ServerConfiguration {
         // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）；
         // Redis 装配时指纹跨 worker 共享（ADR-012），缺席回退进程内 LRU。
         return new AuthBackends.HmacHeaderAuth(settings.memory.authReplayCacheLimit, runtime.redis());
-    }
-
-    @Bean
-    public CostGovernor costGovernor(Settings settings, AgentRuntime runtime,
-            ConfigurableApplicationContext context) {
-        if (!settings.cost.enabled) {
-            return null;
-        }
-        CostMeters.cost().configure(settings.prices());
-        CostLedger ledger = CostLedgers.build(settings);
-        // 跨 worker 共享计数器（ADR-012 Java 对等）：REDIS_ENABLED=false 时为
-        // null，预算门回退进程内口径；键级重试设计见 RedisCostCounters。
-        io.github.paopaonb666.agentbase.extensions.costmeter.RedisCostCounters counters =
-                runtime.redis() == null
-                        ? null
-                        : new io.github.paopaonb666.agentbase.extensions.costmeter.RedisCostCounters(
-                                runtime.redis());
-        if (ledger != null) {
-            // 重启恢复：账本 totalsByDay 回放进计量器（当日/当月累计延续）。
-            ledger.totalsByDay().forEach((day, cost) ->
-                    CostMeters.cost().restoreDay(day, 0, 0, cost));
-            // 周期 flush（两段式语义）：快照 takePending → 写库 → 成功才喂
-            // 共享计数器——留队重试的行不喂计数器，否则存储恢复后同一批行
-            // 会重复累加、虚增共享预算（误熔断方向）。账本 flush 失败由
-            // BufferedCostLedger 内部还回重试缓冲（#262），此处按不成功处理。
-            Thread flusher = new Thread(() -> {
-                while (!Thread.currentThread().isInterrupted()) {
-                    try {
-                        Thread.sleep(COST_FLUSH_INTERVAL_SECONDS * 1000);
-                        var rows = CostMeters.cost().takePending();
-                        boolean ok = flushLedgerQuietly(ledger, rows);
-                        if (ok && counters != null && !rows.isEmpty()) {
-                            counters.feed(rows);
-                        }
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                }
-            }, "cost-flush");
-            flusher.setDaemon(true);
-            flusher.start();
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                flusher.interrupt();
-                try {
-                    var rows = CostMeters.cost().takePending();
-                    flushLedgerQuietly(ledger, rows);
-                    // 收尾刷盘不喂计数器：进程正在退出（差额留给下一进程的
-                    // 账本回放路径；少记不误熔断）。
-                    ledger.close();
-                } catch (Exception e) {
-                    LOG.warn("cost: 最终 flush 失败", e);
-                }
-            }));
-        }
-        return new CostGovernor(settings.cost.dailyCny, settings.cost.monthlyCny,
-                settings.cost.action, CostMeters.cost(), counters);
-    }
-
-    /** append + flush 的安静包装：任何异常按「本轮未成功」处理（false）。 */
-    private static boolean flushLedgerQuietly(CostLedger ledger, java.util.List<UsageRecord> rows) {
-        try {
-            rows.forEach(ledger::append);
-            ledger.flush();
-            return true;
-        } catch (RuntimeException e) {
-            LOG.warn("cost: 账本 flush 失败（明细留在重试缓冲，计数器本轮不喂）", e);
-            return false;
-        }
     }
 
     /** CORS（对应 Python CORSMiddleware）：origins 来自 CORS_ORIGINS。 */

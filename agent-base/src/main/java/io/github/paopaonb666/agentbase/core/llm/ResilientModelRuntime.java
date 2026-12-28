@@ -39,11 +39,10 @@ import java.util.function.Consumer;
  *       60s/20 次）——重试 × 多步图的放大效应在窗口边界被截断；耗尽后
  *       终止重试，进入 fallback 链或原样上抛（候选设计的
  *       RetryBudgetExhausted 类型因全仓无产生点已删，预算耗尽与 provider
- *       故障当前同形，#91 错误码落地时再细分）。成本维度由 CostGovernor
- *       独立把守。</li>
+ *       故障当前同形，#91 错误码落地时再细分）。</li>
  *   <li><b>usage 全路径（#75）</b>：每次真实 API 调用由内层运行时的
  *       usageSink 记账（重试/回退每次各记一条，结构上无漏记）；包装层按
- *       attempt 序号写日志供账本对账。</li>
+ *       attempt 序号写日志供排障对账。</li>
  * </ul>
  */
 public final class ResilientModelRuntime implements ModelRuntime {
@@ -262,30 +261,12 @@ public final class ResilientModelRuntime implements ModelRuntime {
             throw new IllegalStateException("llm 并发等待被中断", interrupted);
         }
         try {
-            // A-L79+#76 写账上下文：attempt 位次 + fallback 候选序号（kind
-            // 形态 "…-fallback#i"；主档尝试 fallback=-1 → 账本列 NULL）。
-            // body 在同线程执行（usage sink 在 body 内触发），ThreadLocal
-            // 可见；exit 必 clear（线程池复用不串账）。
-            int fallbackIndex = -1;
-            int fallbackMarker = kind.indexOf("fallback#");
-            if (fallbackMarker >= 0) {
-                try {
-                    fallbackIndex = Integer.parseInt(
-                            kind.substring(fallbackMarker + "fallback#".length()));
-                } catch (NumberFormatException defensive) {
-                    // A-审查 P2-5：kind 格式漂移不触发重试风暴——防御性按主档
-                    // 尝试记账（fallback 列 NULL）。
-                    fallbackIndex = -1;
-                }
-            }
-            UsageSinks.setAttemptContext(new UsageSinks.AttemptContext(attempt, fallbackIndex));
             if (attempt > 0) {
-                LOG.warn("llm: {} 第 {}/{} 次重试（真实调用，usage 由内层 sink 记账）",
+                LOG.warn("llm: {} 第 {}/{} 次重试（真实调用）",
                         kind, attempt + 1, maxRetries + 1);
             }
             return body.get();
         } finally {
-            UsageSinks.clearAttemptContext();
             semaphore.release();
         }
     }

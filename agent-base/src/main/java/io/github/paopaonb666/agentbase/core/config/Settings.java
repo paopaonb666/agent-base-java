@@ -64,8 +64,6 @@ public final class Settings {
     public static final Set<String> KNOWN_ENVIRONMENTS = Set.of("development", "production");
     /** 记忆形成管线的模型分派档位（MEMORY_PIPELINE_PROFILE 的合法取值）。 */
     public static final Set<String> KNOWN_PIPELINE_PROFILES = Set.of("split", "all_main", "all_fast");
-    /** 预算超限行为（COST_ACTION 的合法取值）。 */
-    public static final Set<String> KNOWN_COST_ACTIONS = Set.of("warn", "block");
     /** 常见 OpenAI 兼容 provider 的 host（#110：base_url 缺 /v1 的启动期提示用）。 */
     private static final Set<String> KNOWN_OPENAI_HOSTS =
             Set.of("api.deepseek.com", "open.bigmodel.cn", "api.openai.com");
@@ -133,7 +131,6 @@ public final class Settings {
     public final MemorySettings memory = new MemorySettings();
     public final PlannerSettings planner = new PlannerSettings();
     public final ObservabilitySettings observability = new ObservabilitySettings();
-    public final CostSettings cost = new CostSettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
 
@@ -165,8 +162,8 @@ public final class Settings {
          * 估算 token 修正系数（#340）：provider 自有分词与 JTokkit 预算
          * 口径的系统性比值，乘在 ContextEngine 消息计量出口（含 +4/条 固定
          * 开销）。>1 = 预算更保守（更早修剪）；(0,10] 校验；默认 1.0 逐字节
-         * 兼容。运维对账：cost_usage.prompt_tokens 增速 vs 预算估算——
-         * 差异登记簿 #340 行承载口径说明。
+         * 兼容。运维对账：llm_tokens_total{profile,direction="input"} 增速
+         * vs 预算估算——差异登记簿 #340 行承载口径说明。
          */
         public double tokenFactor = 1.0;
         /**
@@ -515,18 +512,6 @@ public final class Settings {
         public boolean healthProbeModel = false;
     }
 
-    /** 成本治理配置节：env 前缀 {@code COST_}（T4.1/T4.2）。 */
-    public static final class CostSettings {
-        public boolean enabled = false;
-        public double dailyCny = 0.0;
-        public double monthlyCny = 0.0;
-        public String action = "block";
-        /** 价目表 JSON（元/百万 tokens，手工维护）。 */
-        public String pricesJson = "";
-        /** 解析后的价目表（load 期一次解析并校验，#105）。 */
-        public Map<String, Map<String, Double>> parsedPrices = Map.of();
-    }
-
     /** MCP 工具来源配置节：env 前缀 {@code MCP_}（stdio 先行，见 toolkit/mcp）。 */
     public static final class McpSettings {
         public boolean enabled = false;
@@ -765,7 +750,6 @@ public final class Settings {
         List<Map.Entry<String, String>> prefixes = List.of(
                 Map.entry("llm_fast_", "llm_fast"),
                 Map.entry("llm_", "llm"),
-                Map.entry("cost_", "cost"),
                 Map.entry("mcp_", "mcp"),
                 Map.entry("redis_", "redis"),
                 Map.entry("checkpointer_", "checkpointer"),
@@ -905,7 +889,6 @@ public final class Settings {
                 case "memory" -> applyMemory(s, vals);
                 case "planner" -> applyPlanner(s, vals);
                 case "observability" -> applyObservability(s, vals);
-                case "cost" -> applyCost(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
                 default -> { /* 未知节忽略（extra=ignore） */ }
@@ -1694,89 +1677,10 @@ public final class Settings {
         if (v.containsKey("health_probe_model")) t.healthProbeModel = requireBool("health_probe_model", v.get("health_probe_model"));
     }
 
-    private static void applyCost(Settings s, Map<String, String> v) {
-        CostSettings t = s.cost;
-        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
-        if (v.containsKey("daily_cny")) t.dailyCny = requireFloat("daily_cny", v.get("daily_cny"));
-        if (v.containsKey("monthly_cny")) t.monthlyCny = requireFloat("monthly_cny", v.get("monthly_cny"));
-        if (v.containsKey("action")) {
-            String value = v.get("action");
-            if (!KNOWN_COST_ACTIONS.contains(value)) {
-                throw new SettingsError("unknown COST_ACTION '%s'; expected one of %s"
-                        .formatted(value, sorted(KNOWN_COST_ACTIONS)));
-            }
-            t.action = value;
-        }
-        if (v.containsKey("prices_json")) {
-            String value = v.get("prices_json");
-            if (!value.strip().isEmpty()) {
-                t.parsedPrices = parsePricesJson(value);
-            }
-            t.pricesJson = value;
-        }
-    }
-
-    /**
-     * 价目表一次解析（#105）：load 期完成结构+数值校验并缓存进
-     * parsedPrices——之前 load 只查结构、prices() 读取时二次解析，且
-     * asDouble 对非数值叶子静默回 0.0（"2" 会被读成 0，白烧钱不可见）。
-     * 数值字符串按 Python float() 口径接受，非数值 fail-fast。
-     */
-    private static Map<String, Map<String, Double>> parsePricesJson(String value) {
-        // 结构契约：{"model": {"input_miss": …, "input_hit": …, "output": …}}。
-        String structureError =
-                "COST_PRICES_JSON must be a JSON object of {\"model\": {\"input_miss\": …, \"input_hit\": …, \"output\": …}}";
-        String trimmed = value.strip();
-        if (!trimmed.startsWith("{")) {
-            throw new SettingsError(structureError);
-        }
-        try {
-            com.fasterxml.jackson.databind.JsonNode root =
-                    new com.fasterxml.jackson.databind.ObjectMapper().readTree(trimmed);
-            if (!root.isObject()) {
-                throw new SettingsError(structureError);
-            }
-            Map<String, Map<String, Double>> out = new LinkedHashMap<>();
-            root.fields().forEachRemaining(model -> {
-                if (!model.getValue().isObject()) {
-                    throw new SettingsError(structureError);
-                }
-                Map<String, Double> table = new LinkedHashMap<>();
-                model.getValue().fields().forEachRemaining(e -> {
-                    com.fasterxml.jackson.databind.JsonNode leaf = e.getValue();
-                    if (leaf.isNumber()) {
-                        table.put(e.getKey(), leaf.asDouble());
-                    } else if (leaf.isTextual()) {
-                        try {
-                            table.put(e.getKey(), Double.parseDouble(leaf.asText()));
-                        } catch (NumberFormatException ex) {
-                            throw new SettingsError(
-                                    "COST_PRICES_JSON: price for %s.%s must be a number, got '%s'"
-                                            .formatted(model.getKey(), e.getKey(), leaf.asText()));
-                        }
-                    } else {
-                        throw new SettingsError(
-                                "COST_PRICES_JSON: price for %s.%s must be a number"
-                                        .formatted(model.getKey(), e.getKey()));
-                    }
-                });
-                out.put(model.getKey(), table);
-            });
-            return out;
-        } catch (IOException ex) {
-            throw new SettingsError("COST_PRICES_JSON is not valid JSON: %s".formatted(ex.getMessage()));
-        }
-    }
-
     private static void applyMcp(Settings s, Map<String, String> v) {
         McpSettings t = s.mcp;
         if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
         if (v.containsKey("servers_json")) t.serversJson = v.get("servers_json");
-    }
-
-    /** 解析后的价目表（load 期一次解析缓存；未配置 → 空表）。 */
-    public Map<String, Map<String, Double>> prices() {
-        return cost.parsedPrices;
     }
 
     // ── 校验后的整体收敛 + 快速失败 ──────────────────────────────────

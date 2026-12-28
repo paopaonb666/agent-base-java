@@ -45,8 +45,6 @@ import io.github.paopaonb666.agentbase.entrypoints.server.MessageSerializers;
 import io.github.paopaonb666.agentbase.entrypoints.server.RateLimiters;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunGate;
 import io.github.paopaonb666.agentbase.entrypoints.server.SseStreams;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostBudgetExceededException;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore;
 
@@ -80,18 +78,14 @@ public class AgentsRoutes {
 
     private final AgentRuntime runtime;
     private final AuthBackends.AuthBackend auth;
-    private final CostGovernor governor;
     /** #78 per-user 令牌桶（invoke 入口 enforcement；0 = 不限）。 */
     private final RateLimiters.PerUserRateLimiter rateLimiter;
     /** #79 全局 run 并发闸门（0 = 不限）。 */
     private final RunGate runGate;
 
-    public AgentsRoutes(AgentRuntime runtime, AuthBackends.AuthBackend auth,
-                        org.springframework.beans.factory.ObjectProvider<CostGovernor> governorProvider) {
+    public AgentsRoutes(AgentRuntime runtime, AuthBackends.AuthBackend auth) {
         this.runtime = runtime;
         this.auth = auth;
-        // COST_ENABLED=false 时 governor bean 缺席（null）——可选注入。
-        this.governor = governorProvider.getIfAvailable();
         // #78 per-user 限流：0 = 不限（本机开发），production 由
         // ensureProductionReady 强制显式配置。
         this.rateLimiter = new RateLimiters.PerUserRateLimiter(runtime.settings().rateLimitPerMinute);
@@ -215,14 +209,6 @@ public class AgentsRoutes {
         }
         if (!LlmFactory.PROFILES.contains(profile)) {
             throw new HttpError(422, ErrorCode.VALIDATION, "profile 必须是 " + String.join("|", LlmFactory.PROFILES));
-        }
-        // 预算熔断（T4.2）：在建流之前检查——429 优先于半截 SSE。
-        if (governor != null) {
-            try {
-                governor.check();
-            } catch (CostBudgetExceededException exc) {
-                throw new HttpError(429, ErrorCode.BUDGET_BLOCKED, String.valueOf(exc.getMessage()));
-            }
         }
         // 难度分流（M9）：mode 只决定调哪张图——thread 前缀、记忆 agent_id、
         // 属主、附件绑定、形成钩子全部维持请求模块不变（决策 5）。

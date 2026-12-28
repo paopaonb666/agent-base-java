@@ -184,7 +184,7 @@ class ResilientLlmTest {
 
     @Test
     void usageSinkReceivesModelAndUsage() {
-        // usage 钩子（对应 CostMeterHandler.on_llm_end 的唯一入口）：
+        // usage 钩子（对应 LlmUsageMeter.on_llm_end 的唯一入口）：
         // invoke 消费脚本回复里的 TokenUsage 并投递 (model, usage)。
         List<String> models = new java.util.ArrayList<>();
         List<TokenUsage> usages = new java.util.ArrayList<>();
