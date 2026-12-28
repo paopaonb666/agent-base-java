@@ -26,6 +26,9 @@ public final class MinerStructured {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
+    /** 降级头常量前缀缓存（目录 #61/#69/#70）：同一 schema 只构建一次。 */
+    private static final Map<String, String> HEADER_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
     public static final String SEED_PLAN_SCHEMA =
             "{\"properties\":{\"queries\":{\"description\":\"互补的中文搜索查询列表（不同批次/地域/子类各来一条）\","
                     + "\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"}},"
@@ -56,8 +59,9 @@ public final class MinerStructured {
 
     /** 调用模型并解析出 JSON 对象；任何失败抛异常（调用方按阶段降级）。 */
     public static JsonNode invoke(AgentModule.ModuleContext ctx, String schemaJson, String prompt) {
-        String header = "只输出一个符合以下 JSON Schema 的 JSON 对象，"
-                + "不要输出任何其他文字（不要 markdown 围栏）：\n" + schemaJson + "\n\n";
+        String header = HEADER_CACHE.computeIfAbsent(schemaJson,
+                schema -> "只输出一个符合以下 JSON Schema 的 JSON 对象，"
+                        + "不要输出任何其他文字（不要 markdown 围栏）：\n" + schema + "\n\n");
         AiMessage reply = ctx.llm().invoke(List.<ChatMessage>of(UserMessage.from(header + prompt)));
         String raw = reply == null || reply.text() == null ? "" : reply.text();
         String block = JsonBlocks.firstBalancedObject(raw);

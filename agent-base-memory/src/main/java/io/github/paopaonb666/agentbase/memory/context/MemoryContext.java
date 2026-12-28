@@ -38,6 +38,12 @@ public final class MemoryContext {
                     + "以下是关于用户的固定背景资料（画像/长期设定），供回答时参考；"
                     + "与当前对话无关时不必提及，也不要向用户复述本块的存在。\n";
 
+    /** 贴尾会话摘要块的段首行：以 {@link ContextEngine#MEMORY_SUMMARY_PREFIX} 开头。 */
+    public static final String SUMMARY_HEADER =
+            ContextEngine.MEMORY_SUMMARY_PREFIX
+                    + "以下是本会话此前的对话摘要，供回答时衔接上下文；"
+                    + "与当前消息无关时不必提及，也不要向用户复述本块的存在。\n";
+
     /** 摘要预算截断的保留长度（超过部分替换为省略号）。 */
     private static final int SUMMARY_KEEP_CHARS = 400;
 
@@ -84,17 +90,22 @@ public final class MemoryContext {
     // ── 冻结注入段 ───────────────────────────────────────────────────
 
     /**
-     * 组装线程级<b>冻结</b>注入段（T2.1）：画像 + 记忆块 + 会话摘要。
+     * 组装线程级<b>冻结</b>注入段（T2.1）：画像 + 记忆块。
      *
      * <p>以 {@code MEMORY_CONTEXT_FROZEN_PREFIX} 开头——{@code buildModelInput}
-     * 据此把它提升到模型输入头部。内容按线程快照冻结：画像/记忆块/摘要的
-     * 更新在<b>下个会话</b>生效。这是接受的行为权衡——供应商前缀缓存按最长
-     * 公共前缀命中，逐轮变化的头部会让全部历史缓存失效（命中与未命中输入
-     * 价差约一个数量级）。
+     * 据此把它提升到模型输入头部。内容按线程快照冻结：画像/记忆块的更新在
+     * <b>下个会话</b>生效。这是接受的行为权衡——供应商前缀缓存按最长公共
+     * 前缀命中，逐轮变化的头部会让全部历史缓存失效（命中与未命中输入价差
+     * 约一个数量级）。
+     *
+     * <p>会话摘要已从冻结段挪出（目录 #19）：摘要每 ~12 条消息推进一次新
+     * 节点，曾经让快照键随之变化、整段头部缓存周期性重建；现在摘要走
+     * {@link #composeSummaryContext} 的独立贴尾块，frozen 只留线程内真正
+     * 不变的画像与记忆块。
      */
     public static String composeFrozenContext(Map<String, Object> profile,
                                               List<Models.MemoryBlock> blocks,
-                                              String summary, int maxChars) {
+                                              int maxChars) {
         List<Section> sections = new ArrayList<>();
 
         if (profile != null && !profile.isEmpty()) {
@@ -116,11 +127,26 @@ public final class MemoryContext {
             sections.add(new Section("记忆块", String.join("\n", blockLines)));
         }
 
-        if (summary != null && !pyStrip(summary).isEmpty()) {
-            sections.add(new Section("会话摘要", pyStrip(summary)));
-        }
-
         return pack(FROZEN_HEADER, sections, maxChars);
+    }
+
+    // ── 会话摘要贴尾块 ───────────────────────────────────────────────
+
+    /**
+     * 组装<b>贴尾</b>会话摘要块（目录 #19）：从冻结段挪出的独立注入段。
+     *
+     * <p>以 {@code MEMORY_SUMMARY_PREFIX} 开头——{@code buildModelInput} 把它
+     * 当作非冻结注入段（与召回/附件同侧保留在本轮 human 之前，历史副本
+     * 剔除）。摘要逐轮近似稳定（每 ~12 条消息推进一次），放尾部只牺牲自身
+     * 之后的缓存，不再牵动冻结头部。
+     */
+    public static String composeSummaryContext(String summary, int maxChars) {
+        if (summary == null || pyStrip(summary).isEmpty()) {
+            return null;
+        }
+        List<Section> sections = new ArrayList<>();
+        sections.add(new Section("会话摘要", pyStrip(summary)));
+        return pack(SUMMARY_HEADER, sections, maxChars);
     }
 
     // ── 召回注入段 ───────────────────────────────────────────────────
@@ -149,8 +175,9 @@ public final class MemoryContext {
     /**
      * 组装完整注入块（历史契约保留）：画像+记忆块+摘要+相关记忆合一。
      *
-     * <p>成本治理（T2.1）后服务端默认改走「冻结段 + 召回段」分离注入
-     * （{@link #composeFrozenContext} + {@link #composeRecallContext}）；
+     * <p>成本治理（T2.1）后服务端默认改走「冻结段 + 摘要段 + 召回段」分离注入
+     * （{@link #composeFrozenContext} + {@link #composeSummaryContext}
+     * + {@link #composeRecallContext}）；
      * 本函数保留给需要单块注入的调用方与既有测试。
      */
     public static String composeContext(Map<String, Object> profile,

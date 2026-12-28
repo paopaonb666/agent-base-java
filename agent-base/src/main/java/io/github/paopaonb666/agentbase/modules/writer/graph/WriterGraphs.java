@@ -25,8 +25,14 @@ public final class WriterGraphs {
                     + "polish the requested text with clear structure and a consistent voice. "
                     + "Ask for nothing except the writing task itself.";
 
-    /** 构建并编译 writer 图。 */
+    /**
+     * 构建并编译 writer 图。
+     *
+     * <p>{@code tools=[]}（目录 #51）：写作请求不接工具循环——默认绑定共享池
+     * 会让写作模块每轮背全部工具的 docstring 与 schema（MCP 接入后更重）。
+     * 基座契约：传空列表显式禁用工具循环。
+     */
     public static CompiledGraph buildWriterGraph(AgentModule.ModuleContext ctx) {
-        return Graphs.buildSingleAgentGraph(ctx, MODULE_NAME, WRITER_PROMPT, null);
+        return Graphs.buildSingleAgentGraph(ctx, MODULE_NAME, WRITER_PROMPT, java.util.List.of());
     }
 }

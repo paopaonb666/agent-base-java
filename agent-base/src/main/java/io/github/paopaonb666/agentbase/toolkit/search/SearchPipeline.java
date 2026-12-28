@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
+import io.github.paopaonb666.agentbase.core.text.CharMetrics;
+
 
 /**
  * 搜索结果管线：缓存（见 {@link SearchCache}）→ 质量过滤 → 相关性评分
@@ -234,23 +236,33 @@ public final class SearchPipeline {
         return dot / (Math.sqrt(normA) * Math.sqrt(normB));
     }
 
-    /** 把结果渲染为带编号的引用上下文（编号供模型在回复中标注来源）。 */
+    /** 目录 #30：per-snippet 截断 + 总预算（工具重会话的最大单项）。 */
+    static final int SNIPPET_MAX_CHARS = 240;
+    static final int WEB_CONTEXT_MAX_CHARS = 4000;
+
+    /**
+     * 把结果渲染为带编号的引用上下文（编号供模型在回复中标注来源）。
+     *
+     * <p>截断与预算（目录 #30）：单条摘要截 240 字符、整体 4000 字符兜底。
+     * engine 标签去除（目录 #34）：对模型无用，每条省 ~30 字符的逐轮重发；
+     * URL 保留（discover 需要链接）。尾行引用约定为 Java 侧扩展
+     * （#254/#338），Python 侧差异登记在案。
+     */
     public static String formatWebContext(List<SearchResult> results) {
         if (results.isEmpty()) {
             return "";
         }
         // 与 Python 侧逐行同构：首行带 \n、每条结果后跟一个空行、\n join。
-        // 尾行引用约定为 Java 侧扩展（#254/#338）：[n] 序号与来源事件解析
-        // （Citations）配套，Python 侧差异登记在案。
         List<String> lines = new ArrayList<>(results.size() * 4 + 2);
         lines.add("以下是从互联网搜索到的相关信息：\n");
         for (SearchResult r : results) {
             lines.add("[" + r.position() + "] " + r.title());
             lines.add("    URL: " + r.url());
-            lines.add("    摘要: " + r.snippet() + " (来源: " + r.engine() + ")");
+            lines.add("    摘要: " + CharMetrics.head(r.snippet(), SNIPPET_MAX_CHARS));
             lines.add("");
         }
         lines.add("（回答引用以上来源时，请用 [n] 标注对应序号）");
-        return String.join("\n", lines);
+        String rendered = String.join("\n", lines);
+        return CharMetrics.head(rendered, WEB_CONTEXT_MAX_CHARS);
     }
 }

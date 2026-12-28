@@ -18,18 +18,25 @@ public final class PyJson {
     /** 对应 {@code json.dumps(value, ensure_ascii=False)}（默认分隔符）。 */
     public static String dumps(Object value) {
         StringBuilder sb = new StringBuilder();
-        write(sb, value, -1, 0);
+        write(sb, value, -1, 0, false);
+        return sb.toString();
+    }
+
+    /** 对应 {@code json.dumps(value, ensure_ascii=False, separators=(",", ":"))}（目录 #78）。 */
+    public static String dumpsCompact(Object value) {
+        StringBuilder sb = new StringBuilder();
+        write(sb, value, -1, 0, true);
         return sb.toString();
     }
 
     /** 对应 {@code json.dumps(value, ensure_ascii=False, indent=indent)}。 */
     public static String dumpsIndent(Object value, int indent) {
         StringBuilder sb = new StringBuilder();
-        write(sb, value, indent, 0);
+        write(sb, value, indent, 0, false);
         return sb.toString();
     }
 
-    private static void write(StringBuilder sb, Object value, int indent, int depth) {
+    private static void write(StringBuilder sb, Object value, int indent, int depth, boolean compact) {
         if (value == null) {
             sb.append("null");
         } else if (value instanceof String s) {
@@ -61,14 +68,14 @@ public final class PyJson {
             int i = 0;
             for (Map.Entry<?, ?> e : map.entrySet()) {
                 if (i++ > 0) {
-                    sb.append(indent >= 0 ? ",\n" : ", ");
+                    sb.append(indent >= 0 ? ",\n" : (compact ? "," : ", "));
                 }
                 if (indent >= 0) {
                     sb.append(" ".repeat(indent * (depth + 1)));
                 }
                 writeString(sb, String.valueOf(e.getKey()));
-                sb.append(": ");
-                write(sb, e.getValue(), indent, depth + 1);
+                sb.append(compact ? ":" : ": ");
+                write(sb, e.getValue(), indent, depth + 1, compact);
             }
             if (indent >= 0) {
                 sb.append('\n').append(" ".repeat(indent * depth));
@@ -87,12 +94,12 @@ public final class PyJson {
             int i = 0;
             while (it.hasNext()) {
                 if (i++ > 0) {
-                    sb.append(indent >= 0 ? ",\n" : ", ");
+                    sb.append(indent >= 0 ? ",\n" : (compact ? "," : ", "));
                 }
                 if (indent >= 0) {
                     sb.append(" ".repeat(indent * (depth + 1)));
                 }
-                write(sb, it.next(), indent, depth + 1);
+                write(sb, it.next(), indent, depth + 1, compact);
             }
             if (indent >= 0) {
                 sb.append('\n').append(" ".repeat(indent * depth));

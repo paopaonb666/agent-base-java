@@ -314,11 +314,12 @@ public class AgentsRoutes {
         // cursor 直接续跑（plan 节点检测到已注入 tasks 即跳过重拆）。
         Map<String, Object> planSeed = planContinuationSeed(runtime, body, usePlan, fullThreadId);
         List<ChatMessage> messagesInput = new ArrayList<>();
-        // 记忆上下文注入（M6d + T2.1）：冻结段在前，召回段紧随其后；任何
-        // 一段失败都静默降级。
+        // 记忆上下文注入（M6d + T2.1 + 目录 #19）：冻结段 → 摘要段 → 召回段
+        // 顺序注入；任何一段失败都静默降级。
         var memory = runtime.memory();
         if (memory != null) {
-            String contextBlock = memory.composeContext(userId, module, fullThreadId, rawMessage);
+            String contextBlock = memory.composeContext(userId, module, fullThreadId);
+            String summaryBlock = memory.summaryContext(userId, module, fullThreadId);
             String recallBlock = memory.recallContext(userId, rawMessage);
             // 条目 13（PromptComposer）：注入层只在日志侧标注层 id/版本——
             // composeContext/recallContext 返回值与下方 SystemMessage 消息
@@ -331,7 +332,7 @@ public class AgentsRoutes {
                 PromptComposer.logLayer(PromptComposer.Layer.memoryRecall(recallBlock), module);
             }
             // Arrays.asList 允许 null 元素：记忆缺席（null）= 该段静默降级。
-            for (String block : java.util.Arrays.asList(contextBlock, recallBlock)) {
+            for (String block : java.util.Arrays.asList(contextBlock, summaryBlock, recallBlock)) {
                 if (block != null && !block.isEmpty()) {
                     messagesInput.add(SystemMessage.from(block));
                 }
@@ -1815,12 +1816,13 @@ public class AgentsRoutes {
                 continue;
             }
             if (!info.extractedText().strip().isEmpty()) {
-                String pages = info.pages() != null ? info.pages() + " 页，" : "";
+                // 头部只留文件名与格式（目录 #15）：页数/字符数对模型价值
+                // 极低，逐文件 ~15 字符的注入成本白付。
                 String truncatedNote = info.truncated()
                         ? "\n\n（注：以上内容因长度已截断，完整内容请用 knowledge_search 检索）"
                         : "";
-                blocks.add("[附件文件：" + info.filename() + "（" + info.format() + "，" + pages
-                        + info.textLen() + " 字符）]\n" + info.extractedText() + truncatedNote);
+                blocks.add("[附件文件：" + info.filename() + "（" + info.format() + "）]\n"
+                        + info.extractedText() + truncatedNote);
             } else {
                 String note = info.warning() == null || info.warning().isEmpty()
                         ? "无法提取文本" : info.warning();

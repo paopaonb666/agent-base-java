@@ -73,7 +73,10 @@ public final class PlanNode {
                 return update;
             }
             List<ChatMessage> messages = PlannerState.messages(state);
-            String goal = PlannerState.lastHumanText(messages);
+            // 规划只需要意图（目录 #50）：超长 goal 截 2000 字符——上限 100k
+            // 字符的消息全文直进 PLAN_PROMPT 是纯浪费。
+            String goal = io.github.paopaonb666.agentbase.core.text.CharMetrics
+                    .head(PlannerState.lastHumanText(messages), 2000);
             if (goal.isEmpty()) {
                 goal = "（未提供目标）";
             }

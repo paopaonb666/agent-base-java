@@ -254,17 +254,20 @@ class MemoryServicePipelineTest {
         String recomposed = memory.composeFrozen("u", "chat", "chat:t1");
         assertTrue(recomposed.contains("改动人设"), "t1 缓存被 LRU 驱逐后重组");
 
-        // 摘要进入冻结段。
+        // 目录 #19：摘要不再进入冻结段，走独立贴尾块 summaryContext。
         store.upsertSummary(new Models.SessionSummary("u", "chat:t3", "对话摘要文本"));
-        assertTrue(memory.composeFrozen("u", "chat", "chat:t3").contains("对话摘要文本"));
+        String frozenT3 = memory.composeFrozen("u", "chat", "chat:t3");
+        assertTrue(frozenT3 != null && !frozenT3.contains("对话摘要文本"), frozenT3);
+        assertTrue(memory.summaryContext("u", "chat", "chat:t3").contains("对话摘要文本"));
     }
 
     @Test
     void composeFrozenReturnsNullWhenNothingToInject() {
         InMemoryMemoryStore store = new InMemoryMemoryStore();
         MemoryService memory = service(store, settings());
-        // 无画像/块/摘要 → 无注入段。
+        // 无画像/块 → 无冻结注入段；无摘要 → 无摘要贴尾块。
         assertNull(memory.composeFrozen("u", "chat", "chat:t1"));
+        assertNull(memory.summaryContext("u", "chat", "chat:t1"));
     }
 
     // ── recallContext ─────────────────────────────────────────────────────
@@ -288,19 +291,22 @@ class MemoryServicePipelineTest {
     void purgeThreadClearsSummaryChunksAndSnapshotsKeepsMemories() {
         InMemoryMemoryStore store = new InMemoryMemoryStore();
         MemoryService memory = service(store, settings());
+        store.upsertBlock(new Models.MemoryBlock("u", "*", "persona", "助手人设", 2000, 1, Models.now()));
         store.upsertSummary(new Models.SessionSummary("u", "chat:t1", "摘要"));
         memory.ingestDocument("f1", "u", "chat", "线程绑定的文档内容", "chat:t1");
         memory.addMemory("u", "chat", "跨会话保留的记忆", "semantic", List.of(), 0.5, "chat:t1");
 
-        // 冻结段先进入缓存（含摘要），再被 purge 清出。
+        // 冻结段先进入缓存（画像/记忆块），摘要走独立贴尾块。
         String before = memory.composeFrozen("u", "chat", "chat:t1");
-        assertTrue(before != null && before.contains("摘要"), before);
+        assertTrue(before != null && before.contains("助手人设"), before);
+        assertTrue(memory.summaryContext("u", "chat", "chat:t1").contains("摘要"));
         memory.purgeThread("chat:t1");
 
         assertNull(store.getSummary("u", "chat:t1"), "滚动摘要随线程消亡");
         assertEquals(0, store.chunkCountsByFile("u").getOrDefault("f1", 0), "知识分块随线程消亡");
-        // 缓存行已被移除：重组不再包含已删摘要（返回 null——什么都不剩）。
-        assertNull(memory.composeFrozen("u", "chat", "chat:t1"));
+        // 摘要贴尾块随摘要删除而消失；冻结段缓存行被清后从剩余记忆块重建。
+        assertNull(memory.summaryContext("u", "chat", "chat:t1"));
+        assertTrue(memory.composeFrozen("u", "chat", "chat:t1").contains("助手人设"));
         // 跨会话记忆保留（M6 语义）。
         assertEquals(1, memory.store()
                 .listMemories("u", "chat", false, null, null, 10, false).size());

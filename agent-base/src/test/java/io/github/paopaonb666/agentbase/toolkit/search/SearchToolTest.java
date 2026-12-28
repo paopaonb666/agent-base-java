@@ -246,8 +246,8 @@ class SearchToolTest {
         // 逐字对齐 Python format_web_context 的拼接结果；尾行引用约定为
         // Java 侧扩展（#254/#338，Python 差异登记在案）。
         String expected = "以下是从互联网搜索到的相关信息：\n"
-                + "\n[1] Alpha\n    URL: https://example.com/a\n    摘要: alpha content (来源: tavily)"
-                + "\n\n[2] Beta\n    URL: https://example.com/b\n    摘要: beta content (来源: tavily)\n"
+                + "\n[1] Alpha\n    URL: https://example.com/a\n    摘要: alpha content"
+                + "\n\n[2] Beta\n    URL: https://example.com/b\n    摘要: beta content\n"
                 + "\n（回答引用以上来源时，请用 [n] 标注对应序号）";
         assertEquals(expected, SearchPipeline.formatWebContext(results));
         assertEquals("", SearchPipeline.formatWebContext(List.of()));
@@ -348,7 +348,7 @@ class SearchToolTest {
         String out = callTool(tool(), "{\"query\": \"拉康 精神分析\"}");
         assertTrue(out.startsWith("以下是从互联网搜索到的相关信息："));
         assertTrue(out.contains("[1] "));
-        assertTrue(out.contains("(来源: tavily)"));
+        assertFalse(out.contains("(来源: tavily)"), "目录 #34：engine 标签去除");
     }
 
     /** 录制事件的事件通道替身（#277：step/sources 发射断言用）。 */

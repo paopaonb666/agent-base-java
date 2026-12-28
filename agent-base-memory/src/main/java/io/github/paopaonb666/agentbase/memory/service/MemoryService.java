@@ -1074,7 +1074,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         Map<String, Object> detail;
         boolean captureFailed = false;
         try {
-            detail = pipeline.captureTurn(userId, agentId, threadId, transcript, humanCount, force);
+            detail = pipeline.captureTurn(userId, agentId, threadId, transcript, humanCount, force,
+                    messages);
         } catch (Exception e) {
             // 管线内部已逐步失败安全；这里兜底防任何漏网异常干扰调用方。
             LOG.error("memory: capture_turn 意外失败", e);
@@ -1087,7 +1088,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             // #182：解锁后再入队——重试线程的 tryLock 不与本轮持锁窗口相撞。
             // 队列有界、入队失败只 WARN（可观测不阻塞）；本轮丢失由下一轮
             // 全量快照 capture 天然覆盖，无需持久化死信。
-            enqueueCaptureRetry(userId, agentId, threadId, transcript, humanCount, force, 1);
+            enqueueCaptureRetry(userId, agentId, threadId, transcript, humanCount, force, 1,
+                    messages);
         }
         return detail;
     }
@@ -1116,11 +1118,12 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     /** 重试任务载荷：已渲染转写快照（不重渲染）+ 定位元组 + 失败计数
      * （attempt = 已失败次数，含首次实时失败；初值 1 = 实时轮失败后入队）。 */
     private record CaptureTask(String userId, String agentId, String threadId,
-                               String transcript, int humanCount, boolean force, int attempt) {
+                               String transcript, int humanCount, boolean force, int attempt,
+                               List<ChatMessage> messages) {
 
         CaptureTask withAttempt(int nextAttempt) {
             return new CaptureTask(userId, agentId, threadId, transcript,
-                    humanCount, force, nextAttempt);
+                    humanCount, force, nextAttempt, messages);
         }
     }
 
@@ -1132,11 +1135,19 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
      */
     void enqueueCaptureRetry(String userId, String agentId, String threadId,
                              String transcript, int humanCount, boolean force, int attempt) {
+        enqueueCaptureRetry(userId, agentId, threadId, transcript, humanCount, force, attempt, null);
+    }
+
+    /** 带全量消息快照的重试入队变体（目录 #76：重放时摘要仍可增量切片）。 */
+    void enqueueCaptureRetry(String userId, String agentId, String threadId,
+                             String transcript, int humanCount, boolean force, int attempt,
+                             List<ChatMessage> messages) {
         if (stopped) {
             return; // 已关闭：不再接收（close 之后的 captureTurn 不属于正常流程）
         }
+        List<ChatMessage> snapshot = messages == null ? null : new ArrayList<>(messages);
         if (!captureRetries.offer(new CaptureTask(userId, agentId, threadId,
-                transcript, humanCount, force, attempt))) {
+                transcript, humanCount, force, attempt, snapshot))) {
             LOG.warn("memory: capture 重试队列已满（{}），丢弃本轮失败转写（user='{}'）",
                     CAPTURE_RETRY_QUEUE_CAPACITY, userId);
             return;
@@ -1201,7 +1212,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         long started = System.nanoTime();
         try {
             pipeline.captureTurn(task.userId(), task.agentId(), task.threadId(),
-                    task.transcript(), task.humanCount(), task.force());
+                    task.transcript(), task.humanCount(), task.force(), task.messages());
         } catch (Exception e) {
             long durationMs = (System.nanoTime() - started) / 1_000_000;
             String errorText = e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -1267,9 +1278,10 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     }
 
     @Override
-    public String composeContext(String userId, String agentId, String threadId, String query) {
-        // 线程级冻结注入段（画像+记忆块+摘要快照）：同线程返回逐字节相同的
-        // 缓存内容（供应商前缀缓存的地基）；逐轮变化的召回走 recallContext。
+    public String composeContext(String userId, String agentId, String threadId) {
+        // 线程级冻结注入段（画像+记忆块）：同线程返回逐字节相同的缓存内容
+        // （供应商前缀缓存的地基）；会话摘要走 summaryContext，逐轮变化的
+        // 召回走 recallContext。目录 #102：query 参数已删。
         return composeFrozen(userId, agentId, threadId);
     }
 
@@ -1302,11 +1314,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             List<MemoryBlock> globalBlocks = store.listBlocks(userId, "*");
             List<MemoryBlock> agentBlocks = store.listBlocks(userId, agentId);
             Map<String, Object> profile = settings.memory.profileEnabled ? getProfile(userId) : null;
-            SessionSummary summaryRecord = store.getSummary(userId, threadId);
             List<MemoryBlock> blocks = new ArrayList<>(globalBlocks);
             blocks.addAll(agentBlocks);
             frozen = MemoryContext.composeFrozenContext(profile, blocks,
-                    summaryRecord != null ? summaryRecord.summary() : null,
                     injectionMaxChars()); // 条目 15 INJECTION 域：token 上限折算字符口径
         } catch (Exception e) {
             LOG.warn("memory: 冻结注入段组装失败（本轮不注入）", e);
@@ -1334,6 +1344,21 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     private void IteratorRemoveFirst() {
         List<String> eldest = snapshots.keySet().iterator().next();
         snapshots.remove(eldest);
+    }
+
+    @Override
+    public String summaryContext(String userId, String agentId, String threadId) {
+        // 目录 #19：会话摘要从冻结段挪出的独立贴尾块——不进快照缓存（摘要
+        // 每 ~12 条消息推进一次，缓存会让它停在旧节点）；失败降级为不注入。
+        try {
+            SessionSummary summaryRecord = store.getSummary(userId, threadId);
+            return MemoryContext.composeSummaryContext(
+                    summaryRecord != null ? summaryRecord.summary() : null,
+                    injectionMaxChars());
+        } catch (Exception e) {
+            LOG.warn("memory: 会话摘要块组装失败（本轮不注入）", e);
+            return null;
+        }
     }
 
     @Override

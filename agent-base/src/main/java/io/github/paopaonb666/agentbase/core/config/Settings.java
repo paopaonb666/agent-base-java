@@ -397,6 +397,12 @@ public final class Settings {
         public String pipelineProfile = "split";
         public boolean summaryEnabled = true;
         public int summaryTriggerMessages = 12;
+        /**
+         * 摘要增量门槛（目录 #77）：距上次摘要的未覆盖消息数达到该值才
+         * 重新更新——避免新料不足时的重复计算（这是重复计算的门槛，
+         * 不是对话轮次上限；对话长度本身不受任何限制）。
+         */
+        public int summaryMinNewMessages = 4;
         public boolean profileEnabled = true;
         public int profileMaxChars = 1500;
         /** 遗忘策略：episodic 记忆的保留天数（0 表示不过期）。 */
@@ -1616,6 +1622,11 @@ public final class Settings {
             int value = requireInt("summary_trigger_messages", v.get("summary_trigger_messages"));
             if (value < 1) throw new SettingsError("summary_trigger_messages must be >= 1, got %d".formatted(value));
             t.summaryTriggerMessages = value;
+        }
+        if (v.containsKey("summary_min_new_messages")) {
+            int value = requireInt("summary_min_new_messages", v.get("summary_min_new_messages"));
+            if (value < 1) throw new SettingsError("summary_min_new_messages must be >= 1, got %d".formatted(value));
+            t.summaryMinNewMessages = value;
         }
         if (v.containsKey("profile_enabled")) t.profileEnabled = requireBool("profile_enabled", v.get("profile_enabled"));
         if (v.containsKey("profile_max_chars")) {

@@ -116,8 +116,11 @@ public interface AgentModule {
         /** 用户级混合检索；返回记忆 meta 列表（含 score/content/memory_id）。 */
         List<Map<String, Object>> search(String userId, String agentId, String query, Integer topK);
 
-        /** 组装注入上下文（冻结段+召回段四合一）；无内容时返回 null。 */
-        String composeContext(String userId, String agentId, String threadId, String query);
+        /**
+         * 组装线程级冻结注入段（画像+记忆块）；无内容时返回 null。
+         * 目录 #102：query 参数已删——防后来者误加查询相关内容破坏冻结语义。
+         */
+        String composeContext(String userId, String agentId, String threadId);
 
         /**
          * 每轮对话形成钩子：抽取候选 + 整合 + 画像 + 摘要（后台异步语义
@@ -139,6 +142,9 @@ public interface AgentModule {
 
         /** 记忆形成管线是否可用（未配置 LLM 时不可用）。 */
         boolean captureReady();
+
+        /** 线程级会话摘要贴尾块（目录 #19：从冻结段挪出的独立注入段）。 */
+        String summaryContext(String userId, String agentId, String threadId);
 
         /** 用户级逐轮召回注入段（贴尾注入）。 */
         String recallContext(String userId, String query);

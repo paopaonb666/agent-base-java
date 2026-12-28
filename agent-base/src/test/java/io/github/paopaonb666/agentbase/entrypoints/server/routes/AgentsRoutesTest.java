@@ -1286,4 +1286,58 @@ class AgentsRoutesTest {
         Map<String, Object> out2 = routes.threadPlan("planner", "t-done", "u1", null, null, null);
         assertEquals(Boolean.FALSE, out2.get("pending_approval"), "非暂停线程不误报");
     }
+
+    @Test
+    void memoryInjectionOrderIsFrozenSummaryRecallHuman() throws Exception {
+        List<io.github.paopaonb666.agentbase.core.graph.GraphState> states =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        AgentModule capturing = new AgentModule() {
+            @Override public String name() { return "chat"; }
+            @Override public String description() { return "capture memory injection order"; }
+            @Override public CompiledGraph buildGraph(ModuleContext ctx) {
+                return GraphBuilder.singleNode("chat", (state, nodeCtx) -> {
+                    states.add(state);
+                    latch.countDown();
+                    return Map.of();
+                }, ctx.checkpointer());
+            }
+            @Override public List<io.github.paopaonb666.agentbase.core.tools.AgentTool> getTools() {
+                return List.of();
+            }
+        };
+        Object memory = Proxy.newProxyInstance(
+                AgentModule.MemoryServicePort.class.getClassLoader(),
+                new Class<?>[]{AgentModule.MemoryServicePort.class},
+                (proxy, method, args) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        return method.invoke(proxy, args);
+                    }
+                    return switch (method.getName()) {
+                        case "composeContext" -> "【长期记忆上下文·固定】冻结段";
+                        case "summaryContext" -> "【长期记忆·会话摘要】摘要段";
+                        case "recallContext" -> "【长期记忆上下文】召回段";
+                        case "captureReady" -> false;
+                        default -> defaultValue(method.getReturnType());
+                    };
+                });
+        AgentRuntime runtime = buildRuntime(Map.of("chat", capturing),
+                new InMemoryCheckpointer(), null, null, memory, null, null);
+        AgentsRoutes routes = route(runtime);
+        assertNotNull(invoke(routes, "chat", invokeBody("你好", "t-mem", null, null, null), "u1"));
+        assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS), "图节点应执行");
+        List<io.github.paopaonb666.agentbase.core.graph.GraphState> snapshot = List.copyOf(states);
+        assertFalse(snapshot.isEmpty());
+        List<io.github.paopaonb666.agentbase.core.graph.GraphState> last = snapshot;
+        var messages = last.get(last.size() - 1).messages();
+        assertEquals(4, messages.size(), "注入顺序：frozen → summary → recall → human");
+        assertEquals("【长期记忆上下文·固定】冻结段",
+                ((dev.langchain4j.data.message.SystemMessage) messages.get(0)).text());
+        assertEquals("【长期记忆·会话摘要】摘要段",
+                ((dev.langchain4j.data.message.SystemMessage) messages.get(1)).text());
+        assertEquals("【长期记忆上下文】召回段",
+                ((dev.langchain4j.data.message.SystemMessage) messages.get(2)).text());
+        assertEquals("你好",
+                ((dev.langchain4j.data.message.UserMessage) messages.get(3)).singleText());
+    }
 }

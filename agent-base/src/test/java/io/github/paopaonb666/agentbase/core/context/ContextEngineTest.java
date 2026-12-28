@@ -303,8 +303,8 @@ class ContextEngineTest {
     @Test
     void trimBoundaryNeverStartsWithToolResult() {
         useEstimator();
-        // 修剪边界安全：起点不得是 ToolMessage（拆散工具配对）——遇到
-        // ToolMessage 就把它也丢掉，从下一条开始。
+        // 修剪边界安全：起点不得是 ToolMessage（拆散工具配对）——轮对齐
+        // 把切点推进到下一条 human，最终只保最后一条。
         List<ChatMessage> history = List.of(
                 UserMessage.from("x".repeat(100)),      // 25 tokens
                 AiMessage.from("y".repeat(100)),        // 25 tokens
@@ -406,13 +406,13 @@ class ContextEngineTest {
         List<ChatMessage> history = List.of(
                 shortHuman("a"),                                                // 5+4 = 9
                 AiMessage.from("y".repeat(20)),                                 // 5+4 = 9
-                ToolExecutionResultMessage.from("c1", "echo", "z".repeat(20)),  // 5+4 = 9
+                ToolExecutionResultMessage.from("c1", "echo", "z".repeat(20)),  // 6+4 = 10（#21 0.3 系数）
                 SystemMessage.from("s".repeat(20)));                            // 5+4 = 9
         int expected = 0;
         for (ChatMessage message : history) {
             expected += ContextEngine.countMessageTokens(message) + 4;
         }
-        assertEquals(36, expected, "手算锁定：4 条 × (估算 5 + 固定开销 4)");
+        assertEquals(37, expected, "手算锁定：9 + 9 + 10 + 9（tool 消息 0.3 系数）");
         assertEquals(expected, ContextEngine.estimateInputTokens(history, 1.0));
         // 估算值就是修剪的全量计量满额：预算=估算值 → 全保留；-1 → 头部被丢。
         assertEquals(history, ContextEngine.buildModelInput(history, expected, 1.0),
@@ -477,13 +477,14 @@ class ContextEngineTest {
                         .id("c1").name("echo").arguments("{}").build()));
         List<ChatMessage> history = new java.util.ArrayList<>(List.of(
                 shortHuman("a"),                                  // 9
-                withCall,                                         // 0+4 = 4
-                ToolExecutionResultMessage.from("c1", "echo", "z".repeat(20)), // 5+4 = 9
+                withCall,                                         // tool_calls JSON 16 + 4 = 20（#20）
+                ToolExecutionResultMessage.from("c1", "echo", "z".repeat(20)), // 6+4 = 10（#21）
                 shortHuman("b")));                                // 9
-        int expected = 9 + 4 + 9 + 9;
-        // 31 > 40×0.7=28 → 触发；40×0.8=32 → 不触发。
-        assertTrue(ContextEngine.compactionNeeded(history, 40, 0.7));
-        assertFalse(ContextEngine.compactionNeeded(history, 40, 0.8));
+        int expected = 9 + 20 + 10 + 9;
+        assertEquals(expected, ContextEngine.estimateInputTokens(history, 1.0));
+        // 48 > 60×0.7=42 → 触发；48 > 60×0.8=48 不成立 → 不触发。
+        assertTrue(ContextEngine.compactionNeeded(history, 60, 0.7));
+        assertFalse(ContextEngine.compactionNeeded(history, 60, 0.8));
         assertEquals(4, history.size(), "纯函数不得修改入参");
     }
 
@@ -734,5 +735,155 @@ class ContextEngineTest {
         assertFalse(ContextEngine.isExternalDataTool("github_search"));
         // mcp_ 前缀判据仍在（2 参口径下同样生效）。
         assertTrue(ContextEngine.isExternalDataTool("mcp_fs_read", false));
+    }
+
+    // ── W1.3 上下文条目（#18/#19/#20/#21/#32/C2/parity-05） ───────────────
+
+    @Test
+    void roundAlignmentAdvancesCutToNextHuman() {
+        useEstimator();
+        // 5 条 × 9 token；预算 20：尾部 human(9)+ai(9)=18，再往前 human
+        // 超预算 → 贪心切点落在 ai（轮中）；轮对齐推进到下一条 human。
+        List<ChatMessage> history = List.of(
+                shortHuman("a"), AiMessage.from("b".repeat(20)),
+                shortHuman("c"), AiMessage.from("d".repeat(20)),
+                shortHuman("e"));
+        List<ChatMessage> input = ContextEngine.buildModelInput(history, 20);
+        assertEquals(1, input.size(), "轮对齐丢弃轮中 ai，只保整轮起点 human");
+        assertEquals(shortHuman("e"), input.get(0));
+    }
+
+    @Test
+    void roundAlignmentNeverCrossesCurrentTailInjections() {
+        useEstimator();
+        // 当前贴尾注入（召回）在最后一条 human 之前；轮对齐不得越过注入区。
+        List<ChatMessage> history = List.of(
+                shortHuman("a"), AiMessage.from("b".repeat(20)),
+                shortHuman("c"), AiMessage.from("d".repeat(20)),
+                memoryInjection("本轮召回"), shortHuman("e"));
+        List<ChatMessage> input = ContextEngine.buildModelInput(history, 28);
+        assertEquals(2, input.size());
+        assertEquals(memoryInjection("本轮召回"), input.get(0));
+        assertEquals(shortHuman("e"), input.get(1));
+    }
+
+    @Test
+    void toolBoundaryExpandsBackwardToPairedAiWhenNoHumanAfter() {
+        useEstimator();
+        ChatMessage call = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c1").name("echo").arguments("{}").build()));
+        List<ChatMessage> history = List.of(
+                call, ToolExecutionResultMessage.from("c1", "echo", "z".repeat(100)));
+        // 预算 10：贪心切点落在 tool；无后续 human → 向后扩界纳入配对 ai。
+        List<ChatMessage> input = ContextEngine.buildModelInput(history, 10);
+        assertEquals(2, input.size());
+        assertEquals(call, input.get(0));
+        assertTrue(input.get(1) instanceof ToolExecutionResultMessage);
+    }
+
+    @Test
+    void oldToolResultsFoldedBeyondTwoRounds() {
+        useEstimator();
+        ChatMessage call1 = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c1").name("echo").arguments("{}").build()));
+        ChatMessage call2 = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c2").name("echo").arguments("{}").build()));
+        ChatMessage call3 = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c3").name("echo").arguments("{}").build()));
+        ToolExecutionResultMessage tool1 = ToolExecutionResultMessage.from("c1", "echo", "x".repeat(100));
+        ToolExecutionResultMessage tool2 = ToolExecutionResultMessage.from("c2", "echo", "y".repeat(100));
+        ToolExecutionResultMessage tool3 = ToolExecutionResultMessage.from("c3", "echo", "z".repeat(100));
+        List<ChatMessage> history = List.of(
+                shortHuman("a"), call1, tool1, call2, tool2, call3, tool3, shortHuman("b"));
+        List<ChatMessage> input = ContextEngine.buildModelInput(history, 10_000);
+        assertEquals(8, input.size());
+        ToolExecutionResultMessage folded = (ToolExecutionResultMessage) input.get(2);
+        assertEquals("c1", folded.id());
+        assertEquals("echo", folded.toolName());
+        assertEquals("[工具结果已省略，共 100 字符]", folded.text());
+        assertEquals(tool2, input.get(4), "最近 2 轮工具结果保持原样");
+        assertEquals(tool3, input.get(6));
+        assertEquals("x".repeat(100), tool1.text(), "原对象不被修改");
+    }
+
+    @Test
+    void toolCallsJsonCountedInMessageTokens() {
+        useEstimator();
+        ChatMessage withCall = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c1").name("echo").arguments("{\"q\":\"hi\"}").build()));
+        String expectedJson = "[{\"name\": \"echo\", \"args\": {\"q\": \"hi\"}, "
+                + "\"id\": \"c1\", \"type\": \"tool_call\"}]";
+        assertEquals(EstimatingTokenCounter.INSTANCE.countTokens(expectedJson),
+                ContextEngine.countMessageTokens(withCall));
+    }
+
+    @Test
+    void toolMessageUsesAsciiCoefficient() {
+        useEstimator();
+        String text = "z".repeat(100);
+        assertEquals(30, ContextEngine.countMessageTokens(
+                ToolExecutionResultMessage.from("c1", "echo", text)), "tool 消息 0.3 系数");
+        assertEquals(25, ContextEngine.countMessageTokens(UserMessage.from(text)), "普通消息 0.25");
+    }
+
+    @Test
+    void estimatingCounterCoversCjkPunctuationAndFullwidth() {
+        var counter = EstimatingTokenCounter.INSTANCE;
+        assertEquals(1, counter.countTokens("，，"), "CJK 标点 0.6 系数（旧口径 0.5→0）");
+        assertEquals(1, counter.countTokens("ＡＢ"), "全角形式 0.6 系数");
+        assertEquals(1, counter.countTokens("あい"), "日文假名 0.6 系数");
+        assertEquals(1, counter.countTokens("가나"), "韩文音节 0.6 系数");
+        assertEquals(1, counter.countTokens("㐀㐁"), "CJK 扩展 A 0.6 系数");
+        assertEquals(1, counter.countTokens("豈更"), "CJK 兼容表意文字 0.6 系数");
+        assertEquals(3, counter.countTokens("你好，世界！"), "6 个 CJK/标点 × 0.6 = 3.6 → 3");
+        assertEquals(1, counter.countTokens("a，b"), "1 CJK×0.6 + 2 ASCII×0.25 = 1.1 → 1");
+        assertEquals(3, counter.countTokens("z".repeat(10), 0.3), "可配置 ASCII 系数");
+    }
+
+    @Test
+    void stripDanglingToolCallsRemovesUnansweredNonTail() {
+        ChatMessage dangling = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c1").name("echo").arguments("{}").build()));
+        ChatMessage answered = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c2").name("echo").arguments("{}").build()));
+        ChatMessage tailDangling = AiMessage.from("", List.of(
+                dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("c3").name("echo").arguments("{}").build()));
+        List<ChatMessage> history = List.of(
+                shortHuman("a"), dangling, shortHuman("b"),
+                answered, ToolExecutionResultMessage.from("c2", "echo", "ok"),
+                shortHuman("c"), tailDangling);
+        List<ChatMessage> input = ContextEngine.buildModelInput(history, 10_000);
+        assertFalse(input.contains(dangling), "非末尾无结果 ai(tool_calls) 必须剥除");
+        assertTrue(input.contains(answered), "有配对结果的 ai(tool_calls) 保留");
+        assertTrue(input.contains(tailDangling), "末尾悬挂形态保留（在途工具轮）");
+    }
+
+    @Test
+    void summaryInjectionRecognizedAndKeptAsTailInjection() {
+        SystemMessage historical = SystemMessage.from(ContextEngine.MEMORY_SUMMARY_PREFIX + "旧摘要");
+        SystemMessage current = SystemMessage.from(ContextEngine.MEMORY_SUMMARY_PREFIX + "新摘要");
+        assertEquals(ContextEngine.MEMORY_SUMMARY_PREFIX, ContextEngine.injectedKind(current));
+        List<ChatMessage> history = List.of(
+                historical, shortHuman("u1"), AiMessage.from("a1"),
+                frozenInjection("快照"), current, memoryInjection("召回"),
+                attachmentInjection("附件"), shortHuman("u2"));
+        List<ChatMessage> input = ContextEngine.buildModelInput(history, 10_000);
+        assertEquals(7, input.size());
+        assertEquals(frozenInjection("快照"), input.get(0));
+        assertEquals(shortHuman("u1"), input.get(1));
+        assertEquals(AiMessage.from("a1"), input.get(2));
+        assertEquals(current, input.get(3));
+        assertEquals(memoryInjection("召回"), input.get(4));
+        assertEquals(attachmentInjection("附件"), input.get(5));
+        assertEquals(shortHuman("u2"), input.get(6));
+        assertFalse(input.contains(historical), "历史摘要副本剔除");
     }
 }

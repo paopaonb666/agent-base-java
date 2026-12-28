@@ -14,20 +14,53 @@ public final class EstimatingTokenCounter implements TokenCounter {
     private static final double CJK_TOKEN_PER_CHAR = 0.6;
     private static final double ASCII_TOKEN_PER_CHAR = 0.25;
 
+    /**
+     * CJK 判定区段（0.6 中文系数，目录 C2）：统一表意文字及其扩展/兼容区、
+     * CJK 标点、日文假名、韩文音节、全角形式。此前只认 U+4E00-9FFF——
+     * 中文标点（，。）与全角字符按 ASCII 0.25 计，标点在中文文本中占比
+     * 可观，系统性低估违背"宁大勿小"。
+     */
+    private static final int[][] CJK_RANGES = {
+            {0x3000, 0x303F}, // CJK 标点符号（，。、《》）
+            {0x3040, 0x30FF}, // 日文假名
+            {0x3400, 0x4DBF}, // CJK 扩展 A
+            {0x4E00, 0x9FFF}, // CJK 统一表意文字
+            {0xAC00, 0xD7A3}, // 韩文音节
+            {0xF900, 0xFAFF}, // CJK 兼容表意文字
+            {0xFF00, 0xFFEF}, // 全角形式（！？ＡＢ１２）
+    };
+
     private EstimatingTokenCounter() {}
 
     @Override
     public int countTokens(String text) {
+        return countTokens(text, ASCII_TOKEN_PER_CHAR);
+    }
+
+    @Override
+    public int countTokens(String text, double asciiPerChar) {
         if (text == null || text.isEmpty()) {
             return 0;
         }
         int cjk = 0;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c >= '\u4e00' && c <= '\u9fff') {
+        int length = 0;
+        for (int i = 0; i < text.length(); ) {
+            int codePoint = text.codePointAt(i);
+            i += Character.charCount(codePoint);
+            length++;
+            if (isCjk(codePoint)) {
                 cjk++;
             }
         }
-        return (int) (cjk * CJK_TOKEN_PER_CHAR + (text.length() - cjk) * ASCII_TOKEN_PER_CHAR);
+        return (int) (cjk * CJK_TOKEN_PER_CHAR + (length - cjk) * asciiPerChar);
+    }
+
+    private static boolean isCjk(int codePoint) {
+        for (int[] range : CJK_RANGES) {
+            if (codePoint >= range[0] && codePoint <= range[1]) {
+                return true;
+            }
+        }
+        return false;
     }
 }

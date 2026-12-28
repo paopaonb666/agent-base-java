@@ -57,8 +57,29 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   human 原文路由（账本 C5/C6），附件 id 去重（C8）且 regenerate 忽略新附件（C9）；
   invoke 空消息由 422 改为 400「消息不能为空」（对齐 Python，regenerate 放行）。
   同步新增 `SCHEDULER_*` / `RETENTION_*` 配置节（调度器实现见后续 W1.5 条目）。
-- 质量基线：全量测试 1018 全绿（811 基座 + 207 记忆包）；JaCoCo 行覆盖门 0.78
-  （双 bundle 实测 0.8168 / 0.8156）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
+- W1.3 token 效率目录（对齐 Python `1c027d0` / `615df7b` / `c5e3a82` / `266ea41` /
+  `7adc9ca` / `bf89d5f` / `7c566ad`）：
+  - 上下文引擎：`buildModelInput` 修剪边界轮对齐（#18）+ 工具边界向后扩界纳入配对
+    `AIMessage(tool_calls)`；旧 `ToolMessage` 超出最近 2 轮折叠为占位副本（#32）；
+    非末尾悬挂 `ai(tool_calls)` 剥除（parity-05）；`countMessageTokens` 计入
+    `tool_calls` JSON（#20），tool 消息走 ASCII 0.3 系数（#21，仅字符估算器生效）；
+    `EstimatingTokenCounter` 覆盖 CJK 七区段（C2）；新增 `MEMORY_SUMMARY_PREFIX` 与
+    摘要贴尾块（#19，注入顺序 `[frozen, summary, recall, attachment, human]`）；
+    `MemoryPort.composeContext` 删除死参数 `query`（#102）。
+  - planner：execute 输入改为 `[恒定纪律前缀, 原始 human 对象, 变量贴尾]`（#3/#31/#54），
+    `produced` 单独过 `buildModelInput`；synth 只发 `[SYNTH_SYSTEM, 子任务清单+原始 goal]`
+    （#4/#55）；goal 恒取最后一条 human（#29）；check 空输出/过短原地重试一次（#47）；
+    plan goal 截 2000 字符（#50）。
+  - 记忆后台：`consolidateBatch` ≤5 候选单次 LLM 调用 + 序号 JSON 解析 + 单对象容错 +
+    解析失败逐候选回退（#74，保留敏感红线/去重预筛扩展）；滚动摘要按
+    `covered_message_count` 增量切片并写回新覆盖数（#76），新增
+    `MEMORY_SUMMARY_MIN_NEW_MESSAGES` 门槛（#77）；画像合并紧凑 JSON（#78）；
+    `EXTRACTION_PROMPT` 压缩（#83）；转写工具行截 120（#84）。
+  - 装配与工具：writer 显式 `tools=[]`（#51）；`CHAT_ECHO_TOOL=true` 显式开启 echo
+    样板工具（#13）；附件头只留文件名+格式（#15）；`web_search` docstring 压缩（#11）；
+    `formatWebContext` 单条摘要截 240 + 总预算 4000 且去除 engine 标签（#30/#34）。
+  - 质量基线：全量测试 1066 全绿（851 基座 + 215 记忆包）；JaCoCo 行覆盖门 0.78
+    （双 bundle 实测 0.8189 / 0.8187）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）
 

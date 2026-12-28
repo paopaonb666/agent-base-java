@@ -36,8 +36,10 @@ class PlannerHelpersBoundaryTest {
         assertTrue(plan.contains("4"), "plan 含子任务上限");
         // replan 三段摘要 + 预算；execute 三段；synth/verdict 同构。
         assertTrue(PlannerPrompts.replan(goal, "已完成A", "失败B", 3).contains("失败B"));
-        assertTrue(PlannerPrompts.execute(goal, "done-A", "当前B").contains("当前B"));
-        assertTrue(PlannerPrompts.synth("计划文本").contains("计划文本"));
+        assertTrue(PlannerPrompts.EXECUTE_SYSTEM.contains("围绕当前子任务工作"));
+        assertTrue(PlannerPrompts.executeTask(goal, "done-A", "当前B").contains("当前B"));
+        assertTrue(PlannerPrompts.SYNTH_SYSTEM.contains("执行总结者"));
+        assertTrue(PlannerPrompts.synthTask("计划文本", goal).contains("计划文本"));
         assertTrue(PlannerPrompts.verdict(goal, "输出摘要", 200).contains("输出摘要"));
         // 空串 goal 不炸（退化占位）。
         assertTrue(PlannerPrompts.plan(2, "").contains("2"));

@@ -64,6 +64,25 @@ class ToolDescriptionContractTest {
     }
 
     @Test
+    void chatEchoToolEnabledByExplicitFlag() {
+        String previous = System.getProperty("CHAT_ECHO_TOOL");
+        try {
+            System.clearProperty("CHAT_ECHO_TOOL");
+            assertTrue(new ChatModule().getTools().isEmpty(), "默认不贡献 echo");
+            System.setProperty("CHAT_ECHO_TOOL", "true");
+            assertTrue(new ChatModule().getTools().stream()
+                            .anyMatch(t -> "echo".equals(t.name())),
+                    "目录 #13：CHAT_ECHO_TOOL=true 显式开启");
+        } finally {
+            if (previous == null) {
+                System.clearProperty("CHAT_ECHO_TOOL");
+            } else {
+                System.setProperty("CHAT_ECHO_TOOL", previous);
+            }
+        }
+    }
+
+    @Test
     void webSearchDescriptionStaysVerbatimWithPythonDocstring() throws IOException {
         String docstring = readPythonDocstringBaseline();
         String javaDescription = new WebSearchTool(null, null, 30.0).description();
@@ -85,7 +104,8 @@ class ToolDescriptionContractTest {
                 throw new IOException("找不到 contracts/web_search_docstring.txt"
                         + "（web_search 描述一致性锁定的比对基线）");
             }
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8).stripTrailing();
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8)
+                    .replace("\r\n", "\n").stripTrailing();
         }
     }
 }
