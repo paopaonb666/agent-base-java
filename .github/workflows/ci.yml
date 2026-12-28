@@ -80,6 +80,10 @@ jobs:
           OPTS=""
           if [ -n "$NVD_API_KEY" ]; then
             OPTS="-DnvdApiKey=$NVD_API_KEY"
+          else
+            # 空串会被 open-vulnerability-clients 当成非法 API Key（length 0）；
+            # 未配置 secret 时显式移除，走匿名访问。
+            unset NVD_API_KEY
           fi
           mvn -B -Powasp org.owasp:dependency-check-maven:check $OPTS
 

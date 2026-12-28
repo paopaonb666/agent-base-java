@@ -4,6 +4,7 @@ import io.github.paopaonb666.agentbase.core.config.Settings;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 
@@ -28,10 +29,14 @@ class CheckpointerFactoryPreflightTest {
     }
 
     @Test
-    void sqliteBackendRejectsUnwritablePathAtStartup() {
+    void sqliteBackendRejectsUnwritablePathAtStartup(@TempDir Path tempDir) throws Exception {
+        // 跨平台构造不可写路径：父路径是普通文件而非目录（Windows 的 Z:\ 在
+        // Linux 上会被当成相对文件名，不能作为跨平台用例的坏路径）。
+        Path blocker = tempDir.resolve("not-a-directory");
+        Files.writeString(blocker, "x");
         Settings settings = Settings.load(Map.of("ENV", "development",
                 "CHECKPOINTER_BACKEND", "sqlite",
-                "CHECKPOINTER_SQLITE_PATH", "Z:\\does\\not\\exist\\state.db"), null);
+                "CHECKPOINTER_SQLITE_PATH", blocker.resolve("state.db").toString()), null);
         Settings.SettingsError error = assertThrows(Settings.SettingsError.class,
                 () -> CheckpointerFactory.build(settings));
         assertTrue(error.getMessage().contains("is not writable"), error.getMessage());
