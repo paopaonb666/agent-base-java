@@ -45,6 +45,10 @@ public final class SseStreams {
     public static final double HEARTBEAT_SECONDS = 15.0;
     /** SSE 事件队列上限：背压有界，ping 允许丢弃。 */
     public static final int SSE_QUEUE_MAXSIZE = 256;
+    /** SSE 镜像队列上限（每流一个）：生产者只 offer、不等待 Redis；满则丢弃并计数。 */
+    public static final int SSE_MIRROR_QUEUE_MAXSIZE = 256;
+    /** 镜像队列满丢弃告警的限频步长：第 1 次与之后每 N 次丢弃记一条 warning。 */
+    public static final int SSE_MIRROR_DROP_WARN_EVERY = 100;
 
     /**
      * 线程的 SSE 镜像频道名（ADR-012 Java 对等，对齐 Python {@code
@@ -56,21 +60,94 @@ public final class SseStreams {
     }
 
     /**
-     * 事件进本地队列（主链路，唯一事实源），并 best-effort 镜像到 Redis
-     * （对应 Python {@code _emit}）：镜像供跨实例订阅（观察端点）；Pub/Sub
-     * 是 at-most-once，发布失败只记日志——镜像丢了不影响本连接的对话流。
-     * {@code bus} 为 null（REDIS_ENABLED=false）时零发布（纯本地路径）。
+     * 单流的 SSE 镜像发布器（ADR-012）：无阻塞入队 + 单消费者保序发布。
+     *
+     * <p>每个流一个实例，持一条有界队列。{@link #submit} 只做
+     * {@code offer}（满则丢弃并计数，绝不阻塞主流）；{@link #start} 起的
+     * 消费者线程按 FIFO 顺序逐条 {@code publish}——单条失败只记 warning，
+     * 后续事件照常发送。
+     */
+    static final class SseMirror {
+        private final io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus;
+        private final String channel;
+        private final BlockingQueue<String> queue;
+        private final java.util.concurrent.atomic.AtomicLong dropped =
+                new java.util.concurrent.atomic.AtomicLong();
+        private volatile Thread consumer;
+
+        SseMirror(io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
+                  String channel) {
+            this(bus, channel, SSE_MIRROR_QUEUE_MAXSIZE);
+        }
+
+        SseMirror(io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
+                  String channel, int maxSize) {
+            this.bus = bus;
+            this.channel = channel;
+            this.queue = new ArrayBlockingQueue<>(Math.max(1, maxSize));
+        }
+
+        void start() {
+            if (consumer != null) {
+                return;
+            }
+            Thread thread = new Thread(this::run, "sse-mirror");
+            thread.setDaemon(true);
+            consumer = thread;
+            thread.start();
+        }
+
+        void submit(String payload) {
+            if (!queue.offer(payload)) {
+                long count = dropped.incrementAndGet();
+                if (count == 1 || count % SSE_MIRROR_DROP_WARN_EVERY == 0) {
+                    LOG.warn("sse: 镜像队列已满，已丢弃 {} 条镜像事件（at-most-once，不影响本地流）",
+                            count);
+                }
+            }
+        }
+
+        private void run() {
+            while (!Thread.currentThread().isInterrupted()) {
+                String payload;
+                try {
+                    payload = queue.take();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                try {
+                    bus.publish(channel, payload);
+                } catch (RuntimeException e) {
+                    LOG.warn("sse: 事件镜像发布失败（不影响本地流）", e);
+                }
+            }
+        }
+
+        void stop() {
+            Thread thread = consumer;
+            if (thread != null) {
+                thread.interrupt();
+            }
+        }
+
+        long dropped() {
+            return dropped.get();
+        }
+    }
+
+    /**
+     * 事件进本地队列（主链路，唯一事实源），并 best-effort 投递到镜像队列
+     * （对应 Python {@code _emit}）：镜像只在有界队列里 {@code offer}，由
+     * 每流的单消费者顺序 {@code publish}——主流绝不内联等待 Redis 往返。
+     * Pub/Sub 是 at-most-once：镜像入队或发布失败都不影响本连接的对话流。
+     * {@code mirror} 为 null（REDIS_ENABLED=false）时零发布（纯本地路径）。
      */
     static void putAndMirror(BlockingQueue<Object> queue, Object event, AtomicBoolean cancelled,
-                             io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
-                             String channel) {
+                             SseMirror mirror) {
         putUninterruptibly(queue, event, cancelled);
-        if (bus != null) {
-            try {
-                bus.publish(channel, Events.dataJson(event));
-            } catch (RuntimeException e) {
-                LOG.warn("sse: 事件镜像发布失败（不影响本地流）", e);
-            }
+        if (mirror != null) {
+            mirror.submit(Events.dataJson(event));
         }
     }
 
@@ -206,11 +283,14 @@ public final class SseStreams {
                                   java.util.Map<String, Object> extra, RunConfig config, String userThreadId,
                                   Runnable onComplete, Runnable onTerminate, SseEmitter emitter,
                                   io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus) {
-        String channel = bus == null ? null : sseChannel(userThreadId);
+        SseMirror mirror = bus == null ? null : new SseMirror(bus, sseChannel(userThreadId));
+        if (mirror != null) {
+            mirror.start();
+        }
         BlockingQueue<Object> queue = new ArrayBlockingQueue<>(SSE_QUEUE_MAXSIZE);
         AtomicBoolean cancelled = new AtomicBoolean(false);
         Thread producer = new Thread(() -> produce(queue, graph, messagesInput, extra, config,
-                userThreadId, onComplete, onTerminate, cancelled, bus, channel), "sse-producer");
+                userThreadId, onComplete, onTerminate, cancelled, mirror), "sse-producer");
         producer.setDaemon(true);
         Thread heartbeat = new Thread(() -> heartbeat(queue, cancelled), "sse-heartbeat");
         heartbeat.setDaemon(true);
@@ -219,6 +299,9 @@ public final class SseStreams {
             cancelled.set(true);
             producer.interrupt();
             heartbeat.interrupt();
+            if (mirror != null) {
+                mirror.stop();
+            }
         };
         emitter.onCompletion(shutdown);
         emitter.onTimeout(shutdown);
@@ -239,9 +322,7 @@ public final class SseStreams {
                                 java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
                                 java.util.Map<String, Object> extra, RunConfig config,
                                 String userThreadId, Runnable onComplete, Runnable onTerminate,
-                                AtomicBoolean cancelled,
-                                io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
-                                String channel) {
+                                AtomicBoolean cancelled, SseMirror mirror) {
         // 记忆作用域（M6e）：图节点与记忆工具在本线程运行，据此拿到
         // user/thread（工具线程经 MDC 转发继承）。
         MemoryScope.set(config.userId(), config.threadId());
@@ -265,7 +346,7 @@ public final class SseStreams {
                     if (event instanceof Events.SourcesEvent sources) {
                         sourceRegistry.addAll(sources.sources());
                     }
-                    putAndMirror(queue, event, cancelled, bus, channel);
+                    putAndMirror(queue, event, cancelled, mirror);
                 }
 
                 @Override
@@ -295,43 +376,43 @@ public final class SseStreams {
                 List<Events.Source> cited = Citations.resolve(
                         lastReplyText(outcome.state()), Citations.dedup(sourceRegistry));
                 if (!cited.isEmpty()) {
-                    putAndMirror(queue, new Events.SourcesEvent(cited), cancelled, bus, channel);
+                    putAndMirror(queue, new Events.SourcesEvent(cited), cancelled, mirror);
                 }
-                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, bus, channel);
+                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, mirror);
                 if (onComplete != null) {
                     // 独立任务：随后的哨兵与 finally 取消都不影响它跑完。
                     Background.spawn(onComplete, "memory-capture");
                 }
             } else if (termination == Events.RunTermination.CANCELLED) {
                 // 断连经 sink 取消传播：连接已死，仍补发标注（#9）——尽力入队。
-                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, bus, channel);
+                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, mirror);
             } else {
                 // 失败终态：ErrorEvent（既有形状不动）+ done 补 termination
                 // （#9）——前端不再从 error 文本反推结束原因。
                 LOG.error("sse: stream failed", outcome.error());
                 putAndMirror(queue, new Events.ErrorEvent(safeErrorText(outcome.error()),
-                        errorCodeOf(outcome.error())), cancelled, bus, channel);
-                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, bus, channel);
+                        errorCodeOf(outcome.error())), cancelled, mirror);
+                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, mirror);
             }
         } catch (java.util.concurrent.CancellationException e) {
             // 客户端断开（入队被打断）：补发取消标注（#9），入不进队列就放弃。
             Thread.interrupted(); // 同上：终态投递前清过期中断标志
-            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.CANCELLED), cancelled, bus, channel);
+            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.CANCELLED), cancelled, mirror);
         } catch (Exception exc) {
             // 图层之后的失败（引用解析/入队等）：归 INTERNAL_ERROR（#9）。
             LOG.error("sse: stream failed", exc);
             Thread.interrupted(); // 同上：终态投递前清过期中断标志
             putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
-                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, bus, channel);
-            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, bus, channel);
+                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, mirror);
+            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, mirror);
         } catch (Throwable exc) {
             // S2：工具/图抛 Error（如 sys.exit 语义）不得穿透杀死生产者线程
             // ——仍发 error + done 帧收口，消费者不会永久阻塞。
             LOG.error("sse: stream failed (fatal)", exc);
             Thread.interrupted();
             putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
-                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, bus, channel);
-            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, bus, channel);
+                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, mirror);
+            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, mirror);
         } finally {
             // 终态钩子（#79 并发闸门退出）最先执行：保证后续 put 抛异常时
             // 配对释放不丢（finally 里后续语句会被新异常跳过）。
@@ -452,6 +533,8 @@ public final class SseStreams {
             cancelled.set(true);
             shutdown.run();
             emitter.completeWithError(e);
+        } finally {
+            shutdown.run();
         }
     }
 

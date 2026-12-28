@@ -52,7 +52,8 @@ cp .env.example .env
   生产使用 `mysql`）、`CHECKPOINTER_MYSQL_*`、`MYSQL_*`、`MEMORY_MYSQL_*`。
 - **Redis**：`REDIS_ENABLED`（默认 `true`，启用即承诺——连不上拒绝启动）、
   `REDIS_URL`、`REDIS_PASSWORD`、`REDIS_KEY_PREFIX` 等。
-- **记忆**：`MEMORY_ENABLED`、`MEMORY_AUTH_SECRET`、`MEMORY_EMBEDDING_*` 等。
+- **记忆**：`MEMORY_ENABLED`、`MEMORY_AUTH_SECRET`、`MEMORY_EMBEDDING_*`（含
+  `MEMORY_EMBEDDING_CACHE_SIZE`，默认 2048，0 关闭）等。
 - **服务**：`AGENT_MODULES`、`CORS_ORIGINS`、`RATE_LIMIT_PER_MINUTE`、
   `AGENT_RUN_CONCURRENCY`、`AGENT_SSE_TIMEOUT_SECONDS` 等。
 - **工具**：`TOOLKIT_ENABLED`（`current_time/calculator/json_query/web_search`；

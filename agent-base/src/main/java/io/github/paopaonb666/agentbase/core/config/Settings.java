@@ -333,6 +333,8 @@ public final class Settings {
         public int embeddingDims = 1024;
         public int embeddingBatchSize = 16;
         public double embeddingTimeoutSeconds = 10.0;
+        /** 单条查询向量的缓存条数上限（perf B3）：命中即省一次远端往返；0 = 关闭。 */
+        public int embeddingCacheSize = 2048;
         public int recallTopK = 6;
         /** 召回最低分阈值（0..1）：低于该分数的候选不召回。 */
         public double recallMinScore = 0.5;
@@ -1552,6 +1554,11 @@ public final class Settings {
             double value = requireFloat("embedding_timeout_seconds", v.get("embedding_timeout_seconds"));
             if (!(value > 0)) throw new SettingsError("embedding_timeout_seconds must be > 0, got %s".formatted(value));
             t.embeddingTimeoutSeconds = value;
+        }
+        if (v.containsKey("embedding_cache_size")) {
+            int value = requireInt("embedding_cache_size", v.get("embedding_cache_size"));
+            if (value < 0) throw new SettingsError("MEMORY_EMBEDDING_CACHE_SIZE must be >= 0, got %d".formatted(value));
+            t.embeddingCacheSize = value;
         }
         if (v.containsKey("recall_top_k")) {
             int value = requireInt("recall_top_k", v.get("recall_top_k"));

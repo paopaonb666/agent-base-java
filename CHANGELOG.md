@@ -132,6 +132,26 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   - 质量基线：全量测试 1169 全绿（940 基座 + 229 记忆包）；JaCoCo 双 bundle 行覆盖门通过
     （`All coverage checks have been met.`）。
 
+- W2.1 API 响应提速（对齐 Python `68e771f` / `3582b38` / `32f05ad`）：
+  - B3 embedding 单条查询缓存：新增 `CachedEmbedding` 装饰器（LRU + TTL 1h，键
+    `model:sha256(text[:MAX_INPUT_CHARS])`，只缓存 `len(texts)==1`，失败不缓存，
+    并发同键 `CompletableFuture` 去重，返回副本，`dims`/`probe` 委托）；
+    `MEMORY_EMBEDDING_CACHE_SIZE` 默认 2048、0 关闭、负数报
+    `MEMORY_EMBEDDING_CACHE_SIZE must be >= 0`。
+  - B4 SSE 镜像异步有序：`SseStreams` 每流 `SseMirror` 有界队列（256）+ 单消费者
+    线程 FIFO `publish`，队列满丢弃计数与限频告警，主流 `putAndMirror` 只 offer
+    不等待 Redis，发布失败不中断，流结束 `shutdown` 停止镜像。
+  - B1 文档解析 offload：Java Spring MVC 阻塞线程模型下上传解析在 servlet 线程
+    执行，不阻塞 SSE/其他请求，无需异步化（登记差异）。
+- W2.2 MySQL 修复（对齐 Python `13c5048` / `df17899`）：
+  - `CoreStoreDdl` 三处 `TIMESTAMP(6)` 默认值补 `CURRENT_TIMESTAMP(6)`（避免
+    MySQL 1067）；`plan_snapshots.cursor` 在 DDL/DML/SELECT 全部反引号（避免
+    MySQL 8.0.3+ 1064）；`MySqlPools.jdbcUrl` 追加 `useAffectedRows=false` 显式
+    锁定 FOUND_ROWS 口径；`MysqlCoreStore.fromSqlTs` 对 `Timestamp` 走微秒转换，
+    `AbstractSqlCoreStore.toEpochSeconds` 改为微秒精度（对齐 Python `datetime.timestamp()`）。
+  - 新增静态锁 `CoreStoreDdlTest`；MySQL 基准记录未在 Java 侧单独跑（复用 Python
+    bench 场景，登记 N/A）。
+
 ### 显式未迁移（启动期专项报错，非静默缺席）
 
 - `python_repl` 工具（exec 级隔离语义未承诺）、DuckDuckGo 搜索引擎

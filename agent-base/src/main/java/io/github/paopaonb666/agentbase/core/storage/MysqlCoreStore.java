@@ -115,7 +115,9 @@ public final class MysqlCoreStore extends AbstractSqlCoreStore {
             return toEpochSeconds(dateTime);
         }
         if (value instanceof java.sql.Timestamp timestamp) {
-            return timestamp.getTime() / 1000.0;
+            // 与记忆包 MySQL 后端同口径：经 LocalDateTime 走微秒转换，
+            // 避免 Timestamp.getTime() 的毫秒截断（#301 同病）。
+            return toEpochSeconds(timestamp.toLocalDateTime());
         }
         try {
             return toEpochSeconds(LocalDateTime.parse(String.valueOf(value), FLEX_TS));

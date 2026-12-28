@@ -84,7 +84,7 @@ final class CoreStoreDdl {
               `module` VARCHAR(64) NOT NULL DEFAULT '',
               `title` LONGTEXT NOT NULL,
               `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-              `updated_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
               PRIMARY KEY (`thread_id`),
               KEY `idx_thread_index_user` (`user_id`, `module`, `updated_at`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
@@ -97,7 +97,7 @@ final class CoreStoreDdl {
               `tasks_json` LONGTEXT NOT NULL,
               `cursor` BIGINT NOT NULL DEFAULT 0,
               `replans` BIGINT NOT NULL DEFAULT 0,
-              `updated_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
               PRIMARY KEY (`thread_id`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
 
@@ -133,7 +133,7 @@ final class CoreStoreDdl {
             CREATE TABLE IF NOT EXISTS `tree_pointers` (
               `thread_id` VARCHAR(190) NOT NULL,
               `current_node_id` VARCHAR(32) NOT NULL,
-              `updated_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
               PRIMARY KEY (`thread_id`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
 

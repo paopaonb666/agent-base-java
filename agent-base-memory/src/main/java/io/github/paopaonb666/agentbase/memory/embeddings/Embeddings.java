@@ -316,13 +316,18 @@ public final class Embeddings {
             LOG.info("memory: 未配置 MEMORY_EMBEDDING_API_KEY，检索走关键词降级");
             return new NullEmbedding();
         }
-        return new OpenAiCompatibleEmbedding(
+        EmbeddingClient client = new OpenAiCompatibleEmbedding(
                 settings.memory.embeddingBaseUrl,
                 apiKey,
                 settings.memory.embeddingModel,
                 settings.memory.embeddingDims,
                 settings.memory.embeddingBatchSize,
                 settings.memory.embeddingTimeoutSeconds);
+        int cacheSize = settings.memory.embeddingCacheSize;
+        if (cacheSize <= 0) {
+            return client;
+        }
+        return new CachedEmbedding(client, settings.memory.embeddingModel, cacheSize);
     }
 
     // ── 底层工具 ─────────────────────────────────────────────────────

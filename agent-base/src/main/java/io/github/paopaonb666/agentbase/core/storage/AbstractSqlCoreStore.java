@@ -123,9 +123,10 @@ abstract class AbstractSqlCoreStore implements CoreStore {
         return LocalDateTime.ofInstant(Instant.ofEpochSecond(whole, nanos), ZoneId.systemDefault());
     }
 
-    /** LocalDateTime → epoch 秒（对应 Python datetime.timestamp()）。 */
+    /** LocalDateTime → epoch 秒（对应 Python datetime.timestamp()，微秒精度）。 */
     static double toEpochSeconds(LocalDateTime dateTime) {
-        return dateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() / 1000.0;
+        Instant instant = dateTime.atZone(ZoneId.systemDefault()).toInstant();
+        return instant.getEpochSecond() + instant.getNano() / 1_000_000_000.0;
     }
 
     /** 当前时刻的 epoch 秒（对应 Python time.time()）。 */
@@ -282,19 +283,24 @@ abstract class AbstractSqlCoreStore implements CoreStore {
 
     // ── 计划快照（plan_snapshots；M10 跨轮延续） ────────────────────
 
+    /** plan_snapshots 写入列清单：{@code cursor} 是 MySQL 8.0.3+ 保留字，必须反引号。 */
+    static final List<String> PLAN_SAVE_COLUMNS = List.of(
+            "thread_id", "module", "tasks_json", "`cursor`", "replans", "updated_at");
+
+    /** plan_snapshots 读取 SQL：{@code cursor} 反引号与 DDL/DML 保持一致。 */
+    static final String PLAN_SELECT_SQL =
+            "SELECT module, tasks_json, `cursor`, replans FROM plan_snapshots WHERE thread_id = ?";
+
     @Override
     public void savePlan(String threadId, String module, List<Map<String, Object>> tasks,
                          int cursor, int replans) {
-        execute(replaceInto("plan_snapshots",
-                        "thread_id", "module", "tasks_json", "cursor", "replans", "updated_at"),
+        execute(replaceInto("plan_snapshots", PLAN_SAVE_COLUMNS.toArray(String[]::new)),
                 threadId, module, writeTasksJson(tasks), cursor, replans, toSqlTs(epochNow()));
     }
 
     @Override
     public Map<String, Object> getPlan(String threadId) {
-        List<Object[]> rows = fetchAll(
-                "SELECT module, tasks_json, cursor, replans FROM plan_snapshots WHERE thread_id = ?",
-                threadId);
+        List<Object[]> rows = fetchAll(PLAN_SELECT_SQL, threadId);
         if (rows.isEmpty()) {
             return null;
         }
