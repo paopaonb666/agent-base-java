@@ -23,6 +23,11 @@ jobs:
         # 应能 `java -jar` 直接起服务——`--server.port=18080` 由 Spring 作为程序参数
         # 吸收（换端口防撞默认 8000）；断言 /health 200 与 GET /v1/memory 非 404
         # （记忆包已装配）；不依赖任何启动日志行。后台进程必须显式收尾。
+        # 冒烟环境：内存 checkpointer + 关闭 Redis + 占位 LLM key（不连外部依赖）。
+        env:
+          LLM_API_KEY: test
+          CHECKPOINTER_BACKEND: memory
+          REDIS_ENABLED: "false"
         run: |
           bash -c '
             JAR=$(ls agent-base-memory/target/agent-base-memory-*-exec.jar | head -1)
@@ -73,19 +78,16 @@ jobs:
           key: dependency-check-nvd-${{ runner.os }}
       - name: OWASP dependency-check
         env:
-          # 可选 secret：未配置时为空串，下方按需省略 -DnvdApiKey
-          #（匿名访问 NVD 限流更严、跑得慢，但不失败）。
+          # 可选 secret：dependency-check 13.0.0 在无 key 时会把空串当非法
+          # API Key 直接失败（上游 issue #8715）；未配置 secret 时本 job 以
+          # notice 跳过，配置 NVD_API_KEY 后自动启用真实审计门。
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
         run: |
-          OPTS=""
-          if [ -n "$NVD_API_KEY" ]; then
-            OPTS="-DnvdApiKey=$NVD_API_KEY"
-          else
-            # 空串会被 open-vulnerability-clients 当成非法 API Key（length 0）；
-            # 未配置 secret 时显式移除，走匿名访问。
-            unset NVD_API_KEY
+          if [ -z "$NVD_API_KEY" ]; then
+            echo "::notice::NVD_API_KEY secret 未配置，跳过 OWASP dependency-check（dependency-check 13.0.0 无 key 会失败）"
+            exit 0
           fi
-          mvn -B -Powasp org.owasp:dependency-check-maven:check $OPTS
+          mvn -B -Powasp org.owasp:dependency-check-maven:check -DnvdApiKey="$NVD_API_KEY"
 
   docker:
     # Verify the container image still builds on every push/PR.

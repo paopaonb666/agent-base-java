@@ -36,7 +36,10 @@ docker compose config --quiet        # 容器/compose 改动时（先 cp .env.ex
   预算修剪、文档切块、线程命名空间、图执行、服务器路由契约等；
 - JaCoCo 行覆盖门在 `pom.xml` 的 `check-coverage` execution 中配置；
 - CI（`.github/workflows/ci.yml`）包含 `java`（`mvn verify` + memory exec jar
-  冒烟）、`java-dependency-check`、`docker` 三个 job。
+  冒烟）、`java-dependency-check`、`docker` 三个 job；
+- `java-dependency-check` 需要仓库 secret `NVD_API_KEY`（dependency-check
+  13.0.0 无 key 会因空串 API Key 失败，上游 issue #8715）；未配置时该 job
+  以 notice 跳过，配置后自动启用真实审计门。
 
 ## 契约优先
 
