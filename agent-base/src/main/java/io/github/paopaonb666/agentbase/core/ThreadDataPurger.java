@@ -23,8 +23,17 @@ public final class ThreadDataPurger {
 
     private ThreadDataPurger() {}
 
-    /** 删除线程全部数据；返回收集到的树节点 id（供审计/测试）。 */
+    /** 删除线程全部数据（默认保留跨会话记忆）；返回收集到的树节点 id（供审计/测试）。 */
     public static List<String> purge(AgentRuntime runtime, String fullThreadId) {
+        return purge(runtime, fullThreadId, false);
+    }
+
+    /**
+     * 删除线程全部数据；{@code purgeMemories=true} 时连跨会话记忆一起删
+     * （Java 侧扩展 #172：DELETE 端点 {@code purge_memories} 参数）。
+     */
+    public static List<String> purge(AgentRuntime runtime, String fullThreadId,
+                                     boolean purgeMemories) {
         if (runtime.checkpointer() == null) {
             throw new IllegalStateException(
                     "checkpointer 未装配，无法删除线程数据：" + fullThreadId);
@@ -40,15 +49,18 @@ public final class ThreadDataPurger {
             }
             var threadIndex = runtime.threadIndex();
             if (threadIndex != null) {
-                for (MessageNodeRecord node : threadIndex.listNodes(fullThreadId, false)) {
-                    treeNodeIds.add(node.nodeId());
+                List<MessageNodeRecord> nodes = threadIndex.listNodes(fullThreadId, false);
+                if (nodes != null) {
+                    for (MessageNodeRecord node : nodes) {
+                        treeNodeIds.add(node.nodeId());
+                    }
                 }
                 threadIndex.deleteNodesForThread(fullThreadId);
                 threadIndex.deletePlan(fullThreadId);
             }
             var memory = runtime.memory();
             if (memory != null) {
-                memory.purgeThread(fullThreadId);
+                memory.purgeThread(fullThreadId, purgeMemories);
             }
             if (threadIndex != null) {
                 threadIndex.deleteThreadIndex(fullThreadId);

@@ -24,6 +24,7 @@ import dev.langchain4j.data.message.UserMessage;
 
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.TaskRouting;
+import io.github.paopaonb666.agentbase.core.ThreadDataPurger;
 import io.github.paopaonb666.agentbase.core.ThreadId;
 import io.github.paopaonb666.agentbase.core.text.CharMetrics;
 import io.github.paopaonb666.agentbase.core.context.ContextEngine;
@@ -1785,28 +1786,12 @@ public class AgentsRoutes {
             return Map.of("deleted", false, "reason", "checkpointer unconfigured");
         }
         String fullThreadId = new ThreadId(module, threadId).toString();
-        runtime.checkpointer().deleteThread(fullThreadId);
-        // supervisor 派生键快照级联（审查 P2-12）：子线程快照落在
-        // <父线程>@<module> 命名空间——删父线程不级联会留存储孤儿，
-        // 同 id 重建线程时 runHandoff 的先删后跑会自愈，期间是存储垃圾。
-        // 逐模块枚举派生键删除（有界：AGENT_MODULES 清单大小）。
-        for (String moduleName : runtime.modules().keySet()) {
-            runtime.checkpointer().deleteThread(fullThreadId + "@" + moduleName);
-        }
-        if (runtime.fileStore() != null) {
-            runtime.fileStore().deleteForThread(fullThreadId);
-        }
-        if (runtime.threadIndex() != null) {
-            // 索引行随线程消亡；计划快照同属线程作用域数据面（M10）。
-            runtime.threadIndex().deleteThreadIndex(fullThreadId);
-            runtime.threadIndex().deletePlan(fullThreadId);
-        }
-        var memory = runtime.memory();
-        if (memory != null) {
-            // 记忆级联（M6）：清摘要与知识库分块；跨会话记忆刻意保留
-            // （#172 隐私语义：删线程默认保留长期记忆）——purgeMemories=true
-            // 才按 source_thread_id 连 memories 一起删。
-            memory.purgeThread(fullThreadId, purgeMemories);
+        try {
+            // 与保留期清理共用唯一收口（core.ThreadDataPurger）：树锁内级联、
+            // 索引行最后删；purgeMemories 为 Java 侧扩展（#172 默认保留长期记忆）。
+            ThreadDataPurger.purge(runtime, fullThreadId, purgeMemories);
+        } catch (TreeService.TreeBusyError e) {
+            throw new HttpError(503, ErrorCode.THREAD_BUSY, e.getMessage());
         }
         return Map.of("deleted", true);
     }

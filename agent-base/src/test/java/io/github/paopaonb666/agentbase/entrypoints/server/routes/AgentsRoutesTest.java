@@ -986,8 +986,9 @@ class AgentsRoutesTest {
 
     @Test
     void deleteThreadCascadeRunsInDocumentedOrder() throws Exception {
-        // 级联顺序（#213 基线）：checkpointer → fileStore →
-        // threadIndex(deleteThreadIndex + deletePlan) → memory.purgeThread。
+        // 级联顺序（W2.4 收口到 ThreadDataPurger）：checkpointer → fileStore →
+        // threadIndex(listNodes + deleteNodesForThread + deletePlan) →
+        // memory.purgeThread → 索引行最后删。
         List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>(); // 后台树回写钩子线程并发 add（普通 ArrayList 会 CME——树工作 43e5c70 后的时序竞态）
         Object index = Proxy.newProxyInstance(
                 io.github.paopaonb666.agentbase.core.storage.CoreStore.class.getClassLoader(),
@@ -1019,9 +1020,11 @@ class AgentsRoutesTest {
                 "cp:deleteThread",
                 "cp:deleteThread",
                 "files:deleteForThread",
-                "index:deleteThreadIndex",
+                "index:listNodes",
+                "index:deleteNodesForThread",
                 "index:deletePlan",
-                "memory:purgeThread"), calls);
+                "memory:purgeThread",
+                "index:deleteThreadIndex"), calls);
     }
 
     /** 记忆端口桩：purgeThread 记录两参重载的 purgeMemories 实参（keep/purge）。 */
@@ -1077,9 +1080,11 @@ class AgentsRoutesTest {
                 "cp:deleteThread",
                 "cp:deleteThread",
                 "files:deleteForThread",
-                "index:deleteThreadIndex",
+                "index:listNodes",
+                "index:deleteNodesForThread",
                 "index:deletePlan",
-                "memory:purgeThread(keep)"), calls);
+                "memory:purgeThread(keep)",
+                "index:deleteThreadIndex"), calls);
 
         // purge_memories=true / "1"：透传 true，级联顺序不变。
         for (String raw : new String[]{"true", "1"}) {
@@ -1090,15 +1095,18 @@ class AgentsRoutesTest {
                     "cp:deleteThread",
                     "cp:deleteThread",
                     "files:deleteForThread",
-                    "index:deleteThreadIndex",
+                    "index:listNodes",
+                    "index:deleteNodesForThread",
                     "index:deletePlan",
-                    "memory:purgeThread(purge)"), calls, "purge_memories=" + raw);
+                    "memory:purgeThread(purge)",
+                    "index:deleteThreadIndex"), calls, "purge_memories=" + raw);
         }
 
-        // 其余值不误触发（仍是保留语义）。
+        // 其余值不误触发（仍是保留语义）；索引行仍是最后一步。
         calls.clear();
         routes.deleteThread("chat", "t1", "u1", null, null, null, "yes");
-        assertEquals("memory:purgeThread(keep)", calls.get(calls.size() - 1));
+        assertTrue(calls.contains("memory:purgeThread(keep)"), calls.toString());
+        assertEquals("index:deleteThreadIndex", calls.get(calls.size() - 1));
     }
 
     @Test

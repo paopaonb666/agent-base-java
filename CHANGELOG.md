@@ -169,6 +169,18 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   - 测试层改用 H2 MySQL 兼容模式（test scope）覆盖 `AbstractSql*` SQL 层，替代
     已删除的 SQLite 测试；生产运行时仍只用 MySQL。
 
+- W2.4 保留期收口（对齐 Python `46acd3d` / `f82b3d4` / `2211721` / `cad74a7`）：
+  - `ThreadDataPurger` 成为 DELETE 端点与 `thread_retention` 的唯一收口：
+    `AgentsRoutes.deleteThread` 改为调用 `ThreadDataPurger.purge(runtime,
+    fullThreadId, purgeMemories)`，树锁争用 `TreeBusyError` 转 503
+    `thread_busy`；树锁内级联 checkpointer（含 supervisor 派生键）、附件、
+    树节点/指针、计划快照、记忆级联，索引行最后删；`purgeMemories` 保留
+    Java 侧 #172 扩展（默认保留跨会话记忆，`purge_memories=true|1` 才连
+    memories 一起删）。
+  - `thread_retention` / `audit_retention` 的配置默认值、Redis 全局锁、复核
+    活跃、单条失败隔离、树锁跳过、`listIdleThreads`、`deleteOlderThan`、
+    `purgeAudit` 已在 W1.5 落地；本波收口 DELETE 端点并更新级联顺序测试。
+
 ### 显式未迁移（启动期专项报错，非静默缺席）
 
 - `python_repl` 工具（exec 级隔离语义未承诺）、DuckDuckGo 搜索引擎

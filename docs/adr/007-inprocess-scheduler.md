@@ -50,8 +50,8 @@ Python 侧在 0.3.x 落地了进程内事件触发器（ADR-007）与保留期�
 - 调度循环用 daemon 线程 + `Thread.sleep`（Python asyncio task）；`stop()`
   中断并 join 1s，长任务可能不立即退出。
 - `ThreadDataPurger` 额外删除 supervisor 派生键 `<thread>@<module>`（对齐
-  Java `deleteThread` P2-12；Python `purge_thread_data` 不删派生键），且暂未
-  接入 `AgentsRoutes.deleteThread`（既有测试锁定旧级联顺序，W2.4 统一）。
+  Java `deleteThread` P2-12；Python `purge_thread_data` 不删派生键）；已接入
+  `AgentsRoutes.deleteThread`（W2.4 统一，`purge_memories` 为 Java 侧扩展）。
 - `ToolCallRecorder` 仅 memory/mysql（sqlite 后端随 ADR-016 移除），
   `deleteOlderThan` 按 `created_at` 比较且 insert 显式写入 `created_at`。
 - `Scheduler.trigger` 经 cached thread pool 而非 Python `spawn_background`
