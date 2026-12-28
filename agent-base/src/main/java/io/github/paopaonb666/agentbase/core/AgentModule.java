@@ -228,6 +228,15 @@ public interface AgentModule {
             return null;
         }
 
+        /**
+         * 删除早于 {@code cutoffEpochSeconds} 的记忆审计与版本史，返回
+         * {@code {memory_ops, memory_versions}} 计数（WP2 条目 19 保留期清理）。
+         * 默认空计数（未实现/无审计存储）。
+         */
+        default Map<String, Object> purgeAudit(double cutoffEpochSeconds) {
+            return Map.of("memory_ops", 0, "memory_versions", 0);
+        }
+
         /** 健康探针：store 可读 + embedding 探活；返回 ok/degraded。 */
         String healthProbe();
     }

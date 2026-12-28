@@ -440,6 +440,15 @@ public final class InMemoryMemoryStore implements MemoryStore {
     }
 
     @Override
+    public int deleteOldOps(double cutoffEpochSeconds) {
+        synchronized (lock) {
+            int before = ops.size();
+            ops.removeIf(entry -> entry.op().createdAt() < cutoffEpochSeconds);
+            return before - ops.size();
+        }
+    }
+
+    @Override
     public void recordVersion(Models.MemoryVersion version) {
         synchronized (lock) {
             versions.add(new VersionEntry(version, ++opCounter));
@@ -462,6 +471,15 @@ public final class InMemoryMemoryStore implements MemoryStore {
                 out.add(pairs.get(i).version());
             }
             return out;
+        }
+    }
+
+    @Override
+    public int deleteOldVersions(double cutoffEpochSeconds) {
+        synchronized (lock) {
+            int before = versions.size();
+            versions.removeIf(entry -> entry.version().createdAt() < cutoffEpochSeconds);
+            return before - versions.size();
         }
     }
 

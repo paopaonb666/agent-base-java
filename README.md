@@ -176,5 +176,6 @@ python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8000
 
 - [`docs/java-differences.md`](docs/java-differences.md)：Java ↔ Python 差异登记簿
 - [`docs/adr/004-java-mini-graph-engine.md`](docs/adr/004-java-mini-graph-engine.md)：Java 侧迷你图运行时决策
+- [`docs/adr/007-inprocess-scheduler.md`](docs/adr/007-inprocess-scheduler.md)：进程内事件触发器与保留期清理（W1.5）
 - [`docs/deployment.md`](docs/deployment.md)：部署与配置说明
 - [`CHANGELOG.md`](CHANGELOG.md)：版本变更记录

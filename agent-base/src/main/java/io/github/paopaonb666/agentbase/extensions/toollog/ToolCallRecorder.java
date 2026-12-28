@@ -27,6 +27,14 @@ public interface ToolCallRecorder {
         return listForThread(threadId, limit);
     }
 
+    /**
+     * 删除早于 {@code cutoffEpochSeconds}（epoch 秒）的审计记录，返回删除
+     * 行数（WP2 条目 19 保留期清理）。默认 0 = 后端不支持（调用方按跳过处理）。
+     */
+    default long deleteOlderThan(double cutoffEpochSeconds) {
+        return 0;
+    }
+
     /** 释放后台资源（写线程/连接）；默认无操作。 */
     default void close() {}
 }

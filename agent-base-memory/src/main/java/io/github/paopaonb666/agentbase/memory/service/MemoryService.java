@@ -804,6 +804,16 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     }
 
     @Override
+    public Map<String, Object> purgeAudit(double cutoffEpochSeconds) {
+        int ops = store.deleteOldOps(cutoffEpochSeconds);
+        int versions = store.deleteOldVersions(cutoffEpochSeconds);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("memory_ops", ops);
+        out.put("memory_versions", versions);
+        return out;
+    }
+
+    @Override
     public String healthProbe() {
         try {
             store.listOps(null, 1);

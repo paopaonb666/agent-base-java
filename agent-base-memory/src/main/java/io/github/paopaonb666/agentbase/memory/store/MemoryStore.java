@@ -114,6 +114,14 @@ public interface MemoryStore extends AutoCloseable {
     List<Models.MemoryOp> listOps(String userId, int limit);
 
     /**
+     * 删除 created_at 早于 {@code cutoffEpochSeconds} 的操作审计，返回删除
+     * 行数（WP2 条目 19 保留期清理）。默认 0 = 后端不支持。
+     */
+    default int deleteOldOps(double cutoffEpochSeconds) {
+        return 0;
+    }
+
+    /**
      * #160/#176：审计列表的过滤 + 游标下推变体，参数均可选（null = 不过滤）：
      * {@code threadId} 非空按 thread_id 精确匹配；{@code sinceEpochSeconds}
      * 为 epoch 秒、含边界（created_at &gt;= since，口径与列写入一致——
@@ -135,6 +143,14 @@ public interface MemoryStore extends AutoCloseable {
     List<Models.MemoryVersion> listVersions(String memoryId, int limit);
 
     Models.MemoryVersion getVersion(String versionId);
+
+    /**
+     * 删除 created_at 早于 {@code cutoffEpochSeconds} 的版本史，返回删除
+     * 行数（WP2 条目 19 保留期清理）。默认 0 = 后端不支持。
+     */
+    default int deleteOldVersions(double cutoffEpochSeconds) {
+        return 0;
+    }
 
     // ── 线程级联清理 ──────────────────────────────────────────────────
 

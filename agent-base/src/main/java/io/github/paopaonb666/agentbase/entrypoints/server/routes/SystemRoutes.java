@@ -57,11 +57,21 @@ public class SystemRoutes {
     private final AgentRuntime runtime;
     /** 审查 F-05：诊断导出面接统一鉴权入口（与其他端点同款身份解析）。 */
     private final io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth;
+    /** 事件触发器（ADR-007）：未启用时 holder 为 null 或 scheduler 为 null。 */
+    private final io.github.paopaonb666.agentbase.extensions.scheduler.SchedulerHolder schedulerHolder;
 
     public SystemRoutes(AgentRuntime runtime,
                         io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth) {
+        this(runtime, auth, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public SystemRoutes(AgentRuntime runtime,
+                        io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth,
+                        io.github.paopaonb666.agentbase.extensions.scheduler.SchedulerHolder schedulerHolder) {
         this.runtime = runtime;
         this.auth = auth;
+        this.schedulerHolder = schedulerHolder;
     }
 
     /**
@@ -251,6 +261,11 @@ public class SystemRoutes {
                         .collect(java.util.stream.Collectors.joining(","));
                 components.put("mcp", "down:" + down);
             }
+        }
+        // 事件触发器（ADR-007）：启用时出现；任务连续失败 → degraded。
+        var scheduler = schedulerHolder == null ? null : schedulerHolder.scheduler();
+        if (scheduler != null) {
+            components.put("scheduler", scheduler.health());
         }
         // 池水位（#81）：有界池家族的运行计数——工具池（在飞/排队/泄漏累计）、
         // Background 队列。观测数值段，不参与 ok/degraded 判定（与 snapshot

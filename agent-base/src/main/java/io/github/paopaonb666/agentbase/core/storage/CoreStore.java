@@ -38,6 +38,16 @@ public interface CoreStore extends AutoCloseable {
     void deleteThreadIndex(String threadId);
 
     /**
+     * 列出最后活跃时间早于 {@code olderThan}（epoch 秒）的线程 id，
+     * 按 updated_at 升序（最久未活跃优先），最多 {@code limit} 条——
+     * 保留期清理（perf B2）的候选枚举。内存后端返回空表（进程内数据
+     * 随进程消亡，无需清理）。
+     */
+    default List<String> listIdleThreads(double olderThan, int limit) {
+        return List.of();
+    }
+
+    /**
      * 原子认领（对应 Python {@code claim_thread_index}）：缺席则按
      * {@code entry} 插入；在席且属主一致则仅刷新 {@code updatedAt}
      * （标题保持首条语义）；在席但属主不一致则**不改动**。返回权威行

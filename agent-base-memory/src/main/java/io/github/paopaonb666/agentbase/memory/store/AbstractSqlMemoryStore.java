@@ -847,6 +847,11 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         return out;
     }
 
+    @Override
+    public int deleteOldOps(double cutoffEpochSeconds) {
+        return execute("DELETE FROM memory_ops WHERE created_at < ?", toSqlTs(cutoffEpochSeconds));
+    }
+
     // ── 版本史：memory_versions ──────────────────────────────────────
 
     @Override
@@ -875,6 +880,12 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
             out.add(versionFromRow(row));
         }
         return out;
+    }
+
+    @Override
+    public int deleteOldVersions(double cutoffEpochSeconds) {
+        return execute("DELETE FROM memory_versions WHERE created_at < ?",
+                toSqlTs(cutoffEpochSeconds));
     }
 
     @Override

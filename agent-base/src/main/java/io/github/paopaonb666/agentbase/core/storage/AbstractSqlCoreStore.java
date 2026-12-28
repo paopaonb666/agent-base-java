@@ -267,6 +267,19 @@ abstract class AbstractSqlCoreStore implements CoreStore {
         execute("DELETE FROM thread_index WHERE thread_id = ?", threadId);
     }
 
+    @Override
+    public List<String> listIdleThreads(double olderThan, int limit) {
+        List<Object[]> rows = fetchAll(
+                "SELECT thread_id FROM thread_index WHERE updated_at < ?"
+                        + " ORDER BY updated_at ASC, thread_id ASC LIMIT ?",
+                toSqlTs(olderThan), Math.max(1, limit));
+        List<String> out = new ArrayList<>(rows.size());
+        for (Object[] row : rows) {
+            out.add(String.valueOf(row[0]));
+        }
+        return out;
+    }
+
     // ── 计划快照（plan_snapshots；M10 跨轮延续） ────────────────────
 
     @Override

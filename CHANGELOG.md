@@ -56,7 +56,7 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   `mode=chat` 显式绕过，miner 缺席静默降级；regenerate 空 message 回溯树上
   human 原文路由（账本 C5/C6），附件 id 去重（C8）且 regenerate 忽略新附件（C9）；
   invoke 空消息由 422 改为 400「消息不能为空」（对齐 Python，regenerate 放行）。
-  同步新增 `SCHEDULER_*` / `RETENTION_*` 配置节（调度器实现见后续 W1.5 条目）。
+  同步新增 `SCHEDULER_*` / `RETENTION_*` 配置节（调度器实现见 W1.5 条目）。
 - W1.3 token 效率目录（对齐 Python `1c027d0` / `615df7b` / `c5e3a82` / `266ea41` /
   `7adc9ca` / `bf89d5f` / `7c566ad`）：
   - 上下文引擎：`buildModelInput` 修剪边界轮对齐（#18）+ 工具边界向后扩界纳入配对
@@ -106,6 +106,31 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   - N/A 登记：X3/X8/X10/P02（Java 无 tool_routing / verification / ToolResilience）、
     R2-10（无 python_repl）、W7（Java rerank 为本地 embedding 短名单）、R2-07（无 pydantic
     ValidationError，由 SettingsError/ThreadIdError exit 2 覆盖）。
+- W1.5 事件触发器与保留期清理（对齐 Python ADR-007 / perf B2 / WP2 条目 19）：
+  - 调度器：新增 `extensions/scheduler/`（`Scheduler` / `SchedulerJob` / `SchedulerError` /
+    `JobRunners` / `SchedulerJobs` / `SchedulerHolder`）；`SCHEDULER_ENABLED` +
+    `SCHEDULER_JOBS_JSON` 声明解析（`every_seconds` / `daily_at`，非法声明启动快速失败）；
+    每任务独立 daemon 线程循环 + 连续失败指数退避（30s 起、封顶 1h）+ per-job
+    `ReentrantLock` 互斥 + `trigger` 异步执行；`/health` 新增 `scheduler` 组件（未启用缺席，
+    未运行或连续失败为 degraded）；`POST /v1/triggers/{job_name}`（鉴权先行、job 名
+    `^[a-z][a-z0-9_]*$` 且 ≤64 → 422、调度器未启用 503、未知名 404、成功
+    `{"triggered","status":"scheduled"}`）；`ServerConfiguration` 装配并启停调度器。
+  - 内置任务：`noop`、`memory_nightly_capture`（thread_index 枚举 + checkpointer 快照 +
+    `captureTurn(force=true)`，单线程失败隔离）、`miner_batch`（miner 模块缺席让位、
+    完成态跳过、单目标失败隔离、目标哈希派生线程 id）、`thread_retention`（两道闸
+    `RETENTION_ENABLED` / `RETENTION_DRY_RUN`、批量最久未活跃优先、删除前复核、树锁争用
+    跳过、单条失败保留索引行）、`audit_retention`（`RETENTION_AUDIT_ENABLED` /
+    `RETENTION_AUDIT_DAYS`，工具审计与记忆审计独立失败）；Redis 全局锁
+    `lock:nightly_capture` / `lock:miner_batch` / `lock:thread_retention` /
+    `lock:audit_retention`（抢不到让位，持锁期间 TTL/3 心跳续租）。
+  - 存储与收口：新增 `core/ThreadDataPurger`（树写锁内删除 checkpointer 含 supervisor
+    派生键、附件、树节点/指针、计划快照、记忆级联，索引行最后删）；`CoreStore.listIdleThreads`
+    （SQL 按 `updated_at` 升序 + limit，内存后端空表）；`ToolCallRecord.createdAtMillis` +
+    `ToolCallRecorder.deleteOlderThan`（memory 按创建时刻、sqlite 独立连接按 UTC
+    `created_at`、mysql 短连接）；`MemoryStore.deleteOldOps` / `deleteOldVersions` 与
+    `MemoryService.purgeAudit`。
+  - 质量基线：全量测试 1169 全绿（940 基座 + 229 记忆包）；JaCoCo 双 bundle 行覆盖门通过
+    （`All coverage checks have been met.`）。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）
 

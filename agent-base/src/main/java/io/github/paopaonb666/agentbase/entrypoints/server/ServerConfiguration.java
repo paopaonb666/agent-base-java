@@ -47,6 +47,22 @@ public class ServerConfiguration {
         return AgentRuntime.create(settings);
     }
 
+    /**
+     * 事件触发器（ADR-007）：SCHEDULER_ENABLED=true 且有任务声明时装配并启动；
+     * 未启用/无声明返回空 holder（/v1/triggers 503，/health 无 scheduler 组件）。
+     * 声明非法（SchedulerError）启动快速失败；关闭时 stop 中断循环。
+     */
+    @Bean(destroyMethod = "stop")
+    public io.github.paopaonb666.agentbase.extensions.scheduler.SchedulerHolder schedulerHolder(
+            Settings settings, AgentRuntime runtime) {
+        io.github.paopaonb666.agentbase.extensions.scheduler.Scheduler scheduler =
+                io.github.paopaonb666.agentbase.extensions.scheduler.Scheduler.build(settings, runtime);
+        if (scheduler != null) {
+            scheduler.start();
+        }
+        return new io.github.paopaonb666.agentbase.extensions.scheduler.SchedulerHolder(scheduler);
+    }
+
     @Bean
     public AuthBackends.AuthBackend authBackend(Settings settings, AgentRuntime runtime) {
         // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）；
