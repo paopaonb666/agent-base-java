@@ -11,6 +11,7 @@ import java.util.UUID;
 
 import io.github.paopaonb666.agentbase.Version;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
+import io.github.paopaonb666.agentbase.core.ThreadId;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.graph.CompiledGraph;
 import io.github.paopaonb666.agentbase.core.graph.GraphState;
@@ -59,6 +60,15 @@ public final class CliMain {
             // 参数解析错误对应 argparse 的 exit 2（缺值/非法形态），不裸抛。
             System.err.println("error: " + e.getMessage());
             return 2;
+        }
+        if (threadId != null) {
+            try {
+                // R2-06：--thread-id 含分隔符会造出 HTTP 不可达线程——启动前校验。
+                new ThreadId(module, threadId);
+            } catch (ThreadId.ThreadIdError e) {
+                System.err.println("error: " + e.getMessage());
+                return 2;
+            }
         }
         for (int i = 0; i < argv.length; i++) {
             switch (argv[i]) {

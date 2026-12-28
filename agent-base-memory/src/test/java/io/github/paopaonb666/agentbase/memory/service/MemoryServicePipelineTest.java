@@ -646,4 +646,43 @@ class MemoryServicePipelineTest {
                 (done, total) -> silent.add(done + "/" + total));
         assertEquals(chunks, silent.size(), "回调形态同序");
     }
+
+    // ── W1.4 缺陷猎捕回归（W2/W8） ───────────────────────────────────────
+
+    private static EmbeddingClient brokenEmbedder() {
+        return new EmbeddingClient() {
+            @Override public Integer dims() { return 4; }
+            @Override public List<List<Float>> embed(List<String> texts) { return null; }
+            @Override public boolean probe() { return false; }
+        };
+    }
+
+    @Test
+    void runtimeBrokenEmbedderRelaxesMinScore() {
+        // W2：embed 返回 null（端点故障）时按降级路径放宽门槛，相关记忆不被拒杀。
+        InMemoryMemoryStore store = new InMemoryMemoryStore();
+        double now = Models.now();
+        store.upsertMemory(new Models.MemoryRecord("m1", "alice", "chat", "semantic",
+                "用户喜欢喝茶", List.of(), null, null, 0.0, "active", "", List.of(),
+                now, now, null, 0));
+        MemoryService broken = new MemoryService(store, brokenEmbedder(), settings(), null, null);
+        List<Retrieval.ScoredMemory> hits = broken.searchScored(
+                "alice", "chat", "用户喜欢喝茶", 5);
+        assertEquals(1, hits.size(), "运行时故障 embedder 的相关记忆被全额门槛拒杀");
+        assertEquals("m1", hits.get(0).record().memoryId());
+    }
+
+    @Test
+    void reingestWithBrokenEmbedderPreservesOldChunks() {
+        // W8：重摄取 embed 失败中止并保留旧分块，不静默落无向量分块。
+        InMemoryMemoryStore store = new InMemoryMemoryStore();
+        store.putChunks(List.of(new Models.DocChunk("c-old", "f1", "t", "alice", "chat",
+                0, "旧分块正文")));
+        MemoryService broken = new MemoryService(store, brokenEmbedder(), settings(), null, null);
+        assertEquals(0, broken.ingestDocument("f1", "alice", "chat", "新正文内容", "t"));
+        assertEquals(1, store.countChunksForFile("f1"), "旧分块必须保留");
+        assertEquals("旧分块正文", store.listChunks("alice", "chat", "f1", 10).get(0).text());
+        assertTrue(store.listOps("alice", 50).stream().anyMatch(op ->
+                "ingest".equals(op.op()) && "error".equals(op.status())), "应记 error 审计");
+    }
 }

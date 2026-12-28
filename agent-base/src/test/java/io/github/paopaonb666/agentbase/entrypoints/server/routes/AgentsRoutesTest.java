@@ -605,7 +605,8 @@ class AgentsRoutesTest {
                         null, null, true, 0, "扫描件无文本层", "", new byte[0]));
         List<String> blocks = AgentsRoutes.attachmentBlocks(infos);
         assertEquals(3, blocks.size());
-        assertTrue(blocks.get(0).contains("（注：以上内容因长度已截断，完整内容请用 knowledge_search 检索）"));
+        assertTrue(blocks.get(0).contains("[注意：正文已截断至 5 字符，原始共 5000 字符]"));
+        assertTrue(blocks.get(0).contains("knowledge_search"));
         assertFalse(blocks.get(1).contains("knowledge_search"));
         // 空提取走警告分支，不注入截断提示
         assertTrue(blocks.get(2).contains("扫描件无文本层"));
@@ -1339,5 +1340,32 @@ class AgentsRoutesTest {
                 ((dev.langchain4j.data.message.SystemMessage) messages.get(2)).text());
         assertEquals("你好",
                 ((dev.langchain4j.data.message.UserMessage) messages.get(3)).singleText());
+    }
+
+    @Test
+    void treeWriteFailureRollsBackFreshThreadIndex() throws Exception {
+        // C7：本次新插的索引行在树写失败时回滚（刷新型认领不回滚）。
+        var backing = new io.github.paopaonb666.agentbase.core.storage.MemoryCoreStore();
+        Object index = Proxy.newProxyInstance(
+                io.github.paopaonb666.agentbase.core.storage.CoreStore.class.getClassLoader(),
+                new Class<?>[]{io.github.paopaonb666.agentbase.core.storage.CoreStore.class},
+                (proxy, method, args) -> {
+                    if ("listNodes".equals(method.getName())) {
+                        throw new io.github.paopaonb666.agentbase.core.storage.tree.TreeNodes.TreeError(
+                                "模拟树写失败");
+                    }
+                    try {
+                        return method.invoke(backing, args);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        AgentRuntime runtime = buildRuntime(Map.of("chat", stubModule("chat")),
+                new InMemoryCheckpointer(), index, null, null, null, null);
+        AgentsRoutes routes = route(runtime);
+        HttpError error = httpErrorOf(() ->
+                invoke(routes, "chat", invokeBody("hi", "c7", null, null, null), "u1"));
+        assertEquals(400, error.status());
+        assertNull(backing.getThreadIndex("chat:c7"), "树写失败应回滚本次新插索引行");
     }
 }

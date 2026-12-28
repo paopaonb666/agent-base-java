@@ -97,6 +97,17 @@ class ResilientModelRuntimeTest {
     }
 
     @Test
+    void nonTransientHttp4xxIsNotRetried() {
+        // X4：400 等确定性 4xx 不重试，直接上抛。
+        FlakyRuntime inner = new FlakyRuntime(99,
+                new dev.langchain4j.exception.HttpException(400, "bad request"));
+        ResilientModelRuntime wrapper = new ResilientModelRuntime(inner, 3, 4, 0.0, 60, 20);
+        assertThrows(dev.langchain4j.exception.HttpException.class,
+                () -> wrapper.invoke(oneMessage()));
+        assertEquals(1, inner.invocations.get(), "400 不得重试");
+    }
+
+    @Test
     void streamWithEmittedDeltasIsNeverRetried() {
         // 半截流（已发 delta）中断 → 立即上抛，不重试——重试会重复输出。
         FlakyRuntime inner = new FlakyRuntime(1, new IllegalStateException("stream reset"));
@@ -187,7 +198,7 @@ class ResilientModelRuntimeTest {
         assertEquals(4, settings.llm.mainConcurrency);
         // 默认值：600s / 2 / 8。
         Settings defaults = Settings.load(Map.of("ENV", "development"), null);
-        assertEquals(600.0, defaults.llm.mainTimeoutSeconds);
+        assertEquals(300.0, defaults.llm.mainTimeoutSeconds);
         assertEquals(2, defaults.llm.mainRetries);
         assertEquals(8, defaults.llm.mainConcurrency);
         // 非法值快速失败。

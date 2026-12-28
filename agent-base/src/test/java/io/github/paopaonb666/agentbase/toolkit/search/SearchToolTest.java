@@ -792,4 +792,31 @@ class SearchToolTest {
             throw new RuntimeException(e);
         }
     }
+
+    @Test
+    void singleCharQueryStillScoresRelevance() {
+        // P10：单字中文查询 bigram 切空——回退单字词项，相关性不再恒 0。
+        SearchResult hit = new SearchResult("茶文化", "https://example.com/tea",
+                "关于茶的历史与冲泡", 1, "tavily");
+        SearchResult miss = new SearchResult("无关", "https://example.com/x",
+                "完全无关的内容", 2, "tavily");
+        assertTrue(SearchPipeline.scoreRelevance(hit, "茶") > 0.0);
+        assertEquals(0.0, SearchPipeline.scoreRelevance(miss, "茶"), 1e-12);
+    }
+
+    @Test
+    void formatWebContextOmitsOverflowEntriesWithMarker() {
+        // P13：条目粒度截断——超预算条目整条省略并标注剩余条数，总预算含尾行。
+        java.util.List<SearchResult> results = new java.util.ArrayList<>();
+        for (int i = 1; i <= 20; i++) {
+            results.add(new SearchResult("标题" + i, "https://example.com/" + i,
+                    "摘".repeat(500), i, "tavily"));
+        }
+        String out = SearchPipeline.formatWebContext(results);
+        assertTrue(io.github.paopaonb666.agentbase.core.text.CharMetrics.len(out) <= 4000,
+                "总预算 4000 码点");
+        assertTrue(out.contains("…（后续 "), out);
+        assertTrue(out.contains("条已省略）"), out);
+        assertTrue(out.endsWith("（回答引用以上来源时，请用 [n] 标注对应序号）"), out);
+    }
 }

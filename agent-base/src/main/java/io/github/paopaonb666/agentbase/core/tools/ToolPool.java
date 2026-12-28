@@ -222,6 +222,7 @@ public final class ToolPool {
         String outcome = "ok";
         String resultText = "";
         String errorText = "";
+        Future<String> future = null;
         try {
             // #334/#335：执行前对声明的参数面做轻校验，失败短路（不进工具
             // 线程），回喂结构化错误让模型一轮自愈。契约见
@@ -239,7 +240,6 @@ public final class ToolPool {
             // #25 泄漏计数：超时路径先置 per-call 标志再 cancel(true)；
             // 被取消任务的工具体结束时（finally）发现标志 → 计一次泄漏。
             AtomicBoolean cancelledByTimeout = new AtomicBoolean(false);
-            Future<String> future;
             try {
                 future = executor.submit(Observability.wrapCallable(() -> {
                     try {
@@ -272,6 +272,11 @@ public final class ToolPool {
                 throw new ToolTimeoutError(errorText);
             } catch (java.util.concurrent.ExecutionException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
+                // X1：工具内嵌套 interrupt（审批暂停）必须透传，不能被
+                // 归一成错误 ToolMessage 吞掉。
+                if (cause instanceof io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException pause) {
+                    throw pause;
+                }
                 outcome = "error";
                 errorText = handleToolError(asException(cause));
                 return errorText; // 归一文本直接作为工具结果反馈给模型
@@ -280,6 +285,11 @@ public final class ToolPool {
         } catch (ToolTimeoutError e) {
             return handleToolError(e); // 超时异常同样经 ToolNode 归一语义反馈给模型
         } catch (InterruptedException e) {
+            // R3-1：调用方取消（callAll 取消并发兄弟）时同步中断工具线程，
+            // 避免孤儿任务继续跑。
+            if (future != null) {
+                future.cancel(true);
+            }
             Thread.currentThread().interrupt();
             outcome = "error";
             errorText = "tool execution failed: interrupted";
@@ -322,31 +332,72 @@ public final class ToolPool {
             return requests.stream().map(runner).toList();
         }
         // 槽位：String = 已完成的串行结果（异常在提交时原样抛出）；
-        // CompletableFuture<String> = 并发中的只读任务。
+        // Future<String> = 并发中的只读任务。
         List<Object> slots = new java.util.ArrayList<>(size);
-        for (dev.langchain4j.agent.tool.ToolExecutionRequest request : requests) {
-            Entry entry = tools.get(request.name() == null ? "" : request.name());
-            if (entry != null && entry.inner().readOnly()) {
-                // #162：并发槽同样转发 MDC（wrapSupplier 在调用方线程捕获快照）。
-                try {
-                    slots.add(java.util.concurrent.CompletableFuture.supplyAsync(
-                            Observability.wrapSupplier(() -> runner.apply(request)), executor));
-                } catch (RejectedExecutionException e) {
-                    // #25：并发槽提交被拒——归一文本占位该槽结果（并发槽
-                    // 契约：由池通道保证不抛；pool.call 侧同款归一）。
-                    LOG.warn("tool {}: 线程池饱和，并发槽提交被拒", request.name(), e);
-                    slots.add(handleToolError(new RejectedExecutionException("pool saturated")));
+        List<java.util.concurrent.Future<String>> concurrent = new java.util.ArrayList<>();
+        try {
+            for (dev.langchain4j.agent.tool.ToolExecutionRequest request : requests) {
+                Entry entry = tools.get(request.name() == null ? "" : request.name());
+                if (entry != null && entry.inner().readOnly()) {
+                    // #162：并发槽同样转发 MDC（wrapSupplier 在调用方线程捕获快照）。
+                    try {
+                        java.util.function.Supplier<String> wrapped =
+                                Observability.wrapSupplier(() -> runner.apply(request));
+                        java.util.concurrent.Future<String> future = executor.submit(wrapped::get);
+                        concurrent.add(future);
+                        slots.add(future);
+                    } catch (RejectedExecutionException e) {
+                        // #25：并发槽提交被拒——归一文本占位该槽结果（并发槽
+                        // 契约：由池通道保证不抛；pool.call 侧同款归一）。
+                        LOG.warn("tool {}: 线程池饱和，并发槽提交被拒", request.name(), e);
+                        slots.add(handleToolError(new RejectedExecutionException("pool saturated")));
+                    }
+                } else {
+                    slots.add(runner.apply(request)); // 异常原样传播（语义同旧 for 循环）
                 }
-            } else {
-                slots.add(runner.apply(request)); // 异常原样传播（语义同旧 for 循环）
             }
+        } catch (RuntimeException e) {
+            // R3-1：串行槽异常（含嵌套审批暂停）时取消已提交的并发兄弟。
+            cancelAll(concurrent);
+            throw e;
         }
         List<String> out = new java.util.ArrayList<>(size);
         for (Object slot : slots) {
-            out.add(slot instanceof String text
-                    ? text : ((java.util.concurrent.CompletableFuture<String>) slot).join());
+            if (slot instanceof String text) {
+                out.add(text);
+                continue;
+            }
+            try {
+                out.add(((java.util.concurrent.Future<String>) slot).get());
+            } catch (java.util.concurrent.ExecutionException e) {
+                // R3-1：任一并发槽失败（含嵌套审批暂停）先取消兄弟再上抛。
+                cancelAll(concurrent);
+                Throwable cause = e.getCause() == null ? e : e.getCause();
+                if (cause instanceof io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException pause) {
+                    throw pause;
+                }
+                if (cause instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                throw new java.util.concurrent.CompletionException(cause);
+            } catch (InterruptedException e) {
+                cancelAll(concurrent);
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("tool batch interrupted", e);
+            } catch (java.util.concurrent.CancellationException e) {
+                cancelAll(concurrent);
+                throw e;
+            }
         }
         return out;
+    }
+
+    private static void cancelAll(List<java.util.concurrent.Future<String>> futures) {
+        for (java.util.concurrent.Future<String> future : futures) {
+            if (!future.isDone()) {
+                future.cancel(true);
+            }
+        }
     }
 
     private static Exception asException(Throwable t) {

@@ -181,7 +181,14 @@ public final class LangChain4jRuntime implements ModelRuntime {
 
     @Override
     public AiMessage invoke(List<ChatMessage> messages) {
-        ChatResponse response = chatModel.chat(messages);
+        ChatResponse response;
+        try {
+            response = chatModel.chat(messages);
+        } catch (RuntimeException e) {
+            // X6：失败调用同样计次（token 按 0 记）。
+            usageSink.accept(modelName, null);
+            throw e;
+        }
         usageSink.accept(modelName, response.tokenUsage());
         // 窗口压力观测：与 usage 记账同一时刻发射 estimated_input（attempt
         // 级 1:1）。core/llm → core/context 单向软引用在此登记为有意（FQN
@@ -245,7 +252,8 @@ public final class LangChain4jRuntime implements ModelRuntime {
         // deltaEmitted 置真、污染重试判型方向。
         java.util.concurrent.atomic.AtomicBoolean aborted =
                 new java.util.concurrent.atomic.AtomicBoolean();
-        streamingModel.chat(request, new StreamingChatResponseHandler() {
+        try {
+            streamingModel.chat(request, new StreamingChatResponseHandler() {
             @Override
             public void onPartialResponse(String token) {
                 if (aborted.get()) {
@@ -263,14 +271,21 @@ public final class LangChain4jRuntime implements ModelRuntime {
                 done.complete(response);
             }
 
-            @Override
-            public void onError(Throwable error) {
-                done.completeExceptionally(error);
-            }
-        });
+                @Override
+                public void onError(Throwable error) {
+                    done.completeExceptionally(error);
+                }
+            });
+        } catch (RuntimeException e) {
+            usageSink.accept(modelName, null);
+            throw e;
+        }
         ChatResponse response;
         try {
             response = awaitResponse(done, lastActivity);
+        } catch (RuntimeException e) {
+            usageSink.accept(modelName, null);
+            throw e;
         } finally {
             // 出口置位（成功/异常两路都覆盖）：done 完成前的 delta 都已合法
             // 处理；此后的迟到回调按协议异常丢弃（重建文本不受影响——done
@@ -343,12 +358,18 @@ public final class LangChain4jRuntime implements ModelRuntime {
     private AiMessage nonStreamFallback(List<ChatMessage> messages,
                                         List<ToolSpecification> tools,
                                         Consumer<String> onDelta) {
-        ChatResponse response = tools.isEmpty()
-                ? chatModel.chat(messages)
-                : chatModel.chat(ChatRequest.builder()
-                        .messages(messages)
-                        .parameters(ChatRequestParameters.builder().toolSpecifications(tools).build())
-                        .build());
+        ChatResponse response;
+        try {
+            response = tools.isEmpty()
+                    ? chatModel.chat(messages)
+                    : chatModel.chat(ChatRequest.builder()
+                            .messages(messages)
+                            .parameters(ChatRequestParameters.builder().toolSpecifications(tools).build())
+                            .build());
+        } catch (RuntimeException e) {
+            usageSink.accept(modelName, null);
+            throw e;
+        }
         AiMessage message = response.aiMessage();
         if (message.text() != null && !message.text().isEmpty()) {
             onDelta.accept(message.text());

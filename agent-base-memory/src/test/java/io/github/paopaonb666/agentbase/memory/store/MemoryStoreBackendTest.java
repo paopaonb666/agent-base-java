@@ -535,4 +535,20 @@ class MemoryStoreBackendTest {
         // 重复清理幂等（0 行）。
         assertEquals(0, store.deleteMemoriesForThread("chat:dz"));
     }
+
+    @Test
+    void inMemoryListUsesMemoryIdDescTiebreak() {
+        // R4-5：updated_at 并列时按 memory_id DESC 确定性排序（与 SQL 同口径）。
+        try (InMemoryMemoryStore store = new InMemoryMemoryStore()) {
+            double ts = 1_700_000_000.0;
+            for (String id : List.of("m1", "m2", "m3")) {
+                store.upsertMemory(new Models.MemoryRecord(id, USER, "chat", "semantic",
+                        "内容-" + id, List.of(), null, null, 0.5, "active", "", List.of(),
+                        ts, ts, null, 0));
+            }
+            List<String> ids = store.listMemories(USER, "chat", false, null, null, 10, false)
+                    .stream().map(Models.MemoryRecord::memoryId).toList();
+            assertEquals(List.of("m3", "m2", "m1"), ids);
+        }
+    }
 }

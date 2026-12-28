@@ -111,9 +111,9 @@ public final class LlmFactory {
         }
 
         try {
-            // 读超时：主档走 LLM_MAIN_TIMEOUT（#1，默认对齐 Python openai
-            // SDK 的 600s）——不设的话 langchain4j 默认 60s，长生成/长停顿
-            // 的流会在 Java 侧被提前掐断。快档无独立配置，沿用 600s。
+            // 读超时：主档走 LLM_REQUEST_TIMEOUT_SECONDS（X5 默认 300s；
+            // 旧键 LLM_MAIN_TIMEOUT 兼容）——不设的话 langchain4j 默认 60s，
+            // 长生成/长停顿的流会在 Java 侧被提前掐断。快档无独立配置，沿用 600s。
             java.time.Duration timeout = "main".equals(profile)
                     ? java.time.Duration.ofMillis((long) (settings.llm.mainTimeoutSeconds * 1000))
                     : java.time.Duration.ofSeconds(600);
@@ -150,6 +150,8 @@ public final class LlmFactory {
                 .apiKey(apiKey)
                 .modelName(model)
                 .timeout(timeout)
+                // X2：SDK 内部重试与包装层叠加会把 429 放大 9 倍——重试只留一层。
+                .maxRetries(0)
                 .build();
         OpenAiStreamingChatModel streaming = OpenAiStreamingChatModel.builder()
                 .baseUrl(baseUrl)

@@ -165,7 +165,8 @@ public final class ResilientModelRuntime implements ModelRuntime {
                 return message;
             } catch (RuntimeException exc) {
                 lastError = exc;
-                if (deltaEmitted.get() || attempt == maxRetries || !acquireRetryBudget()) {
+                if (deltaEmitted.get() || attempt == maxRetries || !LlmErrors.isTransient(exc)
+                        || !acquireRetryBudget()) {
                     if (deltaEmitted.get()) {
                         throw exc; // 已下发半截输出：不切 fallback（重放=重复输出）
                     }
@@ -222,7 +223,8 @@ public final class ResilientModelRuntime implements ModelRuntime {
                 return message;
             } catch (RuntimeException exc) {
                 lastError = exc;
-                if (attempt == maxRetries || !acquireRetryBudget()) {
+                if (attempt == maxRetries || !LlmErrors.isTransient(exc)
+                        || !acquireRetryBudget()) {
                     break; // 进入 fallback 链（#71）；空链时 lastError 原样抛
                 }
                 sleepBeforeRetry(attempt, exc);

@@ -107,12 +107,13 @@ class BasicToolsTest {
 
     @Test
     void calculatorFloorDivAndModByZeroFollowPythonErrors() {
-        // Python 对 // 与 % 的除零抛 ZeroDivisionError（未被工具包装）。
-        ArithmeticException e1 = assertThrows(ArithmeticException.class,
+        // P12：// 与 % 除零同口径可读错误（ValueError 语义）。
+        IllegalArgumentException e1 = assertThrows(IllegalArgumentException.class,
                 () -> call(new CalculatorTool(), "{\"expression\": \"7 // 0\"}"));
-        assertEquals("integer division or modulo by zero", e1.getMessage());
-        assertThrows(ArithmeticException.class,
+        assertEquals("除数为零（整除/取模）", e1.getMessage());
+        IllegalArgumentException e2 = assertThrows(IllegalArgumentException.class,
                 () -> call(new CalculatorTool(), "{\"expression\": \"7 % 0\"}"));
+        assertEquals("除数为零（整除/取模）", e2.getMessage());
         assertThrows(ArithmeticException.class,
                 () -> call(new CalculatorTool(), "{\"expression\": \"0 ** -1\"}"));
     }

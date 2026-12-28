@@ -201,6 +201,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     private final Object captureRetryStartLock = new Object();
     /** 重试单守护线程；volatile 供 close() 中断与判空。 */
     private volatile Thread captureRetryWorker;
+    /** 重试队列非空信号：worker 空队列时等待，入队即唤醒（避免忙轮询）。 */
+    private final Object captureRetrySignal = new Object();
     /** 关闭标志：置位后不再入队/重放（关闭期不再打 LLM），剩余任务由 close 排空计数。 */
     private volatile boolean stopped = false;
 
@@ -494,7 +496,22 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
                                                      Integer topK, boolean applySalienceExempt,
                                                      List<String> candidateStatuses) {
         long started = System.nanoTime();
-        boolean hasEmbedding = embedder.dims() != null;
+        // W2：运行时健康判定——门槛放宽看本轮是否真拿到 query embedding
+        // （embedder 非 Null 但端点故障返回 null 时向量分量缺失）。预取一次
+        // 并下传 recallMemories，避免双重 embed。
+        List<Float> queryEmbedding = null;
+        if (embedder != null && embedder.dims() != null) {
+            try {
+                List<List<Float>> vectors = embedder.embed(
+                        List.of(query == null || query.isEmpty() ? " " : query));
+                if (vectors != null && !vectors.isEmpty()) {
+                    queryEmbedding = vectors.get(0);
+                }
+            } catch (Exception e) {
+                queryEmbedding = null;
+            }
+        }
+        boolean hasEmbedding = queryEmbedding != null;
         double minScore = settings.memory.recallMinScore;
         if (!hasEmbedding && minScore > 0) {
             // 降级关键词路径：混合分缺向量主力分量（权重 0.4），硬门槛会误杀
@@ -503,7 +520,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         }
         List<Retrieval.ScoredMemory> results = Retrieval.recallMemories(store, embedder, userId,
                 agentId, query, topK != null ? topK : settings.memory.recallTopK, minScore, settings,
-                vectorIndex, applySalienceExempt, candidateStatuses);
+                vectorIndex, applySalienceExempt, candidateStatuses, queryEmbedding);
         // 降级观测（#195）：embedding 缺席的检索打 degraded（纯 BM25 路径
         // 与正常混合召回在监控上可区分），而不是一律 ok。
         Metrics.memory().observe("search", hasEmbedding ? "ok" : "degraded",
@@ -555,10 +572,20 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         try {
             List<io.github.paopaonb666.agentbase.memory.textkit.TextKit.ChunkSpan> parts =
                     TextKit.chunkText(text, settings.memory.docChunkChars, settings.memory.docChunkOverlap);
-            // 幂等：同一 file_id 重复摄取先清旧分块。
-            store.deleteChunksForFile(fileId);
+            // W8：运行时故障先于删旧——非 Null embedder 返回 null 时中止并
+            // 保留旧分块（NullEmbedding 的 null 是合法无向量形态，照常落库）。
             List<List<Float>> vectors = embedder.embed(parts.stream()
                     .map(TextKit.ChunkSpan::text).toList());
+            if (vectors == null && embedder.dims() != null) {
+                long durationMs = (System.nanoTime() - started) / 1_000_000;
+                Metrics.memory().observe("ingest", "degraded", durationMs / 1000.0);
+                recordOp("ingest", userId, agentId, threadId, Map.of("file_id", fileId),
+                        "error", "embedder unavailable (vectors=None); old chunks preserved",
+                        durationMs);
+                return 0;
+            }
+            // 幂等：同一 file_id 重复摄取先清旧分块。
+            store.deleteChunksForFile(fileId);
             List<DocChunk> chunks = new ArrayList<>(parts.size());
             for (int i = 0; i < parts.size(); i++) {
                 var span = parts.get(i);
@@ -1152,6 +1179,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
                     CAPTURE_RETRY_QUEUE_CAPACITY, userId);
             return;
         }
+        synchronized (captureRetrySignal) {
+            captureRetrySignal.notifyAll();
+        }
         synchronized (captureRetryStartLock) {
             if (captureRetryWorker == null) {
                 Thread worker = new Thread(this::drainCaptureRetries, "memory-capture-retry");
@@ -1175,31 +1205,40 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
      */
     private void drainCaptureRetries() {
         while (!stopped) {
-            CaptureTask task;
-            try {
-                task = captureRetries.poll(500, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                break; // close() 中断：退出（剩余任务由 close 排空计数 WARN）
-            }
+            CaptureTask task = captureRetries.peek();
             if (task == null) {
+                synchronized (captureRetrySignal) {
+                    if (captureRetries.isEmpty() && !stopped) {
+                        try {
+                            captureRetrySignal.wait(500);
+                        } catch (InterruptedException e) {
+                            break; // close() 中断：退出（剩余任务由 close 排空计数 WARN）
+                        }
+                    }
+                }
                 continue;
             }
             if (stopped) {
-                // close 竞态：任务已出队但服务在关闭——不执行（关闭期不打 LLM）。
-                LOG.warn("memory: 关闭时丢弃 1 条已出队待重试 capture 任务（user='{}'）",
+                // close 竞态：服务在关闭——不执行（关闭期不打 LLM）。
+                LOG.warn("memory: 关闭时丢弃 1 条待重试 capture 任务（user='{}'）",
                         task.userId());
                 break;
             }
             CaptureLockSession session = acquireCaptureLock(task.userId(), true);
             if (session.notAcquired()) {
                 // BUSY（实时轮持锁让路）或 SKIPPED（分布式锁等待超时）：
-                // 回队尾下轮再试，短退避防空转。
-                requeueCapture(task);
+                // 任务留在队首下轮再试，短退避防空转（不摘队再回队，避免
+                // 观测面在摘队窗口短暂看到空队列）。
                 sleepQuietly(CAPTURE_RETRY_BACKOFF_MS);
                 continue;
             }
+            CaptureTask claimed = captureRetries.poll();
+            if (claimed == null) {
+                session.release();
+                continue;
+            }
             try {
-                replayCapture(task);
+                replayCapture(claimed);
             } finally {
                 session.release();
             }

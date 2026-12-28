@@ -92,6 +92,13 @@ public final class TreeService {
      * }</pre>
      */
     public static Lock writeLock(RedisService redis, String fullThreadId) {
+        return writeLock(redis, fullThreadId, TREE_LOCK_TTL_SECONDS,
+                Math.max(1, TREE_LOCK_TTL_SECONDS * 1000L / 3));
+    }
+
+    /** 可注入 TTL/续租间隔的变体（测试用；默认 TTL/3 续租）。 */
+    static Lock writeLock(RedisService redis, String fullThreadId, long ttlSeconds,
+                          long renewIntervalMillis) {
         if (redis == null) {
             ReentrantLock local = LOCAL_LOCKS.computeIfAbsent(fullThreadId,
                     k -> new ReentrantLock());
@@ -108,11 +115,31 @@ public final class TreeService {
             return () -> local.unlock();
         }
         String key = "lock:tree:" + fullThreadId;
-        String token = redis.acquireLock(key, TREE_LOCK_TTL_SECONDS, TREE_LOCK_TIMEOUT_SECONDS);
+        String token = redis.acquireLock(key, ttlSeconds, TREE_LOCK_TIMEOUT_SECONDS);
         if (token == null) {
             throw new TreeBusyError("会话正忙（另一写方持锁），请稍后再试");
         }
+        // T4：后台续租（默认 TTL/3）——慢盘迁移/物化拖过 TTL 时第二写方
+        // 不得 SET NX 成功；续租失败（锁已易主）即停，瞬时异常继续重试
+        // （R3-3）。
+        java.util.concurrent.ScheduledExecutorService renewer =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread thread = new Thread(r, "tree-lock-renew");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        java.util.concurrent.ScheduledFuture<?> task = renewer.scheduleAtFixedRate(() -> {
+            try {
+                if (!redis.renewLock(key, token, ttlSeconds)) {
+                    renewer.shutdownNow();
+                }
+            } catch (RuntimeException e) {
+                LOG.warn("tree: 会话锁续租请求失败（下个心跳重试）", e);
+            }
+        }, renewIntervalMillis, renewIntervalMillis, TimeUnit.MILLISECONDS);
         return () -> {
+            task.cancel(false);
+            renewer.shutdownNow();
             try {
                 redis.releaseLock(key, token);
             } catch (RuntimeException e) {

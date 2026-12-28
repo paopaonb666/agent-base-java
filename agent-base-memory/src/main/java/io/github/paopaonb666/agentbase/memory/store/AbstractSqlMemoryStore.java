@@ -602,7 +602,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
                 "SELECT " + MEMORY_COLUMNS + " FROM memories WHERE status = 'active'"
                         + " AND memory_id NOT LIKE 'profile:%'"
                         + " AND (embedding IS NULL OR embedding_dim IS NULL OR embedding_dim != ?)"
-                        + " ORDER BY updated_at DESC LIMIT ?",
+                        + " ORDER BY updated_at DESC, memory_id DESC LIMIT ?",
                 dims, Math.max(1, limit));
         List<Models.MemoryRecord> out = new ArrayList<>();
         for (Object[] row : rows) {

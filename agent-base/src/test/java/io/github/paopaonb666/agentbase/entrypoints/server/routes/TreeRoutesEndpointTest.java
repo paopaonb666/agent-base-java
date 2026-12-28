@@ -268,4 +268,36 @@ class TreeRoutesEndpointTest {
                 () -> routes.getThreadTree("chat", "x", false, "alice", null, null, null));
         assertEquals(503, error.status());
     }
+
+    @Test
+    void restoreSubtreeRestoresDeletedAncestorsAndRejectsMissing() throws Exception {
+        // T2：父链上仍处于删除态的祖先一并恢复，避免"父已删、子存活"半活树。
+        MemoryCoreStore store = new MemoryCoreStore();
+        Seed seed = seedThread(store, "chat:restore2");
+        MessageNodeRecord branch = TreeNodes.fromChatMessage(
+                UserMessage.from("分岔问"), "chat:restore2", seed.rootId(), 2);
+        store.appendNode(branch);
+        MessageNodeRecord grandchild = TreeNodes.fromChatMessage(
+                AiMessage.from("分岔答"), "chat:restore2", branch.nodeId(), 3);
+        store.appendNode(grandchild);
+        store.setNodesDeleted("chat:restore2",
+                List.of(branch.nodeId(), grandchild.nodeId()), true);
+        AgentRuntime runtime = buildRuntime(Map.of("chat", plainModule("chat")), store);
+        TreeRoutes routes = new TreeRoutes(runtime, PASS_THROUGH_AUTH);
+
+        Map<String, Object> out = routes.restoreSubtree("chat", "restore2",
+                grandchild.nodeId(), "alice", null, null, null);
+        assertEquals(2, out.get("restored"), "子节点与删除态祖先一并恢复");
+        long alive = 0;
+        for (Object n : (List<?>) treeOf(routes, "restore2", "alice").get("nodes")) {
+            if (!Boolean.TRUE.equals(((Map<?, ?>) n).get("deleted"))) {
+                alive++;
+            }
+        }
+        assertEquals(4, alive, "恢复后 root+leaf+branch+grandchild 全部存活");
+
+        HttpError missing = assertThrows(HttpError.class, () -> routes.restoreSubtree(
+                "chat", "restore2", "nope", "alice", null, null, null));
+        assertEquals(404, missing.status());
+    }
 }

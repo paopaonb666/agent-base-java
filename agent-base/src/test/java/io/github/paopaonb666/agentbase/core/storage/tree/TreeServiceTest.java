@@ -313,4 +313,21 @@ class TreeServiceTest {
         assertThrows(TreeNodes.TreeError.class,
                 () -> TreeNodes.buildPath(List.of(cyclic), "c"), "成环抛 TreeError");
     }
+
+    @Test
+    void redisWriteLockRenewsAndStopsOnOwnershipLoss() throws Exception {
+        // T4：后台续租（默认 TTL/3）——慢写拖过 TTL 仍持有锁；锁易主后
+        // 续租停止且释放不误删他人锁。
+        io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService redis =
+                new io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService();
+        TreeService.Lock lock = TreeService.writeLock(redis, "chat:renew", 1, 50);
+        Thread.sleep(1200);
+        assertNotNull(redis.peek("lock:tree:chat:renew"), "续租应保持锁存活");
+        redis.delete("lock:tree:chat:renew");
+        redis.setEx("lock:tree:chat:renew", "other-token", 10);
+        Thread.sleep(150);
+        assertEquals("other-token", redis.peek("lock:tree:chat:renew"), "续租不得覆盖他人锁");
+        lock.close();
+        assertEquals("other-token", redis.peek("lock:tree:chat:renew"), "释放不得删除他人锁");
+    }
 }

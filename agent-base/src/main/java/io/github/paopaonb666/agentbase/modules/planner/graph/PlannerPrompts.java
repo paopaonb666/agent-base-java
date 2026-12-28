@@ -22,6 +22,11 @@ public final class PlannerPrompts {
 
     /** 预算内重规划：只输出剩余需要执行的子任务，保留已完成结果不再规划。 */
     public static String replan(String goal, String done, String failed, int maxSubtasks) {
+        return replan(goal, done, failed, "（无）", maxSubtasks);
+    }
+
+    public static String replan(String goal, String done, String failed, String pending,
+                                int maxSubtasks) {
         return """
                 你是任务规划器。一次多步执行中有子任务失败了，请重新规划剩余工作。
                 总目标：%s
@@ -32,9 +37,12 @@ public final class PlannerPrompts {
                 失败的子任务及原因：
                 %s
 
+                尚未开始、仍然需要的子任务（不要重复规划，除非目标已由失败子任务覆盖）：
+                %s
+
                 请输出新的 JSON 数组，只包含**剩余需要执行**的子任务（最多 %d 条），格式：
                 [{"id": 1, "goal": "一句话目标"}, ...]
-                只输出 JSON 数组，不要输出任何其他文字。""".formatted(goal, done, failed, maxSubtasks);
+                只输出 JSON 数组，不要输出任何其他文字。""".formatted(goal, done, failed, pending, maxSubtasks);
     }
 
     /**

@@ -122,10 +122,15 @@ public final class InMemoryMemoryStore implements MemoryStore {
                 }
                 matched.add(record);
             }
-            matched.sort(Comparator.comparingDouble(Models.MemoryRecord::updatedAt).reversed());
+            matched.sort(LIST_ORDER);
             return new ArrayList<>(matched.subList(0, Math.min(matched.size(), Math.max(1, limit))));
         }
     }
+
+    /** R4-5：与 SQL 同口径的确定性次序（updated_at DESC, memory_id DESC）。 */
+    private static final Comparator<Models.MemoryRecord> LIST_ORDER =
+            Comparator.comparingDouble(Models.MemoryRecord::updatedAt).reversed()
+                    .thenComparing(Comparator.comparing(Models.MemoryRecord::memoryId).reversed());
 
     /**
      * 关键词下推 brute-force（#326 默认实现）：进程内逐条分词求交集，
@@ -203,7 +208,7 @@ public final class InMemoryMemoryStore implements MemoryStore {
                 }
                 matched.add(record);
             }
-            matched.sort(Comparator.comparingDouble(Models.MemoryRecord::updatedAt).reversed());
+            matched.sort(LIST_ORDER);
             return new ArrayList<>(matched.subList(0, Math.min(matched.size(), Math.max(1, limit))));
         }
     }

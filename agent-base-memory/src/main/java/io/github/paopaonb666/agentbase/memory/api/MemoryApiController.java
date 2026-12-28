@@ -148,8 +148,11 @@ public class MemoryApiController {
             // status 同时下推候选集（D10：候选池硬编码 active 时，带检索词
             // 的状态筛选形同虚设——归档/废弃条目连候选都进不了）。
             List<String> statusFilter = status == null || status.isEmpty() ? null : List.of(status);
+            // W3：kind 过滤前移的折中——按 3×limit 超取再过滤截回，避免
+            // kind 命中被 top_k 截断挤出候选直接空返回。
+            int fetchLimit = kind != null && !kind.isEmpty() ? clampedLimit * 3 : clampedLimit;
             List<Map<String, Object>> memories = new ArrayList<>();
-            for (var item : memory.searchScored(userId, module, q, clampedLimit, false,
+            for (var item : memory.searchScored(userId, module, q, fetchLimit, false,
                     statusFilter)) {
                 if (kind != null && !kind.isEmpty() && !kind.equals(item.record().kind())) {
                     continue;
@@ -158,6 +161,9 @@ public class MemoryApiController {
                 view.put("score", Math.round(item.score() * 10000.0) / 10000.0);
                 view.put("expired", memory.isExpired(item.record()));
                 memories.add(view);
+                if (memories.size() >= clampedLimit) {
+                    break;
+                }
             }
             out.put("memories", memories);
             return out;

@@ -152,7 +152,7 @@ public final class Settings {
          * 瞬时错误重试次数（指数退避，ResilientLlm 同默认 max_retries=2）
          * 与全局并发信号量（防 429 连锁雪崩；快档独立信号量不受影响）。
          */
-        public double mainTimeoutSeconds = 600.0;
+        public double mainTimeoutSeconds = 300.0;
         public int mainRetries = 2;
         public int mainConcurrency = 8;
         /**
@@ -654,11 +654,21 @@ public final class Settings {
     public static Settings load(Map<String, String> overrides, Path envFile) {
         Map<String, String> flat = new LinkedHashMap<>();
         if (envFile != null) {
-            flat.putAll(readDotEnv(envFile));
+            for (Map.Entry<String, String> e : readDotEnv(envFile).entrySet()) {
+                // F10：空字符串 = 未设置（docker compose 惯用的 KEY= 形态）。
+                if (e.getValue() != null && !e.getValue().isEmpty()) {
+                    flat.put(e.getKey(), e.getValue());
+                }
+            }
         }
         // 环境变量里的 null 值不可能出现，但显式排除空覆盖语义与 Python 一致。
         for (Map.Entry<String, String> e : System.getenv().entrySet()) {
-            if (e.getValue() != null) {
+            // F8：宿主裸 ENV（如 /root/.bashrc）不是配置契约键，剔除；
+            // .env 与 overrides 的 ENV 不受影响。
+            if ("ENV".equals(e.getKey())) {
+                continue;
+            }
+            if (e.getValue() != null && !e.getValue().isEmpty()) {
                 flat.put(e.getKey(), e.getValue());
             }
         }
@@ -826,14 +836,18 @@ public final class Settings {
     }
 
     /**
-     * 照旧文档/记忆写的平铺键会被更宽的前缀吞进错误配置节后被静默丢弃
-     * （#101：LLM_HEALTH_PROBE_MODEL 被 {@code llm_} 前缀抬进 llm 节，
-     * applyLlm 不认识它——「照文档配置不生效」且无从排查）。对这类键
-     * 显式拒绝并指路。
+     * 整键跨节迁移（F2）：旧契约键 LLM_HEALTH_PROBE_MODEL 保留生效，路由到
+     * observability.health_probe_model；新契约键 HEALTH_PROBE_MODEL 由前缀表
+     * 覆盖。对应 Python {@code _EXACT_KEY_SECTIONS}。
      */
-    private static final Map<String, String> STALE_FLAT_KEYS = Map.of(
-            "llm_health_probe_model",
-            "HEALTH_PROBE_MODEL（observability 节：/health 的 LLM 探活开关）");
+    private static final Map<String, Map.Entry<String, String>> EXACT_KEY_SECTIONS = Map.of(
+            "llm_health_probe_model", Map.entry("observability", "health_probe_model"));
+
+    /** 全部配置节名（F1/F7 精确节名与点号键归位的判定集）。 */
+    private static final Set<String> SECTION_NAMES = Set.of(
+            "llm", "llm_fast", "mcp", "checkpointer", "redis", "toolkit", "search",
+            "doc_parse", "scheduler", "memory", "planner", "miner", "task_routing",
+            "observability", "retention");
 
     static Map<String, Map<String, String>> liftLegacyFlatFields(Map<String, String> data) {
         // 有序：前缀匹配按声明顺序（llm_fast_ 先于 llm_）。
@@ -877,11 +891,21 @@ public final class Settings {
         for (Map.Entry<String, String> e : data.entrySet()) {
             String key = e.getKey();
             String lower = key.toLowerCase(Locale.ROOT);
-            String stale = STALE_FLAT_KEYS.get(lower);
-            if (stale != null) {
-                throw new SettingsError(
-                        ("配置键 '%s' 不存在（会被 llm_ 前缀规则吞进 LLM 节后静默丢弃）；"
-                                + "正确键为 %s").formatted(key, stale));
+            // F7：点号键（"memory.enabled"）按节名归位。
+            if (lower.contains(".")) {
+                String[] parts = lower.split("\\.", 2);
+                if (SECTION_NAMES.contains(parts[0])) {
+                    lifted.computeIfAbsent(parts[0], k -> new LinkedHashMap<>())
+                            .put(parts[1], e.getValue());
+                    continue;
+                }
+            }
+            // F2：旧契约键精确路由（优先于 llm_ 前缀匹配）。
+            Map.Entry<String, String> exact = EXACT_KEY_SECTIONS.get(lower);
+            if (exact != null) {
+                lifted.computeIfAbsent(exact.getKey(), k -> new LinkedHashMap<>())
+                        .put(exact.getValue(), e.getValue());
+                continue;
             }
             String matchedPrefix = "";
             String target = "";
@@ -1007,11 +1031,17 @@ public final class Settings {
     }
 
     private static double requireFloat(String field, String value) {
+        double parsed;
         try {
-            return Double.parseDouble(value.trim());
+            parsed = Double.parseDouble(value.trim());
         } catch (NumberFormatException ex) {
             throw new SettingsError("%s must be a number, got '%s'".formatted(field, value));
         }
+        // F4：inf/nan 不是合法配置值（时长类字段会被配成"永不超时"）。
+        if (!Double.isFinite(parsed)) {
+            throw new SettingsError("%s must be a finite number, got '%s'".formatted(field, value));
+        }
+        return parsed;
     }
 
     private static boolean requireBool(String field, String value) {
@@ -1119,6 +1149,13 @@ public final class Settings {
         if (v.containsKey("api_key")) t.apiKey = Secret.of(v.get("api_key"));
         if (v.containsKey("base_url")) t.baseUrl = normalizeBaseUrl(v.get("base_url"), "LLM_BASE_URL");
         if (v.containsKey("model")) t.model = v.get("model");
+        if (v.containsKey("request_timeout_seconds")) {
+            double value = requireFloat("request_timeout_seconds", v.get("request_timeout_seconds"));
+            if (!(value > 0)) {
+                throw new SettingsError("LLM_REQUEST_TIMEOUT_SECONDS must be finite and > 0");
+            }
+            t.mainTimeoutSeconds = value;
+        }
         if (v.containsKey("main_timeout")) {
             double value = requireFloat("main_timeout", v.get("main_timeout"));
             if (!(value > 0)) {
@@ -1285,7 +1322,13 @@ public final class Settings {
             }
             t.backend = value;
         }
-        if (v.containsKey("sqlite_path")) t.sqlitePath = v.get("sqlite_path");
+        if (v.containsKey("sqlite_path")) {
+            String value = v.get("sqlite_path");
+            if (value == null || value.strip().isEmpty()) {
+                throw new SettingsError("CHECKPOINTER_SQLITE_PATH must not be empty");
+            }
+            t.sqlitePath = value;
+        }
         if (v.containsKey("mysql_host")) t.mysqlHost = v.get("mysql_host");
         if (v.containsKey("mysql_port")) t.mysqlPort = requireInt("mysql_port", v.get("mysql_port"));
         if (v.containsKey("mysql_user")) t.mysqlUser = v.get("mysql_user");
@@ -1860,6 +1903,25 @@ public final class Settings {
     // ── 校验后的整体收敛 + 快速失败 ──────────────────────────────────
 
     private void ensureValid() {
+        if (agentModules.isEmpty()) {
+            throw new SettingsError("AGENT_MODULES must not be empty");
+        }
+        java.util.Set<String> seenModules = new java.util.HashSet<>();
+        java.util.Set<String> duplicateModules = new java.util.TreeSet<>();
+        for (String name : agentModules) {
+            if (!seenModules.add(name)) {
+                duplicateModules.add(name);
+            }
+        }
+        if (!duplicateModules.isEmpty()) {
+            throw new SettingsError("AGENT_MODULES contains duplicates: " + duplicateModules);
+        }
+        if (!"deepseek".equals(llm.provider)
+                && "https://api.deepseek.com/v1".equals(llm.baseUrl)) {
+            throw new SettingsError(
+                    "LLM_PROVIDER='" + llm.provider + "' requires an explicit LLM_BASE_URL "
+                            + "(default base_url belongs to deepseek)");
+        }
         if (agentModulePackages.isEmpty()) {
             throw new SettingsError("AGENT_MODULE_PACKAGES must list at least one package");
         }

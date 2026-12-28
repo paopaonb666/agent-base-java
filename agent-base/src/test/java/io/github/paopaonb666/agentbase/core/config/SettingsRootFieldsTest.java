@@ -53,16 +53,13 @@ class SettingsRootFieldsTest {
     }
 
     @Test
-    void staleLlmHealthProbeKeyIsRejectedNotSwallowed() {
-        // #101：旧写法 LLM_HEALTH_PROBE_MODEL 会被 llm_ 前缀抬进 llm 节后
-        // 被 applyLlm 静默丢弃（「照文档配置不生效」）——现在显式拒绝并指路。
-        Settings.SettingsError error = assertThrows(Settings.SettingsError.class,
-                () -> Settings.load(Map.of("LLM_HEALTH_PROBE_MODEL", "false"), null));
-        assertTrue(error.getMessage().contains("HEALTH_PROBE_MODEL"),
-                "拒绝文案要指路正确键：" + error.getMessage());
-        // 小写同拒（lift 内部先归一小写）。
-        assertThrows(Settings.SettingsError.class,
-                () -> Settings.load(Map.of("llm_health_probe_model", "false"), null));
+    void legacyLlmHealthProbeKeyStillRoutesToObservability() {
+        // F2：旧契约键 LLM_HEALTH_PROBE_MODEL 保留生效（精确路由到
+        // observability.health_probe_model），不再被 llm_ 前缀吞掉。
+        Settings upper = Settings.load(Map.of("LLM_HEALTH_PROBE_MODEL", "true"), null);
+        assertTrue(upper.observability.healthProbeModel);
+        Settings lower = Settings.load(Map.of("llm_health_probe_model", "false"), null);
+        assertFalse(lower.observability.healthProbeModel);
     }
 
     @Test

@@ -420,4 +420,38 @@ class FilestoreTest {
                     ids(store.listForUser("u1", UploadedFileStore.TOOL_RESULT_MODULE, 200)));
         }
     }
+
+    @Test
+    void bindThreadDoesNotOverwriteOtherThread() {
+        // S5：已被其他线程绑定的附件不覆写（防跨线程级联删除）。
+        try (UploadedFileStore store = UploadedFileStores.build(settings("memory", null))) {
+            store.save(info("f1", "", "u1", "chat", ""));
+            store.bindThread(List.of("f1"), "t1");
+            store.bindThread(List.of("f1"), "t2");
+            assertEquals("t1", store.getMany(List.of("f1")).get(0).threadId());
+        }
+        try (UploadedFileStores.SqliteUploadedFileStore store = sqliteStore("bind-owner.db")) {
+            store.save(info("f1", "", "u1", "chat", ""));
+            store.bindThread(List.of("f1"), "t1");
+            store.bindThread(List.of("f1"), "t2");
+            assertEquals("t1", store.getMany(List.of("f1")).get(0).threadId());
+        }
+    }
+
+    @Test
+    void sqliteRestoresCreatedAtFromRow() throws SQLException {
+        // S7：SELECT 补 created_at 并还原上传时间（此前恒为当前时间）。
+        Path db = tempDir.resolve("created-at.db");
+        try (UploadedFileStores.SqliteUploadedFileStore store = sqliteStore("created-at.db")) {
+            rawInsert(db, "old-row", "", "2020-01-01 00:00:00");
+            double expected = LocalDateTime.parse("2020-01-01 00:00:00", TEST_SECONDS_FORMAT)
+                    .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli() / 1000.0;
+            assertEquals(expected, store.getMany(List.of("old-row")).get(0).createdAt(), 1e-9);
+            UploadedFileInfo fresh = info("new-row", "", "u1", "chat", "");
+            store.save(fresh);
+            double restored = store.getMany(List.of("new-row")).get(0).createdAt();
+            assertTrue(Math.abs(restored - fresh.createdAt()) <= 2.0,
+                    "新行 createdAt 往返误差应在秒级：" + restored + " vs " + fresh.createdAt());
+        }
+    }
 }

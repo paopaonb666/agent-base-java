@@ -38,9 +38,28 @@ public final class Models {
         return UUID.randomUUID().toString().replace("-", "").substring(0, 32);
     }
 
-    /** 某用户画像记录的确定性 id。 */
+    /**
+     * 某用户画像记录的确定性 id。user_id 超长（auth 允许 1-64 字符）时经
+     * md5 折叠——memories.memory_id 是 VARCHAR(40)，拼接形态最长 8+64=72
+     * 字符，MySQL strict mode 下画像读写直接 500（R4-3）。短 id 保持可读
+     * 形态不迁移。
+     */
     public static String profileMemoryId(String userId) {
-        return PROFILE_ID_PREFIX + userId;
+        if (io.github.paopaonb666.agentbase.core.text.CharMetrics.len(userId) <= 24) {
+            return PROFILE_ID_PREFIX + userId;
+        }
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("MD5")
+                    .digest(userId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(32);
+            for (byte b : digest) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16))
+                        .append(Character.forDigit(b & 0xF, 16));
+            }
+            return PROFILE_ID_PREFIX + hex.substring(0, 20);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("MD5 不可用", e);
+        }
     }
 
     /** 存储层的快速失败：非法类别/状态等数据错误在写入边界被拒绝。 */

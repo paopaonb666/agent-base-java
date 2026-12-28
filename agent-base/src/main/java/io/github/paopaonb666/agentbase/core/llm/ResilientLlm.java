@@ -127,6 +127,10 @@ public final class ResilientLlm implements AgentModule.ChatInvokerPort {
             } catch (RuntimeException exc) {
                 failure = exc;
                 lastError = exc;
+                // X4：确定性 4xx（除 408/429）不重试，直接走回退/抛出。
+                if (!LlmErrors.isTransient(exc)) {
+                    break;
+                }
             }
             // 退避等待在信号量之外（对应 Python：async with 块随异常传播
             // 先退出，asyncio.sleep 在许可已归还后执行）——重试背压不占用

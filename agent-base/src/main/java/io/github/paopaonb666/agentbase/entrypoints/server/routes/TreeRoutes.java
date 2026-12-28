@@ -309,7 +309,34 @@ public class TreeRoutes {
         int changed;
         try (TreeService.Lock ignored = TreeService.writeLock(runtime.redis(), fullThreadId)) {
             List<MessageNodeRecord> every = store.listNodes(fullThreadId, true);
+            MessageNodeRecord target = null;
+            for (MessageNodeRecord node : every) {
+                if (node.nodeId().equals(nodeId)) {
+                    target = node;
+                    break;
+                }
+            }
+            if (target == null) {
+                throw new HttpError(404, ErrorCode.NOT_FOUND, "节点不存在：" + nodeId);
+            }
             Set<String> subtree = subtreeIds(every, nodeId);
+            // T2 半活树守卫：父链上仍处于删除态的祖先一并恢复——只恢复
+            // 内层会留下"父已删、子存活"的半活树，jump/历史/invoke 全 500。
+            Map<String, MessageNodeRecord> byId = new java.util.HashMap<>();
+            for (MessageNodeRecord node : every) {
+                byId.put(node.nodeId(), node);
+            }
+            String cursor = target.parentId();
+            while (cursor != null) {
+                MessageNodeRecord ancestor = byId.get(cursor);
+                if (ancestor == null) {
+                    break;
+                }
+                if (ancestor.deletedAt() != null) {
+                    subtree.addAll(subtreeIds(every, ancestor.nodeId()));
+                }
+                cursor = ancestor.parentId();
+            }
             changed = store.setNodesDeleted(fullThreadId, new ArrayList<>(subtree), false);
         } catch (TreeService.TreeBusyError e) {
             throw new HttpError(503, ErrorCode.THREAD_BUSY, e.getMessage());

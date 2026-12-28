@@ -10,8 +10,10 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiConsumer;
 
 import io.github.paopaonb666.agentbase.core.AgentModule;
@@ -420,11 +422,16 @@ public final class MemoryPipeline {
             }
             double salience;
             try {
-                salience = Math.min(Math.max(Double.parseDouble(
-                        String.valueOf(map.getOrDefault("salience", "0.5"))), 0.0), 1.0);
+                salience = Double.parseDouble(
+                        String.valueOf(map.getOrDefault("salience", "0.5")));
             } catch (NumberFormatException e) {
                 salience = 0.5;
             }
+            // W10：NaN 的 min/max 恒 NaN——落库后该记忆永久缺席召回。
+            if (Double.isNaN(salience)) {
+                salience = 0.5;
+            }
+            salience = Math.min(Math.max(salience, 0.0), 1.0);
             List<String> tags = new ArrayList<>();
             if (map.get("tags") instanceof List<?> rawTags) {
                 for (Object tag : rawTags) {
@@ -638,9 +645,11 @@ public final class MemoryPipeline {
         List<?> decisions = null;
         if (parsed instanceof List<?> list) {
             decisions = list;
-        } else if (parsed instanceof Map<?, ?> map && map.containsKey("op")) {
-            // 容错：单候选时模型可能沿用单对象旧格式——按候选序号 0 处理；
-            // 多候选的裸对象无法确定归属，仍走逐候选回退。
+        } else if (parsed instanceof Map<?, ?> map && map.containsKey("op")
+                && pending.size() == 1) {
+            // 容错：仅单候选时模型可能沿用单对象旧格式——按候选序号 0 处理；
+            // 多候选的裸对象无法确定归属（W5：此前强按 index=0 裁决，其余
+            // 候选静默丢弃），走逐候选回退。
             Map<String, Object> single = asStringMap(map);
             single.put("index", 0);
             decisions = List.of(single);
@@ -673,10 +682,57 @@ public final class MemoryPipeline {
         for (int i = 0; i < pending.size(); i++) {
             Candidate candidate = pending.get(i);
             Map<String, Object> decision = byIndex.getOrDefault(i, Map.of("op", "NONE"));
+            if ("ADD".equalsIgnoreCase(String.valueOf(decision.getOrDefault("op", "")))) {
+                // W6：批内去重——裁决期检索先于全部落库，同轮相近候选互不
+                // 可见；落库前按当前库面重查一次，强相似（≥ 全额门槛）降级 NONE。
+                List<io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.ScoredMemory> similar =
+                        ops.search(userId, agentId, candidate.content(), 1);
+                if (similar != null && !similar.isEmpty()
+                        && similar.get(0).score() >= settings.memory.recallMinScore
+                        && stronglySimilar(candidate.content(),
+                                similar.get(0).record().content())) {
+                    decision = Map.of("op", "NONE");
+                }
+            }
             String op = applyDecision(decision, candidate, userId, agentId, threadId);
             ordered[pendingIndices.get(i)] = new ConsolidationResult(candidate, op);
         }
         return List.of(ordered);
+    }
+
+    /**
+     * W6 批内去重的「强相似」词面校验：Java 混合分是 RRF 通道排名（单通道
+     * 第一名即贡献 1.0），仅凭总分 ≥ 门槛会把只共享一个二元组的无关记忆
+     * 误判为重复（如场景语料中的「数据库」）。在总分过门后再要求词项重叠
+     * 系数 ≥ 0.5（交集 / 较小集合），既保留同轮近重复候选的降级，又避免
+     * 关键词通道相对排名造成的误杀。
+     */
+    private static boolean stronglySimilar(String candidate, String existing) {
+        if (candidate == null || existing == null) {
+            return false;
+        }
+        String a = candidate.strip();
+        String b = existing.strip();
+        if (a.isEmpty() || b.isEmpty()) {
+            return false;
+        }
+        if (a.equals(b)) {
+            return true;
+        }
+        Set<String> left = new LinkedHashSet<>(
+                io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.tokenize(a));
+        Set<String> right = new LinkedHashSet<>(
+                io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.tokenize(b));
+        if (left.isEmpty() || right.isEmpty()) {
+            return false;
+        }
+        int common = 0;
+        for (String token : left) {
+            if (right.contains(token)) {
+                common++;
+            }
+        }
+        return (double) common / Math.min(left.size(), right.size()) >= 0.5;
     }
 
     /** 敏感内容红线（#48）：命中即记 rejected 审计并返回 REJECTED；未命中返回 null。 */
@@ -861,21 +917,42 @@ public final class MemoryPipeline {
                 ? coveredMsgs.size()
                 : (prior == null ? 0 : prior.coveredMessageCount());
         String effectiveTranscript = transcript;
+        String priorText = prior == null ? "（空）" : prior.summary();
         if (coveredMsgs != null && prior != null) {
             int priorCovered = prior.coveredMessageCount();
-            if (coveredMsgs.size() - priorCovered < settings.memory.summaryMinNewMessages) {
-                return false;
+            if (priorCovered > coveredMsgs.size()) {
+                // W4：口径漂移（回退/重写致基线比当前分支长）——重置基线
+                // 并丢弃旧摘要，全量重摘（钳制只会让增量恒 0、摘要停摆）。
+                priorCovered = 0;
+                priorText = "（空）";
+                effectiveTranscript = renderTranscript(coveredMsgs,
+                        settings.memory.extractionMaxInputChars);
+                if (effectiveTranscript.strip().isEmpty()) {
+                    return false;
+                }
+            } else {
+                if (coveredMsgs.size() - priorCovered < settings.memory.summaryMinNewMessages) {
+                    return false;
+                }
+                int from = priorCovered;
+                effectiveTranscript = renderTranscript(
+                        coveredMsgs.subList(from, coveredMsgs.size()),
+                        settings.memory.extractionMaxInputChars);
+                if (effectiveTranscript.strip().isEmpty()) {
+                    return false;
+                }
             }
-            int from = Math.min(priorCovered, coveredMsgs.size());
-            effectiveTranscript = renderTranscript(
-                    coveredMsgs.subList(from, coveredMsgs.size()),
+        } else if (coveredMsgs != null) {
+            // W1：首建摘要——调用方 transcript 是尾部窗口，改为全量转写，
+            // 覆盖数与内容一致。
+            effectiveTranscript = renderTranscript(coveredMsgs,
                     settings.memory.extractionMaxInputChars);
             if (effectiveTranscript.strip().isEmpty()) {
                 return false;
             }
         }
         String raw = complete(SUMMARY_PROMPT
-                .replace("{prior}", prior == null ? "（空）" : prior.summary())
+                .replace("{prior}", priorText)
                 .replace("{transcript}", effectiveTranscript), bulkFast());
         String text = structuredSummaryText(raw);
         if (text.isEmpty()) {

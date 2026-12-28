@@ -575,4 +575,36 @@ class RetrievalTest {
         assertEquals(0.10, ok.memory.weightAccess, 1e-12);
         assertTrue(Retrieval.Weights.fromSettings(ok).accessPriorEnabled());
     }
+
+    // ── W1.4 缺陷猎捕回归（1052c65 / W9） ───────────────────────────────
+
+    @Test
+    void cosineSimilarityIsStableForSubnormalAndHugeValues() {
+        // 亚法线量级：x*x 下溢为 0 会被误判零向量；重缩放后仍得 1.0。
+        assertEquals(1.0, Retrieval.cosineSimilarity(
+                List.of(Float.MIN_VALUE, 0.0f), List.of(Float.MIN_VALUE, 0.0f)), 1e-12);
+        // 1e308 量级：dot/范数溢出 inf/inf=NaN；重缩放后仍得 1.0。
+        assertEquals(1.0, Retrieval.cosineSimilarity(
+                List.of(Float.MAX_VALUE, 0.0f), List.of(Float.MAX_VALUE, 0.0f)), 1e-12);
+        // 反向仍为 -1。
+        assertEquals(-1.0, Retrieval.cosineSimilarity(
+                List.of(Float.MIN_VALUE, 0.0f), List.of(-Float.MIN_VALUE, 0.0f)), 1e-12);
+    }
+
+    @Test
+    void singleCharCjkQueryFallsBackToSubstringBonus() {
+        // W9：单字中文查询与 doc 二元组 token 零交集——BM25 恒 0 时按原文
+        // 子串命中给有界加分，避免关键词路径 100% 失配。
+        double now = 1_700_000_000.0;
+        MemoryRecord hit = rec("m1", "semantic", "用户喜欢喝茶", null, 0.5, now);
+        MemoryRecord miss = rec("m2", "semantic", "完全无关的内容", null, 0.5, now);
+        List<ScoredMemory> out = Retrieval.scoreMemories(List.of(hit, miss), "茶",
+                null, now, 14.0, Retrieval.Weights.DEFAULT);
+        assertEquals(2, out.size());
+        ScoredMemory first = out.get(0);
+        assertEquals("m1", first.record().memoryId());
+        assertTrue(first.keywordScore() > 0.0, "单字命中应有词面证据：" + first.components());
+        assertEquals(0.0, out.get(1).keywordScore(), 1e-12);
+        assertTrue(first.score() > out.get(1).score());
+    }
 }

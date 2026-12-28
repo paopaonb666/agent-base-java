@@ -213,6 +213,16 @@ public class FakeRedisService implements RedisService {
     }
 
     @Override
+    public boolean renewLock(String key, String token, long ttlSeconds) {
+        String full = k(key);
+        if (token == null || !token.equals(get(key))) {
+            return false;
+        }
+        expiry.put(full, System.nanoTime() / 1_000_000L + Math.max(ttlSeconds, 0) * 1000L);
+        return true;
+    }
+
+    @Override
     public boolean releaseLock(String key, String token) {
         String full = k(key);
         return token != null && token.equals(data.get(full)) && delete(key) == 1;

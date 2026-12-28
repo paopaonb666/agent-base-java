@@ -170,11 +170,14 @@ public final class CheckNodes {
             List<Map<String, Object>> tasks = PlannerState.tasks(state);
             List<Map<String, Object>> done = new ArrayList<>();
             List<Map<String, Object>> failed = new ArrayList<>();
+            List<Map<String, Object>> pending = new ArrayList<>();
             for (Map<String, Object> t : tasks) {
                 if (PlannerState.DONE.equals(t.get(PlannerState.STATUS))) {
                     done.add(t);
                 } else if (PlannerState.FAILED.equals(t.get(PlannerState.STATUS))) {
                     failed.add(t);
+                } else if (PlannerState.PENDING.equals(t.get(PlannerState.STATUS))) {
+                    pending.add(t);
                 }
             }
             List<ChatMessage> messages = PlannerState.messages(state);
@@ -186,27 +189,32 @@ public final class CheckNodes {
                     goal,
                     summaryLines(done, REPLAN_SUMMARY_MAX_CHARS),
                     summaryLines(failed, REPLAN_SUMMARY_MAX_CHARS),
+                    pendingLines(pending),
                     maxSubtasks));
             String fallbackGoal = failed.isEmpty()
                     ? goal
                     : PlannerState.str(failed.get(failed.size() - 1), PlannerState.GOAL);
             List<Map<String, Object>> newTasks = PlanNode.parseTasks(raw, maxSubtasks, fallbackGoal);
-            // 保留已完成结果，追加新任务，总量仍受 max_subtasks 约束
-            // （done 任务保留原 id；与 Python merged = [*done, *new_tasks][:max] 一致）。
-            List<Map<String, Object>> merged = new ArrayList<>(done.size() + newTasks.size());
-            merged.addAll(done);
-            merged.addAll(newTasks);
-            // #259：截断是静默丢弃——截断前先算丢弃数，emitPlan detail 标注 +
-            // WARN 日志（截断行为本身不动：max_subtasks 约束语义与 Python
-            // merged = [*done, *new_tasks][:max] 一致）。
-            int dropped = done.size() + newTasks.size() - maxSubtasks;
-            merged = new ArrayList<>(merged.subList(0, Math.min(merged.size(), maxSubtasks)));
+            // P03/P11：pending 目标进 replan 输入且并入计划（此前双重丢弃）；
+            // 合并配额按新任务优先，被丢弃的目标 warn 记录。
+            List<Map<String, Object>> merged = new ArrayList<>(done);
+            int newCut = Math.min(newTasks.size(), Math.max(0, maxSubtasks - merged.size()));
+            merged.addAll(newTasks.subList(0, newCut));
+            int pendingCut = Math.min(pending.size(), Math.max(0, maxSubtasks - merged.size()));
+            merged.addAll(pending.subList(0, pendingCut));
+            List<String> droppedGoals = new ArrayList<>();
+            for (Map<String, Object> t : pending.subList(pendingCut, pending.size())) {
+                droppedGoals.add(PlannerState.str(t, PlannerState.GOAL));
+            }
+            for (Map<String, Object> t : newTasks.subList(newCut, newTasks.size())) {
+                droppedGoals.add(PlannerState.str(t, PlannerState.GOAL));
+            }
             String detail = "重规划为 " + merged.size() + " 个子任务";
-            if (dropped > 0) {
-                detail = detail + "（dropped_tasks=" + dropped + "）";
+            if (!droppedGoals.isEmpty()) {
+                detail = detail + "（dropped_tasks=" + droppedGoals.size() + "）";
                 org.slf4j.LoggerFactory.getLogger(CheckNodes.class)
-                        .warn("replan: {} 个子任务被截断丢弃（done {} + 重拆 {} 超出 max_subtasks {}）",
-                                dropped, done.size(), newTasks.size(), maxSubtasks);
+                        .warn("planner: 重规划容量截断，{} 个未执行目标未入列：{}",
+                                droppedGoals.size(), droppedGoals);
             }
             PlanStreaming.emitPlan(nodeCtx, merged, "replanned", detail);
             PlanPersist.persistPlan(ctx, nodeCtx, merged, done.size(), PlannerState.replans(state) + 1);
@@ -302,6 +310,22 @@ public final class CheckNodes {
             }
         }
         return tasks.size();
+    }
+
+    /** pending 目标渲染（P03：每行 #id goal，无 summary）。 */
+    private static String pendingLines(List<Map<String, Object>> pending) {
+        if (pending.isEmpty()) {
+            return "（无）";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map<String, Object> t : pending) {
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            sb.append('#').append(PlannerState.intOf(t, PlannerState.ID))
+                    .append(' ').append(PlannerState.str(t, PlannerState.GOAL));
+        }
+        return sb.toString();
     }
 
     /** done/failed 的清单行：`#{id} {goal}：{summary[:150]}`，空清单为（无）。 */

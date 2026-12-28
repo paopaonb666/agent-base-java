@@ -324,6 +324,14 @@ public final class SseStreams {
             putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
                     ErrorCode.INTERNAL_ERROR.wire()), cancelled, bus, channel);
             putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, bus, channel);
+        } catch (Throwable exc) {
+            // S2：工具/图抛 Error（如 sys.exit 语义）不得穿透杀死生产者线程
+            // ——仍发 error + done 帧收口，消费者不会永久阻塞。
+            LOG.error("sse: stream failed (fatal)", exc);
+            Thread.interrupted();
+            putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
+                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, bus, channel);
+            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, bus, channel);
         } finally {
             // 终态钩子（#79 并发闸门退出）最先执行：保证后续 put 抛异常时
             // 配对释放不丢（finally 里后续语句会被新异常跳过）。

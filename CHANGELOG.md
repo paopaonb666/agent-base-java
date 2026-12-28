@@ -80,6 +80,32 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
     `formatWebContext` 单条摘要截 240 + 总预算 4000 且去除 engine 标签（#30/#34）。
   - 质量基线：全量测试 1066 全绿（851 基座 + 215 记忆包）；JaCoCo 行覆盖门 0.78
     （双 bundle 实测 0.8189 / 0.8187）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
+- W1.4 缺陷猎捕修复（对齐 Python `1052c65` / `9855f62` / `fb24336` / `b0a036e` / `9ce76d4`）：
+  - 配置：旧键 `LLM_HEALTH_PROBE_MODEL` 精确路由到 `observability.health_probe_model`（F2）；
+    `requireFloat` 拒绝 inf/nan（F4）；`CHECKPOINTER_SQLITE_PATH` 空串拒绝（F5）；
+    `AGENT_MODULES` 非空且去重（F6）；点号键 `memory.enabled` 归位（F7）；宿主裸 `ENV`
+    剔除（F8）；非 deepseek provider 必须显式 `LLM_BASE_URL`（F9）；dotenv/env 空串按未设置
+    过滤（F10）；新增 `LLM_REQUEST_TIMEOUT_SECONDS`（默认 300，`LLM_MAIN_TIMEOUT` 兼容别名，X5）。
+  - 数值与树：cosine 按各自 max|xi| 重缩放（1052c65）；`restoreSubtree` 目标不存在 404 +
+    删除态祖先连带恢复（T2）；`claimThreadIndex` 并发消失重试后抛错（T3）；树锁后台续租
+    （默认 TTL/3，锁易主停止、瞬时异常继续，T4/R3-3）；树写失败回滚本次新插索引行（C7）。
+  - LLM/工具：确定性 4xx 不重试（X4，`LlmErrors`）；OpenAI SDK 内部重试归零（X2）；
+    失败调用仍计 usage 次数（X6）；`PauseForApprovalException` 透传（X1）；`callAll`
+    失败取消并发兄弟并透传暂停（R3-1）。
+  - 记忆：首建摘要全量转写（W1）；embedder 运行时故障按降级门槛（W2）；kind 过滤 3×limit
+    超取（W3）；摘要基线漂移重置（W4）；多候选单对象回退（W5）；批内 ADD 落库前强相似
+    去重（W6，Java 侧追加词面重叠校验避免 RRF 相对排名误杀）；重摄取 embed 失败保留旧分块
+    （W8）；单字中文查询子串加分（W9）；NaN salience 归 0.5（W10）；画像 id 超长 md5 折叠
+    （R4-3）；列表排序 `memory_id DESC` 并列（R4-5）；MySQL 时间戳微秒精度（R4-7）。
+  - 文件/路由/工具：`bindThread` 不覆写他人线程（S5）；SQLite 还原 `created_at`（S7）；
+    上传文件名 255 上限（S8）；无主遗留附件仅撤销端点放行（R4-10）；MySQL filestore 补
+    `thread_id` 索引（R4-2b）；附件截断提示带字符数（P05）；planner replan 保留 pending
+    （P03/P11）、首次解析失败带反馈重试（P09）；单字查询相关性回退（P10）；`//`/`%` 除零
+    可读错误（P12）；`formatWebContext` 条目粒度截断 + 省略标记（P13）；SSE 生产者兜底
+    `Throwable`（S2）；CLI `--thread-id` 启动前校验（R2-06）。
+  - N/A 登记：X3/X8/X10/P02（Java 无 tool_routing / verification / ToolResilience）、
+    R2-10（无 python_repl）、W7（Java rerank 为本地 embedding 短名单）、R2-07（无 pydantic
+    ValidationError，由 SettingsError/ThreadIdError exit 2 覆盖）。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）
 

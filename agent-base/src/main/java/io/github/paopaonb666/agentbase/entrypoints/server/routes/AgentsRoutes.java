@@ -536,12 +536,15 @@ public class AgentsRoutes {
         String rawMessage = body.message() == null ? "" : body.message();
         String title = regenerate || rawMessage.isEmpty() ? userThreadId
                 : rawMessage.substring(0, Math.min(60, rawMessage.length()));
+        boolean preexisting = treeStore.getThreadIndex(fullThreadId) != null;
         var claimed = treeStore.claimThreadIndex(
                 io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord.create(
                         fullThreadId, userId, module, title));
         if (!claimed.userId().equals(userId)) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
         }
+        // C7：本次新插的索引行在树写失败时回滚（刷新型认领不回滚）。
+        boolean claimedFresh = !preexisting;
         // 树写用请求模块图（消息面与线程命名空间一致；mode=plan 的轮也挂
         // 在请求模块名下——决策 5）。
         CompiledGraph messageGraph = runtime.graph(module);
@@ -630,9 +633,28 @@ public class AgentsRoutes {
                     path.subList(0, path.size() - 1));
             return humanNode.nodeId();
         } catch (TreeService.TreeBusyError e) {
+            rollbackFreshClaim(treeStore, claimedFresh, fullThreadId);
             throw new HttpError(503, ErrorCode.THREAD_BUSY, e.getMessage());
         } catch (TreeNodes.TreeError e) {
+            rollbackFreshClaim(treeStore, claimedFresh, fullThreadId);
             throw new HttpError(400, ErrorCode.BAD_REQUEST, e.getMessage());
+        } catch (RuntimeException e) {
+            rollbackFreshClaim(treeStore, claimedFresh, fullThreadId);
+            throw e;
+        }
+    }
+
+    /** C7：树写失败时回滚本次新插的索引行（失败静默，下次认领自愈）。 */
+    private static void rollbackFreshClaim(
+            io.github.paopaonb666.agentbase.core.storage.CoreStore treeStore,
+            boolean claimedFresh, String fullThreadId) {
+        if (!claimedFresh) {
+            return;
+        }
+        try {
+            treeStore.deleteThreadIndex(fullThreadId);
+        } catch (RuntimeException ignored) {
+            // 回滚自身失败静默——索引行可在下次认领时被刷新自愈。
         }
     }
 
@@ -1819,7 +1841,10 @@ public class AgentsRoutes {
                 // 头部只留文件名与格式（目录 #15）：页数/字符数对模型价值
                 // 极低，逐文件 ~15 字符的注入成本白付。
                 String truncatedNote = info.truncated()
-                        ? "\n\n（注：以上内容因长度已截断，完整内容请用 knowledge_search 检索）"
+                        && info.textLen() > CharMetrics.len(info.extractedText())
+                        ? "\n[注意：正文已截断至 " + CharMetrics.len(info.extractedText())
+                                + " 字符，原始共 " + info.textLen()
+                                + " 字符]（完整内容请用 knowledge_search 检索）"
                         : "";
                 blocks.add("[附件文件：" + info.filename() + "（" + info.format() + "）]\n"
                         + info.extractedText() + truncatedNote);

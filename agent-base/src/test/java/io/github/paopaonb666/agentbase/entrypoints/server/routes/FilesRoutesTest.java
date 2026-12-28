@@ -401,4 +401,49 @@ class FilesRoutesTest {
         assertTrue(ids.contains("f1"), "真实上传文件保留：" + ids);
         assertTrue(!ids.contains("f2"), "哨兵行必须被排除：" + ids);
     }
+
+    @Test
+    void unownedLegacyFileIsReadableOnlyByRevoke() throws Exception {
+        // R4-10：遗留无主行（user_id=''）仅撤销端点放行；读面 404 掩蔽。
+        Settings settings = Settings.load(Map.of("ENV", "development"));
+        io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo unowned =
+                new io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo(
+                        "f1", "", "chat", "", "doc.txt", "txt", null, null, false, 4,
+                        "", "正文", "正文".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Object store = Proxy.newProxyInstance(
+                io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore.class
+                        .getClassLoader(),
+                new Class<?>[]{io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore.class},
+                (proxy, method, args) -> {
+                    if ("getMany".equals(method.getName())) {
+                        return List.of(unowned);
+                    }
+                    if ("deleteFile".equals(method.getName())) {
+                        return true;
+                    }
+                    if (method.getReturnType() == int.class) {
+                        return 0;
+                    }
+                    if (method.getReturnType() == long.class) {
+                        return 0L;
+                    }
+                    if (method.getReturnType() == boolean.class) {
+                        return false;
+                    }
+                    return null;
+                });
+        AgentRuntime runtime = buildRuntime(settings, store);
+        FilesRoutes routes = new FilesRoutes(runtime, PASS_THROUGH_AUTH);
+
+        HttpError preview = httpErrorOf(() -> routes.previewFile("chat", "f1", "u1",
+                null, null, null));
+        assertEquals(404, preview.status(), "读面不得放行无主遗留行");
+        HttpError raw = httpErrorOf(() -> routes.rawFile("chat", "f1", "u1",
+                null, null, null));
+        assertEquals(404, raw.status());
+
+        Map<String, Object> revoked = routes.revokeFile("chat", "f1", "u1",
+                null, null, null);
+        assertEquals(Boolean.TRUE, revoked.get("deleted"), "撤销端点放行无主遗留行");
+    }
 }

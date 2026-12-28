@@ -476,4 +476,43 @@ class LangChain4jRuntimeTest {
         assertFalse(Metrics.context().renderContextMetrics().contains("model=\"" + model + "\""),
                 "window=0 不应产生压力键");
     }
+
+    @Test
+    void failedInvokeStillRecordsUsageCallWithNullUsage() {
+        // X6：失败调用同样计次（token 按 0 记）。
+        ScriptedModels.ScriptedChatModel chat = new ScriptedModels.ScriptedChatModel(List.of(
+                ScriptedModels.ScriptedResponse.failing(new IllegalStateException("boom"))));
+        List<String> models = new ArrayList<>();
+        List<TokenUsage> usages = new ArrayList<>();
+        LangChain4jRuntime runtime = new LangChain4jRuntime(chat, null, "scripted-main", false,
+                (model, usage) -> {
+                    models.add(model);
+                    usages.add(usage);
+                });
+        assertThrows(IllegalStateException.class, () -> runtime.invoke(MESSAGES));
+        assertEquals(List.of("scripted-main"), models);
+        assertEquals(1, usages.size());
+        org.junit.jupiter.api.Assertions.assertNull(usages.get(0));
+    }
+
+    @Test
+    void failedStreamStillRecordsUsageCallWithNullUsage() {
+        ScriptedModels.ScriptedStreamingModel streaming =
+                new ScriptedModels.ScriptedStreamingModel(List.of(
+                        ScriptedModels.ScriptedResponse.failing(
+                                new IllegalStateException("stream boom"))));
+        List<String> models = new ArrayList<>();
+        List<TokenUsage> usages = new ArrayList<>();
+        LangChain4jRuntime runtime = new LangChain4jRuntime(
+                new ScriptedModels.ScriptedChatModel(List.of()), streaming, "scripted-main",
+                false, (model, usage) -> {
+                    models.add(model);
+                    usages.add(usage);
+                });
+        assertThrows(IllegalStateException.class,
+                () -> runtime.stream(MESSAGES, List.of(), delta -> {}));
+        assertEquals(List.of("scripted-main"), models);
+        assertEquals(1, usages.size());
+        org.junit.jupiter.api.Assertions.assertNull(usages.get(0));
+    }
 }

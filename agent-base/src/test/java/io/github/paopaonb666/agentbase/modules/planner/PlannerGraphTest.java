@@ -353,6 +353,7 @@ class PlannerGraphTest {
     void unparseablePlanFallsBackToSingleTask() {
         ScriptedModel model = new ScriptedModel(
                 AiMessage.from("我觉得应该分两步：先查再写（不是 JSON）"),
+                AiMessage.from("还是不是 JSON"),
                 AiMessage.from("兜底执行的结果"),
                 AiMessage.from("综合完成"));
         CompiledGraph graph = PlannerGraphs.buildPlannerGraph(
@@ -833,5 +834,62 @@ class PlannerGraphTest {
         assertTrue(round3.stream().anyMatch(m -> m instanceof ToolExecutionResultMessage t
                         && t.text().contains("{\"n\":2}")),
                 "最近工具结果保留");
+    }
+
+    @Test
+    void replanKeepsPendingTasksAndFeedsThemToPrompt() {
+        // P03/P11：pending 目标进 replan 输入且并入计划（此前双重丢弃）。
+        ScriptedModel model = new ScriptedModel(
+                AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}, {\"id\": 2, \"goal\": \"B\"}, {\"id\": 3, \"goal\": \"C\"}]"),
+                AiMessage.from(""), // execute A：空输出 → 原地重试
+                AiMessage.from(""), // 重试仍空 → 门改判 failed
+                AiMessage.from("[{\"id\": 1, \"goal\": \"D\"}]"), // replan
+                AiMessage.from("D 的结果"),
+                AiMessage.from("B 的结果"),
+                AiMessage.from("C 的结果"),
+                AiMessage.from("最终答复"));
+        Settings settings = new Settings();
+        settings.planner.maxSubtasks = 3;
+        CompiledGraph graph = PlannerGraphs.buildPlannerGraph(new AgentModule.ModuleContext(
+                settings, model, new InMemoryCheckpointer(), List.of(), null, null));
+        List<Object> events = new ArrayList<>();
+        GraphState result = graph.stream(
+                new GraphState(List.of(UserMessage.from("做 A B C")), Map.of()),
+                new RunConfig("planner:t1", "u1", 25),
+                events::add);
+
+        List<Map<String, Object>> tasks = result.getOrDefault(PlannerState.TASKS, List.of());
+        assertEquals(List.of("D", "B", "C"),
+                tasks.stream().map(t -> PlannerState.str(t, PlannerState.GOAL)).toList(),
+                "done + 新任务 + pending 合并");
+        boolean promptHasPending = model.received.stream()
+                .flatMap(List::stream)
+                .filter(m -> m instanceof UserMessage)
+                .map(m -> ((UserMessage) m).singleText())
+                .anyMatch(text -> text.contains("尚未开始") && text.contains("#2 B")
+                        && text.contains("#3 C"));
+        assertTrue(promptHasPending, "replan 提示应包含 pending 目标");
+    }
+
+    @Test
+    void planParseFailureRetriesWithFeedbackBeforeFallback() {
+        // P09：首次解析失败带错误反馈重试一次，第二次成功则用重试结果。
+        ScriptedModel model = new ScriptedModel(
+                AiMessage.from("不是 JSON"),
+                AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}]"),
+                AiMessage.from("A 的结果"),
+                AiMessage.from("最终答复"));
+        CompiledGraph graph = PlannerGraphs.buildPlannerGraph(
+                ctx(model, new InMemoryCheckpointer(), null));
+        GraphState result = graph.stream(
+                new GraphState(List.of(UserMessage.from("做 A")), Map.of()),
+                new RunConfig("planner:t1", "u1", 25),
+                event -> { });
+        List<Map<String, Object>> tasks = result.getOrDefault(PlannerState.TASKS, List.of());
+        assertEquals(1, tasks.size());
+        assertEquals("A", tasks.get(0).get(PlannerState.GOAL));
+        String retryPrompt = ((UserMessage) model.received.get(1).get(0)).singleText();
+        assertTrue(retryPrompt.contains("你上次的输出无法解析为 JSON 数组"), retryPrompt);
+        assertTrue(retryPrompt.contains("不是 JSON"), retryPrompt);
     }
 }

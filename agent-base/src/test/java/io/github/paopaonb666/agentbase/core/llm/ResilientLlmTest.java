@@ -136,6 +136,31 @@ class ResilientLlmTest {
     }
 
     @Test
+    void nonTransientHttp4xxIsNotRetriedAndFallsBack() {
+        // X4：确定性 4xx 不重试——快档一次 400 后直接回退主力。
+        ScriptedModels.ScriptedRuntime fast = ScriptedModels.ScriptedRuntime.fast(
+                List.of(ScriptedModels.ScriptedResponse.failing(
+                        new dev.langchain4j.exception.HttpException(400, "bad request"))));
+        ScriptedModels.ScriptedRuntime main = ScriptedModels.ScriptedRuntime.main(
+                List.of(ScriptedModels.ScriptedResponse.of("main answer")));
+        assertEquals("main answer", resilient(fast, main, "split").invoke(MESSAGES));
+        assertEquals(1, fast.chatModel.received().size(), "400 不得重试");
+        assertEquals(1, main.chatModel.received().size(), "回退恰好一次");
+    }
+
+    @Test
+    void allMainNonTransientHttp4xxThrowsImmediately() {
+        ScriptedModels.ScriptedRuntime main = ScriptedModels.ScriptedRuntime.main(
+                List.of(ScriptedModels.ScriptedResponse.failing(
+                        new dev.langchain4j.exception.HttpException(401, "unauthorized"))));
+        ResilientLlm llm = new ResilientLlm(null, main, 1, "all_main",
+                ResilientLlm.DEFAULT_MAX_RETRIES, 0.0);
+        assertThrows(dev.langchain4j.exception.HttpException.class,
+                () -> llm.invoke(MESSAGES));
+        assertEquals(1, main.chatModel.received().size(), "401 不得重试");
+    }
+
+    @Test
     void allMainThrowsLastScriptedErrorAfterExhaustion() {
         // 无回退（all_main）：重试耗尽后原样抛最后一次错误。
         ScriptedModels.ScriptedRuntime main = ScriptedModels.ScriptedRuntime.main(
@@ -207,7 +232,7 @@ class ResilientLlmTest {
     @Test
     void usageSinkDeliversFallbackCallToo() {
         // 回退到主力的那次成功调用同样投递 usage（成本计量不漏主力账）；
-        // 失败的快档调用抛在 sink 之前，不产生条目。
+        // X6：失败的快档调用也计次（usage=null → 0 token）。
         List<String> models = new java.util.ArrayList<>();
         BiConsumer<String, TokenUsage> sink = (model, usage) -> models.add(model + ":" + usage);
         ScriptedModels.ScriptedRuntime fast = new ScriptedModels.ScriptedRuntime(
@@ -217,6 +242,7 @@ class ResilientLlmTest {
                 List.of(ScriptedModels.ScriptedResponse.of("main answer", new TokenUsage(1, 2))),
                 "scripted-main", false, sink);
         assertEquals("main answer", resilient(fast, main, "split").invoke(MESSAGES));
-        assertEquals(List.of("scripted-main:" + new TokenUsage(1, 2)), models);
+        assertEquals(List.of("scripted-fast:null", "scripted-fast:null", "scripted-fast:null",
+                "scripted-main:" + new TokenUsage(1, 2)), models);
     }
 }

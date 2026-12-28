@@ -83,12 +83,17 @@ public final class SearchPipeline {
     public static double scoreRelevance(SearchResult result, String query) {
         // #244：分词改用基座公共件（ASCII 词 + CJK 二元组）——中文查询此前
         // 被空白切分切成不出词项，排序退化为引擎原始序。
+        List<String> allTerms = io.github.paopaonb666.agentbase.core.text.QueryTerms.tokenize(
+                query.toLowerCase());
         List<String> terms = new ArrayList<>();
-        for (String t : io.github.paopaonb666.agentbase.core.text.QueryTerms.tokenize(
-                query.toLowerCase())) {
+        for (String t : allTerms) {
             if (t.length() > 1) {
                 terms.add(t);
             }
+        }
+        if (terms.isEmpty()) {
+            // P10：单字中文查询 bigram 切空——回退单字词项，避免相关性恒 0。
+            terms.addAll(allTerms);
         }
         if (terms.isEmpty()) {
             return 0.0;
@@ -220,18 +225,25 @@ public final class SearchPipeline {
         if (a.size() != b.size() || a.isEmpty()) {
             return null;
         }
+        // 数值稳定（1052c65）：按各自 max|xi| 重缩放，避免下溢/溢出。
+        double scaleA = 0.0;
+        double scaleB = 0.0;
+        for (int i = 0; i < a.size(); i++) {
+            scaleA = Math.max(scaleA, Math.abs(a.get(i)));
+            scaleB = Math.max(scaleB, Math.abs(b.get(i)));
+        }
+        if (scaleA == 0.0 || scaleB == 0.0) {
+            return null;
+        }
         double dot = 0.0;
         double normA = 0.0;
         double normB = 0.0;
         for (int i = 0; i < a.size(); i++) {
-            double x = a.get(i);
-            double y = b.get(i);
+            double x = a.get(i) / scaleA;
+            double y = b.get(i) / scaleB;
             dot += x * y;
             normA += x * x;
             normB += y * y;
-        }
-        if (normA == 0.0 || normB == 0.0) {
-            return null;
         }
         return dot / (Math.sqrt(normA) * Math.sqrt(normB));
     }
@@ -252,17 +264,53 @@ public final class SearchPipeline {
         if (results.isEmpty()) {
             return "";
         }
-        // 与 Python 侧逐行同构：首行带 \n、每条结果后跟一个空行、\n join。
-        List<String> lines = new ArrayList<>(results.size() * 4 + 2);
-        lines.add("以下是从互联网搜索到的相关信息：\n");
-        for (SearchResult r : results) {
-            lines.add("[" + r.position() + "] " + r.title());
-            lines.add("    URL: " + r.url());
-            lines.add("    摘要: " + CharMetrics.head(r.snippet(), SNIPPET_MAX_CHARS));
-            lines.add("");
+        String header = "以下是从互联网搜索到的相关信息：\n";
+        String footer = "\n（回答引用以上来源时，请用 [n] 标注对应序号）";
+        // P13：条目粒度截断——末尾 [:4000] 兜底会在条目中间静默截断；
+        // 超预算的条目整条省略并标注剩余条数，总预算含尾行引用。
+        List<String> blocks = new ArrayList<>();
+        int omitted = 0;
+        for (int i = 0; i < results.size(); i++) {
+            SearchResult r = results.get(i);
+            String block = "[" + r.position() + "] " + r.title() + "\n"
+                    + "    URL: " + r.url() + "\n"
+                    + "    摘要: " + CharMetrics.head(r.snippet(), SNIPPET_MAX_CHARS) + "\n";
+            List<String> trial = new ArrayList<>(blocks);
+            trial.add(block);
+            if (CharMetrics.len(renderWebContext(header, footer, trial, 0)) > WEB_CONTEXT_MAX_CHARS) {
+                omitted = results.size() - i;
+                break;
+            }
+            blocks.add(block);
         }
-        lines.add("（回答引用以上来源时，请用 [n] 标注对应序号）");
-        String rendered = String.join("\n", lines);
-        return CharMetrics.head(rendered, WEB_CONTEXT_MAX_CHARS);
+        String rendered = renderWebContext(header, footer, blocks, omitted);
+        while (CharMetrics.len(rendered) > WEB_CONTEXT_MAX_CHARS && !blocks.isEmpty()) {
+            blocks.remove(blocks.size() - 1);
+            omitted++;
+            rendered = renderWebContext(header, footer, blocks, omitted);
+        }
+        return rendered;
+    }
+
+    private static String renderWebContext(String header, String footer,
+                                           List<String> blocks, int omitted) {
+        StringBuilder sb = new StringBuilder(header);
+        if (!blocks.isEmpty()) {
+            sb.append('\n');
+            for (int i = 0; i < blocks.size(); i++) {
+                if (i > 0) {
+                    sb.append('\n');
+                }
+                sb.append(blocks.get(i));
+            }
+        }
+        if (omitted > 0) {
+            if (!blocks.isEmpty()) {
+                sb.append('\n');
+            }
+            sb.append("…（后续 ").append(omitted).append(" 条已省略）");
+        }
+        sb.append(footer);
+        return sb.toString();
     }
 }
