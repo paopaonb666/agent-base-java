@@ -29,6 +29,9 @@ public final class Observability {
     /** 本模块配置的 appender 名：重复调用 setup 时是替换而非复制。 */
     private static final String HANDLER_NAME = "agent_base.console";
 
+    /** 日志外送队列（ADR-015）的 appender 挂在 root 上的名字。 */
+    public static final String LOG_QUEUE_HANDLER_NAME = "agent_base.logqueue";
+
     /** 返回当前线程的请求 ID（未设置时返回 ""）。 */
     public static String requestId() {
         String rid = MDC.get(REQUEST_ID_KEY);
@@ -140,12 +143,24 @@ public final class Observability {
      * 开发。幂等：重复调用复用具名 appender（对应 Python 的具名 handler）。
      */
     public static synchronized void setupLogging(boolean jsonLines) {
+        setupLogging(jsonLines, null);
+    }
+
+    /**
+     * 配置 root logger：控制台格式 + 可选的日志外送 appender（ADR-015）。
+     * {@code logQueueAppender} 为 null 时摘掉已挂的外送 appender——未启用
+     * 的部署与测试重配都走这里，保持幂等。
+     */
+    public static synchronized void setupLogging(
+            boolean jsonLines,
+            ch.qos.logback.core.Appender<ch.qos.logback.classic.spi.ILoggingEvent> logQueueAppender) {
         try {
             ch.qos.logback.classic.LoggerContext ctx =
                     (ch.qos.logback.classic.LoggerContext) org.slf4j.LoggerFactory.getILoggerFactory();
             ch.qos.logback.classic.Logger root =
                     ctx.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
             ch.qos.logback.core.ConsoleAppender<?> existing = null;
+            ch.qos.logback.core.Appender<ch.qos.logback.classic.spi.ILoggingEvent> existingQueue = null;
             java.util.Iterator<ch.qos.logback.core.Appender<ch.qos.logback.classic.spi.ILoggingEvent>> it =
                     root.iteratorForAppenders();
             while (it.hasNext()) {
@@ -153,7 +168,8 @@ public final class Observability {
                 if (HANDLER_NAME.equals(appender.getName())) {
                     existing = (ch.qos.logback.core.ConsoleAppender<ch.qos.logback.classic.spi.ILoggingEvent>)
                             (ch.qos.logback.core.ConsoleAppender<?>) appender;
-                    break;
+                } else if (LOG_QUEUE_HANDLER_NAME.equals(appender.getName())) {
+                    existingQueue = appender;
                 }
             }
             ch.qos.logback.core.ConsoleAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
@@ -172,6 +188,19 @@ public final class Observability {
             } else {
                 appender.stop();
                 appender.start();
+            }
+            if (existingQueue != logQueueAppender) {
+                if (existingQueue != null) {
+                    root.detachAppender(existingQueue);
+                    existingQueue.stop();
+                }
+                if (logQueueAppender != null) {
+                    if (!logQueueAppender.isStarted()) {
+                        logQueueAppender.setContext(ctx);
+                        logQueueAppender.start();
+                    }
+                    root.addAppender(logQueueAppender);
+                }
             }
             root.setLevel(ch.qos.logback.classic.Level.INFO);
         } catch (LinkageError e) {

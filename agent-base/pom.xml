@@ -61,6 +61,13 @@
       <groupId>io.lettuce</groupId>
       <artifactId>lettuce-core</artifactId>
     </dependency>
+    <!-- 日志外送队列（ADR-015）：RabbitMQ Java 客户端。版本随
+         spring-boot-dependencies BOM（Boot 3.3 → amqp-client 5.21.x）。
+         LOG_QUEUE_ENABLED=false 时不建连、不起线程、不挂 appender。 -->
+    <dependency>
+      <groupId>com.rabbitmq</groupId>
+      <artifactId>amqp-client</artifactId>
+    </dependency>
     <!-- 测试。 -->
     <dependency>
       <groupId>org.junit.jupiter</groupId>

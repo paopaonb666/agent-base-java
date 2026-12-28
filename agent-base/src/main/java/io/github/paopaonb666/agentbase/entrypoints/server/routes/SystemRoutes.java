@@ -246,6 +246,12 @@ public class SystemRoutes {
                 components.put("redis", "error");
             }
         }
+        // 日志外送队列（ADR-015）：未启用即缺席（同 Redis 口径）；启用时最近
+        // 一次连接/发布失败 → error → degraded。队列不可达不阻塞请求，HTTP 仍 200。
+        var logQueue = runtime.logQueue();
+        if (logQueue != null) {
+            components.put("log_queue", logQueue.health());
+        }
         // MCP（#29）：启用即承诺——server 断开即 degraded（模型面已缺工具，
         // 惰性重连在下次调用自愈）。未启用组件缺席（与 memory 可选先例同构）。
         var mcpHealth = runtime.mcpServerHealth();
@@ -302,6 +308,10 @@ public class SystemRoutes {
                 + Metrics.events().renderEventDropMetrics()
                 + Metrics.context().renderContextMetrics()
                 + Metrics.renderEmbeddingCooldownMetrics();
+        if (runtime != null && runtime.logQueue() != null) {
+            runtime.logQueue().refreshDepth();
+            body += runtime.logQueue().renderMetrics(false);
+        }
         return ResponseEntity.ok().contentType(MediaType.parseMediaType(
                 "text/plain; version=0.0.4; charset=utf-8")).body(body);
     }

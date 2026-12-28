@@ -17,17 +17,18 @@ Java 提交历史），后续独立演进；与 Python 实现的差异登记在
 ├── pom.xml                # 父 POM（版本集中在 dependencyManagement）
 ├── mvn-settings.xml       # 项目级 Maven 设置（阿里云 https 镜像 + 正确的本地仓库）
 ├── Dockerfile             # 多阶段构建（Maven builder + JRE runtime）
-├── docker-compose.yml     # MySQL + Redis + app（本地/单机部署）
+├── docker-compose.yml     # MySQL + Redis + RabbitMQ（可选）+ app（本地/单机部署）
 ├── agent-base/            # 基座（对应 Python src/agent_base）
 │   ├── core/              # config（配置契约）/ contracts / registry / llm / bootstrap
 │   │                      # · context（上下文引擎）/ graphs（共享图工厂）/ graph（迷你图运行时★）
 │   │                      # · tools（工具池）/ storage（thread_index+plan_snapshots）
 │   │                      # · memory（ServiceLoader SPI 装配点）
 │   ├── extensions/        # observability / events（SSE 契约）/ metrics / toollog
-│   │                      # / filestore / collab（supervisor）
+│   │                      # / filestore / collab（supervisor）/ logqueue（ADR-015）
 │   ├── toolkit/           # current_time / calculator / json_query / web_search(Tavily) / parsing
 │   ├── modules/           # chat / writer / hello / planner（与 Python 侧一一对应）
 │   └── entrypoints/       # cli（java -jar）+ server（Spring Boot：routes/auth/sse）
+│                          # + logconsumer（独立日志消费主类）
 └── agent-base-memory/     # 记忆子系统（对应 Python packages/agent-base-memory，独立发行包）
     └── memory/
         ├── store/         # 六张记忆表模型 + MemoryStore SPI + InMemory/Mysql
@@ -79,6 +80,11 @@ java -jar agent-base/target/agent-base-0.3.0-exec.jar --version
 
 # SSE 服务（默认 8000 端口，与 Python 版相同的端点表）
 java -jar agent-base-memory/target/agent-base-memory-0.3.0-exec.jar --server
+
+# 日志外送消费程序（ADR-015，可选；需先设 LOG_QUEUE_ENABLED=true 并起 RabbitMQ）
+java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.logconsumer.LogConsumerMain \
+  -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
+  org.springframework.boot.loader.launch.PropertiesLauncher --out ./logs
 ```
 
 **`--server` 旗标的语境说明（#281，事实以 CliMain 现码为准）**：`--server`
@@ -178,5 +184,5 @@ python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8000
 - [`docs/java-differences.md`](docs/java-differences.md)：Java ↔ Python 差异登记簿
 - [`docs/adr/004-java-mini-graph-engine.md`](docs/adr/004-java-mini-graph-engine.md)：Java 侧迷你图运行时决策
 - [`docs/adr/007-inprocess-scheduler.md`](docs/adr/007-inprocess-scheduler.md)：进程内事件触发器与保留期清理（W1.5）
-- [`docs/deployment.md`](docs/deployment.md)：部署与配置说明
+- [`docs/deployment.md`](docs/deployment.md)：部署与配置说明（§4c 日志外送队列）
 - [`CHANGELOG.md`](CHANGELOG.md)：版本变更记录

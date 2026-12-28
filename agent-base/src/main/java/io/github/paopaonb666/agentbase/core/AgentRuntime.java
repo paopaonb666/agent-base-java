@@ -69,6 +69,11 @@ public final class AgentRuntime {
      * 承载成本计数 / nonce / 分布式锁 / 注入快照 / SSE 镜像的共享面。
      */
     private final io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis;
+    /**
+     * 日志外送队列（ADR-015）：null = LOG_QUEUE_ENABLED=false（不建连、不起
+     * 线程、不挂 appender）；非 null 时是进程级资源，不随快档视图复制。
+     */
+    private final io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue;
     // 惰性缓存被并发 HTTP 请求线程读写（Python dict 有事件循环串行化 +
     // GIL 兜底；Java 侧必须自己保证并发安全——LinkedHashMap 并发 put 可
     // 能丢条目甚至损坏结构）。
@@ -110,6 +115,18 @@ public final class AgentRuntime {
                  io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly,
                  CompactionService compaction,
                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
+        this(settings, llm, modules, tools, checkpointer, toolRecorder, fileStore, memory,
+                threadIndex, planStore, mcpAssembly, compaction, redis, null);
+    }
+
+    AgentRuntime(Settings settings, ModelRuntime llm, Map<String, AgentModule> modules,
+                 ToolPool tools, Checkpointer checkpointer, ToolCallRecorder toolRecorder,
+                 UploadedFileStore fileStore, AgentModule.MemoryServicePort memory,
+                 CoreStore threadIndex, AgentModule.PlanStorePort planStore,
+                 io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly,
+                 CompactionService compaction,
+                 io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
+                 io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue) {
         this.settings = settings;
         this.llm = llm;
         this.modules = modules;
@@ -123,6 +140,7 @@ public final class AgentRuntime {
         this.mcpAssembly = mcpAssembly;
         this.compaction = compaction;
         this.redis = redis;
+        this.logQueue = logQueue;
     }
 
     /** 请求的模块不在 AGENT_MODULES 清单中（入口层据此给出友好报错）。 */
@@ -157,6 +175,14 @@ public final class AgentRuntime {
      */
     public io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis() {
         return redis;
+    }
+
+    /**
+     * 日志外送队列句柄（ADR-015）：null = LOG_QUEUE_ENABLED=false（/health
+     * 据此省略 log_queue 组件，与 memory/redis 可选先例同构）。
+     */
+    public io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue() {
+        return logQueue;
     }
 
     /**
@@ -328,6 +354,10 @@ public final class AgentRuntime {
         if (redis != null) {
             redis.close();
         }
+        // 日志外送队列放最后关：其他组件关闭时打的日志仍能被外送。
+        if (logQueue != null) {
+            logQueue.close();
+        }
     }
 
     /** 根据 settings 创建运行时；配置错误时快速失败。 */
@@ -490,10 +520,14 @@ public final class AgentRuntime {
         timeouts.putAll(mcp.timeouts());
         ToolPool pool = ToolPool.build(moduleTools(modules), extraTools,
                 resolved.toolkit.timeoutSeconds, timeouts, recorder);
+        // 日志外送队列（ADR-015）：默认关闭即 null（不建连、不起线程）；
+        // 启用后连不上 RabbitMQ 不阻塞启动——后台线程自动重连。
+        io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue =
+                io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarders.build(resolved.logQueue);
         return new AgentRuntime(resolved, llm, modules, pool, checkpointer, recorder,
                 fileStore, memoryService, coreStore,
                 coreStore == null ? null : new io.github.paopaonb666.agentbase.core.storage.PlanStoreAdapter(coreStore),
-                mcp, compaction, redis);
+                mcp, compaction, redis, logQueue);
     }
 
     private static java.util.List<AgentTool> moduleTools(Map<String, AgentModule> modules) {

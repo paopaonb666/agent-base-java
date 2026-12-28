@@ -181,6 +181,29 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
     活跃、单条失败隔离、树锁跳过、`listIdleThreads`、`deleteOlderThan`、
     `purgeAudit` 已在 W1.5 落地；本波收口 DELETE 端点并更新级联顺序测试。
 
+- W2.5 日志外送队列（ADR-015，对齐 Python `2cf721d` + WP3 增强）：
+  - 新增 `extensions/logqueue`：`LOG_QUEUE_*` 配置节（默认关闭；`LOG_QUEUE_VHOST`、
+    `LOG_QUEUE_RETENTION_DAYS`、production 占位密码拒绝、URL scheme / 名称 /
+    vhost / 正值校验）；Logback appender `agent_base.logqueue` 补 `request_id`
+    → 一行 JSON（`ts/level/logger/request_id/trace_id/thread_id/user_id/message/
+    exc_info/host/pid`，message/exc_info 截断 65536 + `…[truncated]`，孤立代理
+    字符 JSON unicode 转义）→ 有界队列 → 后台线程 `log-queue` 凑批发布 +
+    publisher confirm + 退避重连；连不上不阻塞启动；`/health` `log_queue`
+    组件；`/metrics` `log_queue_*`（含 `log_queue_ready` 深度缓存）。
+  - 独立日志消费主类 `entrypoints.logconsumer.LogConsumerMain`（`--out` /
+    `--batch-size` / `--once` / `--max-write-failures` / `--quiet`）；`JsonlSink`
+    按本地日期写盘、孤立代理字符转义、`LOG_QUEUE_RETENTION_DAYS` 清理；写盘
+    失败上限 5 次后 ack 丢弃并告警；持续模式断线/首连失败退避重连。
+  - 新增 `com.rabbitmq:amqp-client` 依赖（版本随 Spring Boot BOM）；compose
+    增加 `rabbitmq:4-management` 的 `logqueue` 服务（app 只等 `service_started`）；
+    `.env.example` 与 `docs/deployment.md` §4c 补齐；`docs/java-differences.md`
+    登记 W2.5/W2.6。
+  - 质量基线：全量测试 1224 全绿（992 基座 + 232 记忆包）；JaCoCo 双 bundle
+    行覆盖门通过（0.8352 / 0.8207）。
+- W2.6 其他项：文档解析 offload 在 Java Spring MVC 阻塞模型下已满足（W2.1
+  登记）；SSE 镜像异步有序已在 W2.1 落地；`purge_thread_data` 抽取已在 W2.4
+  落地；tests/CI 的 Python 专属项登记 N/A。
+
 ### 显式未迁移（启动期专项报错，非静默缺席）
 
 - `python_repl` 工具（exec 级隔离语义未承诺）、DuckDuckGo 搜索引擎

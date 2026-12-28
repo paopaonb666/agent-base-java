@@ -150,7 +150,8 @@ public final class CliMain {
         Settings settings = Settings.load(java.util.Map.of());
         AgentRuntime runtime = AgentRuntime.create(settings);
         try {
-            Observability.setupLogging(settings.observability.logJson);
+            Observability.setupLogging(settings.observability.logJson,
+                    runtime.logQueue() == null ? null : runtime.logQueue().appender());
             Observability.logTracingConfig();
             String threadId = threadIdArg != null ? threadIdArg
                     : UUID.randomUUID().toString().replace("-", "").substring(0, 12);
