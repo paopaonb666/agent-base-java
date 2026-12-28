@@ -351,18 +351,53 @@ public class MemoryApiController {
      * {@link MemoryStore.OpsCursor}）。取满 limit 时响应追加
      * {@code next_before}（末行的「秒:op_id」）；不足 limit 不带。
      */
+    /** 八参形态（before 游标；无 mapping 注解，兼容旧调用方/测试）。 */
+    public Map<String, Object> audit(int limit, String thread, Double since, String before,
+                                     String userIdHeader, String sigHeader,
+                                     String tsHeader, String nonceHeader) {
+        MemoryService memory = service();
+        String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
+        int effectiveLimit = Math.min(Math.max(limit, 1), 200);
+        return auditCursorPage(memory, userId, thread, since, before, effectiveLimit);
+    }
+
     @GetMapping("/audit")
     public Map<String, Object> audit(@RequestParam(value = "limit", defaultValue = "50") int limit,
                                      @RequestParam(value = "thread", required = false) String thread,
                                      @RequestParam(value = "since", required = false) Double since,
+                                     @RequestParam(value = "until", required = false) Double until,
                                      @RequestParam(value = "before", required = false) String before,
+                                     @RequestParam(value = "offset", defaultValue = "0") int offset,
                                      @RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
                                      @RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
                                      @RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
                                      @RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
         MemoryService memory = service();
         String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
+        if (since != null && until != null && until < since) {
+            throw new HttpError(400, "until must be >= since");
+        }
         int effectiveLimit = Math.min(Math.max(limit, 1), 200);
+        if (before != null && !before.isBlank()) {
+            return auditCursorPage(memory, userId, thread, since, before, effectiveLimit);
+        }
+        int pageOffset = Math.max(0, offset);
+        List<io.github.paopaonb666.agentbase.memory.store.Models.MemoryOp> ops =
+                memory.listOps(userId, thread, since, until, pageOffset, effectiveLimit + 1);
+        boolean hasMore = ops.size() > effectiveLimit;
+        List<io.github.paopaonb666.agentbase.memory.store.Models.MemoryOp> pageOps =
+                hasMore ? ops.subList(0, effectiveLimit) : ops;
+        List<Map<String, Object>> items = pageOps.stream()
+                .map(io.github.paopaonb666.agentbase.memory.store.Models.MemoryOp::toDict)
+                .toList();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ops", items);
+        out.put("next_offset", hasMore ? pageOffset + effectiveLimit : null);
+        return out;
+    }
+
+    private Map<String, Object> auditCursorPage(MemoryService memory, String userId, String thread,
+                                                Double since, String before, int effectiveLimit) {
         MemoryStore.OpsCursor cursor = parseCursor(before);
         List<io.github.paopaonb666.agentbase.memory.store.Models.MemoryOp> ops =
                 memory.listOps(userId, thread, since, cursor, effectiveLimit);

@@ -41,19 +41,35 @@ public final class WebFilters {
                     && AuthBackends.REQUEST_ID_RE.matcher(incoming).matches()
                     ? incoming
                     : Observability.newRequestId();
+            String incomingTrace = Observability.parseTraceparent(req.getHeader("traceparent"));
+            String traceId = incomingTrace.isEmpty() ? Observability.newTraceId() : incomingTrace;
+            String userId = req.getHeader("X-User-Id");
             // MDC 直接装/卸（withRequestId 的 Runnable 形态无法透传受检异常）。
             String previous = org.slf4j.MDC.get(Observability.REQUEST_ID_KEY);
+            String previousTrace = org.slf4j.MDC.get(Observability.TRACE_ID_KEY);
+            String previousUser = org.slf4j.MDC.get(Observability.USER_ID_KEY);
             org.slf4j.MDC.put(Observability.REQUEST_ID_KEY, requestId);
+            org.slf4j.MDC.put(Observability.TRACE_ID_KEY, traceId);
+            if (userId != null && AuthBackends.REQUEST_ID_RE.matcher(userId).matches()) {
+                org.slf4j.MDC.put(Observability.USER_ID_KEY, userId);
+            }
             try {
                 resp.setHeader("X-Request-ID", requestId);
+                resp.setHeader("X-Trace-Id", traceId);
                 chain.doFilter(request, response);
             } finally {
-                if (previous == null) {
-                    org.slf4j.MDC.remove(Observability.REQUEST_ID_KEY);
-                } else {
-                    org.slf4j.MDC.put(Observability.REQUEST_ID_KEY, previous);
-                }
+                restoreMdc(Observability.REQUEST_ID_KEY, previous);
+                restoreMdc(Observability.TRACE_ID_KEY, previousTrace);
+                restoreMdc(Observability.USER_ID_KEY, previousUser);
             }
+        }
+    }
+
+    private static void restoreMdc(String key, String previous) {
+        if (previous == null) {
+            org.slf4j.MDC.remove(key);
+        } else {
+            org.slf4j.MDC.put(key, previous);
         }
     }
 
@@ -61,6 +77,17 @@ public final class WebFilters {
 
         /** REQUEST 趟记录的起始时刻（ASYNC dispatch 读回计全生命周期时长）。 */
         private static final String START_NANO_ATTR = MetricsFilter.class.getName() + ".startNano";
+        private static final org.slf4j.Logger LOG =
+                org.slf4j.LoggerFactory.getLogger(MetricsFilter.class);
+        private final double slowThresholdSeconds;
+
+        public MetricsFilter() {
+            this(1.0);
+        }
+
+        public MetricsFilter(double slowThresholdSeconds) {
+            this.slowThresholdSeconds = slowThresholdSeconds > 0 ? slowThresholdSeconds : 1.0;
+        }
 
         @Override
         public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
@@ -91,8 +118,18 @@ public final class WebFilters {
                     int status = response instanceof HttpServletResponse http
                             ? http.getStatus()
                             : 200;
-                    Metrics.http().observe(req.getMethod(), routeOf(req), status,
-                            (System.nanoTime() - started) / 1_000_000_000.0);
+                    double elapsed = (System.nanoTime() - started) / 1_000_000_000.0;
+                    String route = routeOf(req);
+                    Metrics.http().observe(req.getMethod(), route, status, elapsed);
+                    String contentType = response instanceof HttpServletResponse http
+                            ? http.getContentType() : null;
+                    boolean sse = contentType != null && contentType.contains("text/event-stream");
+                    if (!sse && elapsed >= slowThresholdSeconds) {
+                        LOG.warn("slow request: method={} route={} status={} duration_ms={} request_id={} trace_id={}",
+                                req.getMethod(), route, status,
+                                String.format(java.util.Locale.ROOT, "%.1f", elapsed * 1000.0),
+                                Observability.requestId(), Observability.traceId());
+                    }
                 }
             }
         }

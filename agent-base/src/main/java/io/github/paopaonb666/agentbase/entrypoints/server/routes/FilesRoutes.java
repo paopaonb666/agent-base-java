@@ -46,6 +46,22 @@ public class FilesRoutes {
     /** 上传读取的分块大小：流式读取 + 边读边判大小。 */
     private static final int UPLOAD_CHUNK_BYTES = 1 << 20;
 
+    /** 上传安全扫描钩子（WP4 条目 129）：默认 no-op；抛异常即拒绝上传（400）。 */
+    @FunctionalInterface
+    public interface UploadScanHook {
+        void scan(String filename, byte[] data) throws Exception;
+    }
+
+    private static volatile UploadScanHook uploadScanHook;
+
+    /** 注入/清除上传扫描钩子（传 null 恢复 no-op）。 */
+    public static void setUploadScanHook(UploadScanHook hook) {
+        uploadScanHook = hook;
+    }
+
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger(FilesRoutes.class);
+
     private final AgentRuntime runtime;
     private final AuthBackends.AuthBackend auth;
 
@@ -70,7 +86,11 @@ public class FilesRoutes {
 
     /** 取附件并校验属主；404 掩蔽（filestore 缺席由调用方先判）。 */
     private UploadedFileInfo ownedFile(String fileId, String userId) {
-        return ownedFile(fileId, userId, false);
+        return ownedFile(fileId, userId, false, UploadedFileStore.Mode.META);
+    }
+
+    private UploadedFileInfo ownedFile(String fileId, String userId, UploadedFileStore.Mode mode) {
+        return ownedFile(fileId, userId, false, mode);
     }
 
     /**
@@ -79,11 +99,16 @@ public class FilesRoutes {
      * 不再放行，避免任意用户读他人线程遗留正文与原始字节。
      */
     private UploadedFileInfo ownedFile(String fileId, String userId, boolean allowUnowned) {
+        return ownedFile(fileId, userId, allowUnowned, UploadedFileStore.Mode.META);
+    }
+
+    private UploadedFileInfo ownedFile(String fileId, String userId, boolean allowUnowned,
+                                       UploadedFileStore.Mode mode) {
         UploadedFileStore fileStore = runtime.fileStore();
         if (fileStore == null) {
             throw new HttpError(503, ErrorCode.STORAGE_UNAVAILABLE, "附件存储未启用（存储后端不可用）");
         }
-        List<UploadedFileInfo> infos = fileStore.getMany(List.of(fileId));
+        List<UploadedFileInfo> infos = UploadedFileStore.getMany(fileStore, List.of(fileId), mode);
         UploadedFileInfo info = infos.isEmpty() ? null : infos.get(0);
         boolean owned = info != null
                 && (info.userId().equals(userId) || (allowUnowned && info.userId().isEmpty()));
@@ -158,6 +183,15 @@ public class FilesRoutes {
         // S8：文件名 255 上限（MySQL strict mode 对超长 filename 直接 500）。
         String filename = CharMetrics.head(
                 file.getOriginalFilename() == null ? "" : file.getOriginalFilename(), 255);
+        UploadScanHook scanHook = uploadScanHook;
+        if (scanHook != null) {
+            try {
+                scanHook.scan(filename, data);
+            } catch (Exception exc) {
+                LOG.warn("upload: scan hook rejected {}: {}", filename, exc.toString());
+                throw new HttpError(400, ErrorCode.BAD_REQUEST, "上传文件未通过安全扫描");
+            }
+        }
         String suffix = filename.contains(".")
                 ? filename.substring(filename.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT)
                 : "";
@@ -191,10 +225,37 @@ public class FilesRoutes {
                 warning, doc.text(), data);
         fileStore.save(info);
         var memory = runtime.memory();
-        // 知识库摄取（M6e）：fire-and-forget，失败不影响上传。
+        // 知识库摄取（M6e）：fire-and-forget，失败不影响上传；任务队列开启
+        // 且支持 ingest 时入队（失败回退进程内）。
         if (memory != null && !info.extractedText().strip().isEmpty()) {
-            Background.spawn(() -> memory.ingestDocument(info.fileId(), userId, module,
-                    info.extractedText(), ""), "memory-ingest");
+            var taskQueue = runtime.taskQueue();
+            boolean queued = false;
+            if (taskQueue != null && taskQueue.supports("ingest")) {
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("file_id", info.fileId());
+                    payload.put("user_id", userId);
+                    payload.put("agent_id", module);
+                    payload.put("thread_id", "");
+                    Map<String, String> headers = new LinkedHashMap<>();
+                    String rid = io.github.paopaonb666.agentbase.extensions.Observability.requestId();
+                    String trace = io.github.paopaonb666.agentbase.extensions.Observability.traceId();
+                    if (!rid.isEmpty()) {
+                        headers.put("request_id", rid);
+                    }
+                    if (!trace.isEmpty()) {
+                        headers.put("trace_id", trace);
+                    }
+                    taskQueue.publish("ingest", payload, headers);
+                    queued = true;
+                } catch (Exception e) {
+                    LOG.warn("upload: 任务队列入队失败，回退进程内摄取", e);
+                }
+            }
+            if (!queued) {
+                Background.spawn(() -> memory.ingestDocument(info.fileId(), userId, module,
+                        info.extractedText(), ""), "memory-ingest");
+            }
         }
         // 机会式清理 24h 未绑定的孤儿附件（fire-and-forget）。
         Background.spawn(fileStore::purgeOrphans, "purge-orphans");
@@ -239,7 +300,7 @@ public class FilesRoutes {
         // 处理逻辑之前解析——未签名请求一律 401，不给存在性探测留口子）。
         String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
         requireModule(module);
-        UploadedFileInfo info = ownedFile(fileId, userId);
+        UploadedFileInfo info = ownedFile(fileId, userId, UploadedFileStore.Mode.TEXT);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("file_id", info.fileId());
         out.put("filename", info.filename());
@@ -290,7 +351,7 @@ public class FilesRoutes {
         // 处理逻辑之前解析——未签名请求一律 401，不给存在性探测留口子）。
         String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
         requireModule(module);
-        UploadedFileInfo info = ownedFile(fileId, userId);
+        UploadedFileInfo info = ownedFile(fileId, userId, UploadedFileStore.Mode.FULL);
         if (info.content() == null || info.content().length == 0) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "文件内容不可用");
         }
@@ -338,7 +399,7 @@ public class FilesRoutes {
         if (runtime.fileStore() != null && !scored.isEmpty()) {
             List<String> ids = scored.stream()
                     .map(item -> String.valueOf(item.get("file_id"))).distinct().sorted().toList();
-            for (UploadedFileInfo info : runtime.fileStore().getMany(ids)) {
+            for (UploadedFileInfo info : UploadedFileStore.getMany(runtime.fileStore(), ids, UploadedFileStore.Mode.META)) {
                 names.put(info.fileId(), info.filename());
             }
         }

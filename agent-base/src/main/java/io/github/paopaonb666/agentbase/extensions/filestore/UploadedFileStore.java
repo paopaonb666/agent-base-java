@@ -32,11 +32,31 @@ public interface UploadedFileStore extends AutoCloseable {
      */
     String TOOL_RESULT_MODULE = "tool_result";
 
+    /** 查询列裁剪模式（WP2 条目 16）：元数据 / 含正文 / 全量（含原始字节）。 */
+    enum Mode { META, TEXT, FULL }
+
     /** 保存（或按 file_id 覆写）一条附件。 */
     void save(UploadedFileInfo info);
 
     /** 按 id 批量取附件：只返回存在的行，且顺序跟随请求（保序）。 */
     List<UploadedFileInfo> getMany(List<String> fileIds);
+
+    /** 支持列裁剪查询的后端标记（MySQL 实现；测试替身/内存后端走默认全量）。 */
+    interface ModeAware {
+        List<UploadedFileInfo> getMany(List<String> fileIds, Mode mode);
+    }
+
+    /**
+     * 按模式取附件（WP2 条目 16）：META 不取 extracted_text/content；TEXT
+     * 取 extracted_text 不取 content；FULL 全量。未实现 {@link ModeAware}
+     * 的后端/测试替身回退 {@link #getMany(List)}。
+     */
+    static List<UploadedFileInfo> getMany(UploadedFileStore store, List<String> fileIds, Mode mode) {
+        if (store instanceof ModeAware aware) {
+            return aware.getMany(fileIds, mode);
+        }
+        return store.getMany(fileIds);
+    }
 
     /**
      * 某用户的附件清单（按创建时间倒序，最多 {@code limit} 条）。

@@ -211,6 +211,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
      * move_to_end + popitem(last=False)——驱逐最近未用，而不是最早写入）。 */
     private final LinkedHashMap<List<String>, String> snapshots = new LinkedHashMap<>(16, 0.75f, true);
     private final Object snapshotLock = new Object();
+    /** 检索工具缓存版本（WP4 条目 106）：任何写入/撤销/管线变更递增。 */
+    private volatile long searchCacheVersion = 0;
 
     public MemoryService(MemoryStore store, EmbeddingClient embedder, Settings settings,
                          ModelRuntime llm, AgentModule.ChatInvokerPort fastLlm) {
@@ -278,12 +280,22 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         if (store == null) {
             return null;
         }
-        return new MemoryService(store, Embeddings.build(settings), settings, llm, fastLlm,
+        return new MemoryService(store, Embeddings.build(settings, redis), settings, llm, fastLlm,
                 settings.memory.vectorPushdown ? VectorIndexPort.bruteForce() : null, redis);
     }
 
     public MemoryStore store() {
         return store;
+    }
+
+    /** 检索工具缓存版本：任何写入/撤销/管线变更都会递增。 */
+    public long searchCacheVersion() {
+        return searchCacheVersion;
+    }
+
+    /** 显式失效检索工具缓存（服务层写入与直接 store 编辑共用）。 */
+    public void invalidateSearchCache() {
+        searchCacheVersion++;
     }
 
     // ── 审计与版本（失败安全旁路写入） ──────────────────────────────────
@@ -361,6 +373,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         recordVersionSafe(new MemoryVersion(Models.newMemoryId(), record.memoryId(), userId,
                 "create", content, "", record.status()));
         Metrics.memory().observe("add", "ok", (System.nanoTime() - started) / 1_000_000_000.0);
+        invalidateSearchCache();
         return record;
     }
 
@@ -408,6 +421,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
                     versionOp, updated.content(), existing.content(), updated.status()));
         }
         Metrics.memory().observe("update", "ok", (System.nanoTime() - started) / 1_000_000_000.0);
+        invalidateSearchCache();
         return updated;
     }
 
@@ -426,6 +440,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             }
         }
         Metrics.memory().observe("delete", "ok", (System.nanoTime() - started) / 1_000_000_000.0);
+        if (deleted) {
+            invalidateSearchCache();
+        }
         return deleted;
     }
 
@@ -602,6 +619,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             Metrics.memory().observe("ingest", "ok", durationMs / 1000.0);
             recordOp("ingest", userId, agentId, threadId,
                     Map.of("file_id", fileId, "chunks", chunks.size()), "ok", "", durationMs);
+            if (!chunks.isEmpty()) {
+                invalidateSearchCache();
+            }
             return chunks.size();
         } catch (Exception exc) {
             LOG.warn("memory: 文档摄取失败（不影响上传）：{}", exc.toString());
@@ -748,6 +768,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         int deleted = store.deleteChunksForFile(fileId);
         Metrics.memory().observe("revoke", "ok", (System.nanoTime() - started) / 1_000_000_000.0);
         recordOp("revoke", userId, "", "", Map.of("file_id", fileId, "chunks", deleted), "ok", "", 0);
+        if (deleted > 0) {
+            invalidateSearchCache();
+        }
         return deleted;
     }
 
@@ -894,6 +917,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             }
         }
         LOG.info("memory: 向量回填完成，共 {} 条（含知识库分块）", total);
+        if (total > 0) {
+            invalidateSearchCache();
+        }
         return total;
     }
 
@@ -1013,6 +1039,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         recordVersionSafe(new MemoryVersion(Models.newMemoryId(), memoryId, userId,
                 existing != null ? "update" : "create", content,
                 existing != null ? existing.content() : ""));
+        invalidateSearchCache();
     }
 
     // ── 记忆块 ──────────────────────────────────────────────────────────
@@ -1037,11 +1064,16 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         MemoryBlock block = new MemoryBlock(userId, agentId, label,
                 content, charLimit, version, Models.now());
         store.upsertBlock(block);
+        invalidateSearchCache();
         return block;
     }
 
     public boolean deleteBlock(String userId, String agentId, String label) {
-        return store.deleteBlock(userId, agentId, label);
+        boolean deleted = store.deleteBlock(userId, agentId, label);
+        if (deleted) {
+            invalidateSearchCache();
+        }
+        return deleted;
     }
 
     // ── 审计查询 ────────────────────────────────────────────────────────
@@ -1054,6 +1086,12 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     public List<MemoryOp> listOps(String userId, String threadId, Double sinceEpochSeconds,
                                   MemoryStore.OpsCursor before, int limit) {
         return store.listOps(userId, threadId, sinceEpochSeconds, before, limit);
+    }
+
+    /** WP4：审计列表 offset + 时间窗形态（since/until 含边界）。 */
+    public List<MemoryOp> listOps(String userId, String threadId, Double sinceEpochSeconds,
+                                  Double untilEpochSeconds, int offset, int limit) {
+        return store.listOps(userId, threadId, sinceEpochSeconds, untilEpochSeconds, offset, limit);
     }
 
     // ── 形成管线编排（M6c） ─────────────────────────────────────────────
@@ -1127,6 +1165,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             // 全量快照 capture 天然覆盖，无需持久化死信。
             enqueueCaptureRetry(userId, agentId, threadId, transcript, humanCount, force, 1,
                     messages);
+        }
+        if (detail != null) {
+            invalidateSearchCache();
         }
         return detail;
     }
@@ -1340,31 +1381,33 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         // ADR-012：redis 在场时快照缓存外置共享（键 snap:{thread}/{user}/{agent}，
         // 对齐 Python RedisSnapshotCache._key），读失败按未命中、写失败放弃
         // 写回——缓存层绝不破坏注入路径，下轮重建即可。
-        String redisKey = "snap:" + threadId + "/" + userId + "/" + agentId;
+        String redisKey = io.github.paopaonb666.agentbase.core.RedisKeys.snapshot(userId, agentId, threadId);
         if (redis != null) {
             try {
                 String cached = redis.get(redisKey);
                 if (cached != null) {
+                    io.github.paopaonb666.agentbase.extensions.Metrics.cache().hit("snapshot");
                     return cached;
                 }
+                io.github.paopaonb666.agentbase.extensions.Metrics.cache().miss("snapshot");
             } catch (RuntimeException e) {
+                io.github.paopaonb666.agentbase.extensions.Metrics.cache().error("snapshot");
                 LOG.warn("memory: 快照缓存读取失败（按未命中处理）", e);
             }
         } else {
             synchronized (snapshotLock) {
                 String cached = snapshots.get(key); // accessOrder=true：get 即 LRU touch
                 if (cached != null) {
+                    io.github.paopaonb666.agentbase.extensions.Metrics.cache().hit("snapshot");
                     return cached;
                 }
+                io.github.paopaonb666.agentbase.extensions.Metrics.cache().miss("snapshot");
             }
         }
         String frozen;
         try {
-            List<MemoryBlock> globalBlocks = store.listBlocks(userId, "*");
-            List<MemoryBlock> agentBlocks = store.listBlocks(userId, agentId);
             Map<String, Object> profile = settings.memory.profileEnabled ? getProfile(userId) : null;
-            List<MemoryBlock> blocks = new ArrayList<>(globalBlocks);
-            blocks.addAll(agentBlocks);
+            List<MemoryBlock> blocks = store.listBlocksFor(userId, agentId);
             frozen = MemoryContext.composeFrozenContext(profile, blocks,
                     injectionMaxChars()); // 条目 15 INJECTION 域：token 上限折算字符口径
         } catch (Exception e) {
@@ -1374,8 +1417,12 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         if (frozen != null) {
             if (redis != null) {
                 try {
-                    redis.setEx(redisKey, frozen, settings.redis.snapshotTtlSeconds);
+                    long ttl = io.github.paopaonb666.agentbase.memory.embeddings.CachedEmbedding
+                            .jitteredTtlSeconds(settings.redis.snapshotTtlSeconds,
+                                    java.util.concurrent.ThreadLocalRandom.current().nextDouble());
+                    redis.setEx(redisKey, frozen, ttl);
                 } catch (RuntimeException e) {
+                    io.github.paopaonb666.agentbase.extensions.Metrics.cache().error("snapshot");
                     LOG.warn("memory: 快照缓存写回失败（下轮重建）", e);
                 }
             } else {
@@ -1442,6 +1489,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     @Override
     public void purgeThread(String threadId, boolean purgeMemories) {
         store.deleteForThread(threadId);
+        invalidateSearchCache();
         if (purgeMemories) {
             store.deleteMemoriesForThread(threadId);
         }
@@ -1449,7 +1497,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             // 外置缓存：按前缀清该线程全部快照（对齐 RedisSnapshotCache.purge_thread）；
             // 清理失败由 TTL 兜底过期。
             try {
-                redis.deletePrefix("snap:" + threadId + "/");
+                redis.deletePrefix(io.github.paopaonb666.agentbase.core.RedisKeys.SNAPSHOT_PREFIX + threadId + "/");
             } catch (RuntimeException e) {
                 LOG.warn("memory: 快照缓存线程清理失败（TTL 兜底过期）", e);
             }
@@ -1461,9 +1509,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     }
 
     private List<MemoryBlock> listBlocksFor(String agentId, String userId) {
-        List<MemoryBlock> blocks = new ArrayList<>(store.listBlocks(userId, "*"));
-        blocks.addAll(store.listBlocks(userId, agentId));
-        return blocks;
+        return store.listBlocksFor(userId, agentId);
     }
 
     private String getSummaryText(String userId, String threadId) {

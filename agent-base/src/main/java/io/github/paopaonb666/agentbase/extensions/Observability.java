@@ -23,6 +23,10 @@ public final class Observability {
 
     /** MDC 键（对应 Python 的 ContextVar 名 request_id）。 */
     public static final String REQUEST_ID_KEY = "request_id";
+    /** MDC 键：W3C traceparent 的 trace id（WP4 条目 94）。 */
+    public static final String TRACE_ID_KEY = "trace_id";
+    public static final String THREAD_ID_KEY = "thread_id";
+    public static final String USER_ID_KEY = "user_id";
 
     private static final String CONFIG_LOGGER = "agent_base.tracing";
 
@@ -41,6 +45,40 @@ public final class Observability {
     /** 一个简短、唯一、可排序的请求 ID（12 位 hex）。 */
     public static String newRequestId() {
         return UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    }
+
+    /** 当前线程的 trace id（未设置返回 ""）。 */
+    public static String traceId() {
+        String value = MDC.get(TRACE_ID_KEY);
+        return value == null ? "" : value;
+    }
+
+    /** 生成 32 位 hex trace id（W3C traceparent 格式）。 */
+    public static String newTraceId() {
+        return UUID.randomUUID().toString().replace("-", "");
+    }
+
+    /**
+     * 解析 W3C traceparent：{@code 00-<32hex>-<16hex>-<2hex>}；非法或全零
+     * trace id 返回空串（调用方生成新 trace id）。
+     */
+    public static String parseTraceparent(String header) {
+        if (header == null) {
+            return "";
+        }
+        String value = header.strip();
+        String[] parts = value.split("-", -1);
+        if (parts.length != 4 || !"00".equals(parts[0])) {
+            return "";
+        }
+        if (!parts[1].matches("[0-9a-fA-F]{32}") || !parts[2].matches("[0-9a-fA-F]{16}")
+                || !parts[3].matches("[0-9a-fA-F]{2}")) {
+            return "";
+        }
+        if (parts[1].matches("0{32}") || parts[2].matches("0{16}")) {
+            return "";
+        }
+        return parts[1].toLowerCase(java.util.Locale.ROOT);
     }
 
     /** 在某个请求 ID 下运行一个代码块；未提供时自动生成一个。 */
@@ -240,6 +278,12 @@ public final class Observability {
             sb.append(",\"logger\":\"").append(escape(event.getLoggerName())).append('"');
             String rid = event.getMDCPropertyMap().getOrDefault(REQUEST_ID_KEY, "-");
             sb.append(",\"request_id\":\"").append(escape(rid)).append('"');
+            String trace = event.getMDCPropertyMap().getOrDefault(TRACE_ID_KEY, "-");
+            sb.append(",\"trace_id\":\"").append(escape(trace)).append('"');
+            String thread = event.getMDCPropertyMap().getOrDefault(THREAD_ID_KEY, "-");
+            sb.append(",\"thread_id\":\"").append(escape(thread)).append('"');
+            String user = event.getMDCPropertyMap().getOrDefault(USER_ID_KEY, "-");
+            sb.append(",\"user_id\":\"").append(escape(user)).append('"');
             sb.append(",\"message\":\"").append(escape(event.getFormattedMessage())).append('"');
             if (event.getThrowableProxy() != null) {
                 sb.append(",\"exc_info\":\"").append(escape(

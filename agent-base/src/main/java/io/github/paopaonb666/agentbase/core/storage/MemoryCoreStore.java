@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * 进程内字典实现的基座存储：memory 后端（重启即丢）与测试用（对应
  * Python 侧 {@code memory_backend.py} 的 {@code CoreMemoryStore}）。
  */
-public final class MemoryCoreStore implements CoreStore {
+public final class MemoryCoreStore implements CoreStore, CoreStore.ClaimOrGetAware {
 
     private final Map<String, ThreadIndexRecord> threads = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Object>> plans = new ConcurrentHashMap<>();
@@ -67,6 +67,27 @@ public final class MemoryCoreStore implements CoreStore {
             return refreshed;
         });
         return authoritative.get();
+    }
+
+    @Override
+    public ClaimResult claimOrGetThreadIndex(ThreadIndexRecord entry) {
+        AtomicReference<ClaimResult> result = new AtomicReference<>();
+        threads.compute(entry.threadId(), (threadId, current) -> {
+            if (current == null) {
+                result.set(new ClaimResult(entry, true));
+                return entry;
+            }
+            if (!current.userId().equals(entry.userId())) {
+                result.set(new ClaimResult(current, false));
+                return current;
+            }
+            ThreadIndexRecord refreshed = new ThreadIndexRecord(
+                    current.threadId(), current.userId(), current.module(),
+                    current.title(), current.createdAt(), entry.updatedAt());
+            result.set(new ClaimResult(refreshed, false));
+            return refreshed;
+        });
+        return result.get();
     }
 
     // ── 计划快照（plan_snapshots；M10 跨轮延续） ────────────────────
@@ -153,6 +174,22 @@ public final class MemoryCoreStore implements CoreStore {
     }
 
     @Override
+    public List<MessageNodeRecord> listNodes(String threadId, boolean includeDeleted,
+                                             int afterSeq, int limit) {
+        List<MessageNodeRecord> all = listNodes(threadId, includeDeleted);
+        List<MessageNodeRecord> out = new ArrayList<>();
+        for (MessageNodeRecord node : all) {
+            if (node.seq() > afterSeq) {
+                out.add(node);
+                if (limit > 0 && out.size() >= limit) {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    @Override
     public boolean updateNodeMeta(String threadId, String nodeId, String label,
                                   Boolean starred, Boolean archived) {
         Map<String, MessageNodeRecord> threadNodes = nodes.get(threadId);
@@ -219,6 +256,75 @@ public final class MemoryCoreStore implements CoreStore {
     @Override
     public String getCurrentNode(String threadId) {
         return pointers.get(threadId);
+    }
+
+    // ── outbox / task_idempotency（WP2 条目 23/24） ──────────────────
+
+    private final Map<String, OutboxEvent> outbox = new ConcurrentHashMap<>();
+    private final Map<String, TaskIdempotency> taskIdempotency = new ConcurrentHashMap<>();
+
+    @Override
+    public void insertOutboxEvent(OutboxEvent event) {
+        outbox.put(event.eventId(), event);
+    }
+
+    @Override
+    public List<OutboxEvent> listPendingOutbox(int limit) {
+        List<OutboxEvent> pending = new ArrayList<>();
+        for (OutboxEvent event : outbox.values()) {
+            if ("pending".equals(event.status())) {
+                pending.add(event);
+            }
+        }
+        pending.sort(Comparator.comparingDouble(OutboxEvent::createdAt));
+        return new ArrayList<>(pending.subList(0, Math.min(pending.size(), Math.max(1, limit))));
+    }
+
+    @Override
+    public long countPendingOutboxEvents() {
+        long count = 0;
+        for (OutboxEvent event : outbox.values()) {
+            if ("pending".equals(event.status())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    @Override
+    public void markOutboxPublished(String eventId) {
+        outbox.computeIfPresent(eventId, (k, e) -> new OutboxEvent(e.eventId(), e.eventType(),
+                e.payloadJson(), "published", e.attempts(), e.createdAt(), System.currentTimeMillis() / 1000.0));
+    }
+
+    @Override
+    public void incrementOutboxAttempts(String eventId) {
+        outbox.computeIfPresent(eventId, (k, e) -> new OutboxEvent(e.eventId(), e.eventType(),
+                e.payloadJson(), e.status(), e.attempts() + 1, e.createdAt(), e.publishedAt()));
+    }
+
+    @Override
+    public boolean claimTaskIdempotency(String taskId) {
+        double now = System.currentTimeMillis() / 1000.0;
+        return taskIdempotency.putIfAbsent(taskId,
+                new TaskIdempotency(taskId, "pending", "", now, now)) == null;
+    }
+
+    @Override
+    public void completeTaskIdempotency(String taskId, String status, String resultRef) {
+        double now = System.currentTimeMillis() / 1000.0;
+        taskIdempotency.computeIfPresent(taskId, (k, e) -> new TaskIdempotency(taskId,
+                status == null ? "done" : status, resultRef == null ? "" : resultRef, e.createdAt(), now));
+    }
+
+    @Override
+    public void releaseTaskIdempotency(String taskId) {
+        taskIdempotency.computeIfPresent(taskId, (k, e) -> "pending".equals(e.status()) ? null : e);
+    }
+
+    @Override
+    public TaskIdempotency getTaskIdempotency(String taskId) {
+        return taskIdempotency.get(taskId);
     }
 
     @Override

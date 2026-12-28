@@ -25,10 +25,12 @@ Java 提交历史），后续独立演进；与 Python 实现的差异登记在
 │   │                      # · memory（ServiceLoader SPI 装配点）
 │   ├── extensions/        # observability / events（SSE 契约）/ metrics / toollog
 │   │                      # / filestore / collab（supervisor）/ logqueue（ADR-015）
+│   │                      # / taskqueue（ADR-017 任务队列与 worker）/ scheduler / redissvc
 │   ├── toolkit/           # current_time / calculator / json_query / web_search(Tavily) / parsing
 │   ├── modules/           # chat / writer / hello / planner（与 Python 侧一一对应）
-│   └── entrypoints/       # cli（java -jar）+ server（Spring Boot：routes/auth/sse）
-│                          # + logconsumer（独立日志消费主类）
+│   └── entrypoints/       # cli（java -jar）+ server（Spring Boot：routes/auth/sse/
+│                          # 限流与幂等 Filter）+ logconsumer（日志消费主类）
+│                          # + worker（独立任务 worker 主类）
 └── agent-base-memory/     # 记忆子系统（对应 Python packages/agent-base-memory，独立发行包）
     └── memory/
         ├── store/         # 六张记忆表模型 + MemoryStore SPI + InMemory/Mysql
@@ -85,6 +87,11 @@ java -jar agent-base-memory/target/agent-base-memory-0.3.0-exec.jar --server
 java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.logconsumer.LogConsumerMain \
   -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
   org.springframework.boot.loader.launch.PropertiesLauncher --out ./logs
+
+# 独立任务 worker（ADR-017，可选；TASK_QUEUE_ENABLED=true 时使用）
+java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain \
+  -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
+  org.springframework.boot.loader.launch.PropertiesLauncher --once 10
 ```
 
 **`--server` 旗标的语境说明（#281，事实以 CliMain 现码为准）**：`--server`
@@ -136,6 +143,41 @@ tool_calls；不绑工具的调用（纯对话、记忆形成管线）不受影�
   语义（成本敏感场景的常规取舍）。
 - 该缺陷是服务端聚合行为，网关/代理侧无法修复。
 
+## 中间件与运维（Wave 3）
+
+对齐 Python 仓库 Wave 3（WP0–WP4 + D1/D4），全部默认关闭、不覆盖既有默认：
+
+- **Redis 协调层（ADR-012）**：run/capture/tree 锁与续租、nonce 防重放、
+  embedding 二级缓存（`emb:{model}:{sha256}`，TTL 3600s ±10% 抖动 + 重建锁）、
+  注入快照 TTL 抖动；`RATE_LIMIT_*`（429 + `Retry-After`）与
+  `IDEMPOTENCY_*`（`Idempotency-Key`，重复 409）Servlet Filter 默认关闭；
+  Redis 故障按配置 fail-open/回退进程内。
+- **MySQL 数据层（ADR-016）**：共享池 `MYSQL_POOL_*` + 池指标
+  `mysql_pool_*`；瞬时错误重试（1213/1205/2006/2013，读全重试、写仅
+  1213/1205，3 次指数退避）；批量写（`putChunks`/`upsertMemories`/
+  `recordOps` 每批 ≤200）；`outbox_events`/`task_idempotency` 表；
+  filestore 列裁剪与 `getMany(mode)`；compose MySQL 慢查询日志与
+  `scripts/backup_mysql.sh`。
+- **RabbitMQ 任务队列（ADR-017）**：`TASK_QUEUE_ENABLED=true` 时启用
+  `agent-base.tasks`/`agent-base.events`/`agent-base.dlx` 拓扑、四个任务
+  队列、TTL 重试与 DLQ；默认 `TASK_QUEUE_EMBEDDED_WORKER=true` 在 API
+  进程内嵌 worker，独立 worker 用 `TaskWorkerMain`（`--once`/`--queues`）
+  或 compose `--profile worker`；`task_idempotency` 消费幂等、单任务超时、
+  断线重连、优雅停机。
+- **可观测与安全（WP4）**：`/health` 新增 `mysql`/`rabbitmq` 组件；
+  `/metrics` 支持 `METRICS_TOKEN` Bearer 鉴权并新增缓存/锁/Redis/池/任务
+  队列指标；`GET /v1/ops/status` 只读运维状态（队列深度、outbox 积压、
+  缓存/锁快照）；`/threads/{tid}/tool-calls` 与 `/v1/memory/audit` 支持
+  `offset`/`since`/`until` 与 `next_offset`（tool-calls 另返回 `total`）；
+  慢请求告警、gzip 压缩、W3C `traceparent` → `X-Trace-ID` 与日志
+  `trace_id/thread_id/user_id`；`MEMORY_AUTH_SECRET` 多密钥轮换；记忆/知识
+  检索工具 30s 结果缓存；上传扫描钩子；production 拒绝 MySQL 占位密码
+  `agent`；`scripts/audit_sql_injection.py` 静态审计。
+- **保留期**：`RETENTION_*` 线程/审计/版本表清理（默认关闭、默认 dry-run），
+  多实例经 Redis 全局锁去重。
+
+详见 [`docs/deployment.md`](docs/deployment.md) §4b–§4h。
+
 ## 与 Python 版的已知差异
 
 以下为核心差异摘要（均为**内部实现口径**，不影响 HTTP 行为与配置契约）。
@@ -184,5 +226,6 @@ python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8000
 - [`docs/java-differences.md`](docs/java-differences.md)：Java ↔ Python 差异登记簿
 - [`docs/adr/004-java-mini-graph-engine.md`](docs/adr/004-java-mini-graph-engine.md)：Java 侧迷你图运行时决策
 - [`docs/adr/007-inprocess-scheduler.md`](docs/adr/007-inprocess-scheduler.md)：进程内事件触发器与保留期清理（W1.5）
-- [`docs/deployment.md`](docs/deployment.md)：部署与配置说明（§4c 日志外送队列）
+- [`docs/adr/017-rabbitmq-task-queue.md`](docs/adr/017-rabbitmq-task-queue.md)：RabbitMQ 任务队列与事件总线（Wave 3）
+- [`docs/deployment.md`](docs/deployment.md)：部署与配置说明（§4b Redis 共享层、§4c 日志外送、§4d–§4h 保留期/备份/任务队列/可观测与安全）
 - [`CHANGELOG.md`](CHANGELOG.md)：版本变更记录

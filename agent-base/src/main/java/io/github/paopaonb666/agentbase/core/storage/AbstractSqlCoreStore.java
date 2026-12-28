@@ -32,7 +32,7 @@ import java.util.StringJoiner;
  * 时间戳互转与建表自举；高层仓储方法全部在此共享。ADR-016 起 sqlite
  * 后端已移除。
  */
-abstract class AbstractSqlCoreStore implements CoreStore {
+abstract class AbstractSqlCoreStore implements CoreStore, CoreStore.ClaimOrGetAware {
 
     /** tasks_json 的编解码（对应 Python json.dumps/loads；Jackson 不转义非 ASCII）。 */
     static final ObjectMapper TASKS_JSON = new ObjectMapper();
@@ -226,6 +226,29 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     }
 
     @Override
+    public ClaimResult claimOrGetThreadIndex(ThreadIndexRecord entry) {
+        // WP2 条目 9：INSERT ... ON DUPLICATE KEY UPDATE 一次往返（属主一致才
+        // 刷新 updated_at；属主不一致保持原行），随后 SELECT 权威行。created
+        // 由受影响行数判定：1 = 新插，2 = 更新，0 = 属主不一致未更新。
+        int affected = execute(
+                "INSERT INTO thread_index (thread_id, user_id, module, title, created_at, updated_at)"
+                        + " VALUES (?, ?, ?, ?, ?, ?)"
+                        + " ON DUPLICATE KEY UPDATE updated_at = CASE WHEN user_id = VALUES(user_id)"
+                        + " THEN VALUES(updated_at) ELSE updated_at END",
+                entry.threadId(), entry.userId(), entry.module(), entry.title(),
+                toSqlTs(entry.createdAt()), toSqlTs(entry.updatedAt()));
+        List<Object[]> rows = fetchAll(
+                "SELECT " + THREAD_COLUMNS + " FROM thread_index WHERE thread_id = ?",
+                entry.threadId());
+        if (rows.isEmpty()) {
+            // 并发删除窗口：退回旧三步原语（重试一次）。
+            ThreadIndexRecord row = claimThreadIndex(entry);
+            return new ClaimResult(row, false);
+        }
+        return new ClaimResult(threadFromRow(rows.get(0)), affected == 1);
+    }
+
+    @Override
     public List<ThreadIndexRecord> listThreadIndexes(String userId, String module, int limit) {
         StringBuilder sql = new StringBuilder("SELECT ").append(THREAD_COLUMNS)
                 .append(" FROM thread_index WHERE user_id = ?");
@@ -381,6 +404,33 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     }
 
     @Override
+    public List<MessageNodeRecord> listNodes(String threadId, boolean includeDeleted,
+                                             int afterSeq, int limit) {
+        StringBuilder sql = new StringBuilder("SELECT ").append(NODE_COLUMNS)
+                .append(" FROM message_nodes WHERE thread_id = ?");
+        List<Object> params = new ArrayList<>();
+        params.add(threadId);
+        if (!includeDeleted) {
+            sql.append(" AND deleted_at IS NULL");
+        }
+        if (afterSeq > 0) {
+            sql.append(" AND seq > ?");
+            params.add(afterSeq);
+        }
+        sql.append(" ORDER BY seq");
+        if (limit > 0) {
+            sql.append(" LIMIT ?");
+            params.add(limit);
+        }
+        List<Object[]> rows = fetchAll(sql.toString(), params.toArray());
+        List<MessageNodeRecord> out = new ArrayList<>();
+        for (Object[] row : rows) {
+            out.add(nodeFromRow(row));
+        }
+        return out;
+    }
+
+    @Override
     public boolean updateNodeMeta(String threadId, String nodeId, String label,
                                   Boolean starred, Boolean archived) {
         // 按需更新（对应 Python update_node_meta）：null 的字段不动。
@@ -448,6 +498,83 @@ abstract class AbstractSqlCoreStore implements CoreStore {
         List<Object[]> rows = fetchAll(
                 "SELECT current_node_id FROM tree_pointers WHERE thread_id = ?", threadId);
         return rows.isEmpty() ? null : str(rows.get(0)[0]);
+    }
+
+    // ── outbox / task_idempotency（WP2 条目 23/24） ──────────────────
+
+    @Override
+    public void insertOutboxEvent(OutboxEvent event) {
+        execute("INSERT INTO outbox_events (event_id, event_type, payload_json, status, attempts, created_at)"
+                        + " VALUES (?, ?, ?, ?, ?, ?)",
+                event.eventId(), event.eventType(), event.payloadJson(),
+                event.status() == null ? "pending" : event.status(), event.attempts(),
+                toSqlTs(event.createdAt()));
+    }
+
+    @Override
+    public List<OutboxEvent> listPendingOutbox(int limit) {
+        List<Object[]> rows = fetchAll(
+                "SELECT event_id, event_type, payload_json, status, attempts, created_at, published_at"
+                        + " FROM outbox_events WHERE status = 'pending'"
+                        + " ORDER BY created_at ASC LIMIT ?", Math.max(1, limit));
+        List<OutboxEvent> out = new ArrayList<>();
+        for (Object[] row : rows) {
+            out.add(new OutboxEvent(str(row[0]), str(row[1]), str(row[2]), str(row[3]),
+                    toInt(row[4]), fromSqlTs(row[5]),
+                    row[6] == null ? null : fromSqlTs(row[6])));
+        }
+        return out;
+    }
+
+    @Override
+    public long countPendingOutboxEvents() {
+        List<Object[]> rows = fetchAll(
+                "SELECT COUNT(*) FROM outbox_events WHERE status = 'pending'");
+        return rows.isEmpty() || rows.get(0)[0] == null ? 0L
+                : ((Number) rows.get(0)[0]).longValue();
+    }
+
+    @Override
+    public void markOutboxPublished(String eventId) {
+        execute("UPDATE outbox_events SET status = 'published', published_at = ? WHERE event_id = ?",
+                toSqlTs(epochNow()), eventId);
+    }
+
+    @Override
+    public void incrementOutboxAttempts(String eventId) {
+        execute("UPDATE outbox_events SET attempts = attempts + 1 WHERE event_id = ?", eventId);
+    }
+
+    @Override
+    public boolean claimTaskIdempotency(String taskId) {
+        return execute("INSERT IGNORE INTO task_idempotency (task_id, status, result_ref, created_at, updated_at)"
+                + " VALUES (?, 'pending', '', ?, ?)",
+                taskId, toSqlTs(epochNow()), toSqlTs(epochNow())) > 0;
+    }
+
+    @Override
+    public void completeTaskIdempotency(String taskId, String status, String resultRef) {
+        execute("UPDATE task_idempotency SET status = ?, result_ref = ?, updated_at = ? WHERE task_id = ?",
+                status == null ? "done" : status, resultRef == null ? "" : resultRef,
+                toSqlTs(epochNow()), taskId);
+    }
+
+    @Override
+    public void releaseTaskIdempotency(String taskId) {
+        execute("DELETE FROM task_idempotency WHERE task_id = ? AND status = 'pending'", taskId);
+    }
+
+    @Override
+    public TaskIdempotency getTaskIdempotency(String taskId) {
+        List<Object[]> rows = fetchAll(
+                "SELECT task_id, status, result_ref, created_at, updated_at"
+                        + " FROM task_idempotency WHERE task_id = ?", taskId);
+        if (rows.isEmpty()) {
+            return null;
+        }
+        Object[] row = rows.get(0);
+        return new TaskIdempotency(str(row[0]), str(row[1]), str(row[2]),
+                fromSqlTs(row[3]), fromSqlTs(row[4]));
     }
 
     @Override

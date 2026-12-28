@@ -65,6 +65,28 @@ public class ServerConfiguration {
         return new io.github.paopaonb666.agentbase.extensions.scheduler.SchedulerHolder(scheduler);
     }
 
+    /**
+     * 内嵌任务 worker（D1=A，WP3）：TASK_QUEUE_ENABLED=true 且
+     * TASK_QUEUE_EMBEDDED_WORKER=true 时启动；关闭时先停 worker 再关运行时
+     * （destroyMethod 顺序由 Spring 依赖关系保证：worker 依赖 runtime）。
+     */
+    @Bean(destroyMethod = "stop")
+    public io.github.paopaonb666.agentbase.extensions.taskqueue.TaskWorker taskWorker(
+            Settings settings, AgentRuntime runtime) {
+        if (runtime.taskQueue() == null || !settings.taskQueue.embeddedWorker) {
+            return null;
+        }
+        var worker = new io.github.paopaonb666.agentbase.extensions.taskqueue.TaskWorker(
+                settings.taskQueue, runtime.taskQueue(), runtime.threadIndex(),
+                io.github.paopaonb666.agentbase.extensions.taskqueue.TaskHandlers.build(runtime));
+        try {
+            worker.start();
+        } catch (RuntimeException e) {
+            LOG.warn("task-worker: 启动失败（任务队列不可用，API 继续服务）：{}", e.toString());
+        }
+        return worker;
+    }
+
     @Bean
     public AuthBackends.AuthBackend authBackend(Settings settings, AgentRuntime runtime) {
         // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）；
@@ -85,6 +107,10 @@ public class ServerConfiguration {
                         // 供预检与探测。收窄自 "*"（Python 侧仍为 *，差异登记
                         // #315）。
                         .allowedMethods("GET", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS")
+                        .allowedHeaders("Authorization", "Content-Type", "Accept",
+                                "X-Request-ID", "X-User-Id", "X-User-Sig",
+                                "X-User-Timestamp", "X-User-Nonce", "Idempotency-Key",
+                                "Last-Event-ID")
                         // #227：前端消费端要读的两个响应头——X-Request-ID（排障
                         // 关联）与 Retry-After（429/409 的重试等待秒数）跨源可见。
                         .exposedHeaders("X-Request-ID", "Retry-After")
@@ -103,15 +129,48 @@ public class ServerConfiguration {
         return registration;
     }
 
+    /** 请求体上限过滤器（WP2 条目 86）：按端点收紧，超限 413。 */
+    @Bean
+    public FilterRegistrationBean<MiddlewareFilters.BodyLimitFilter> bodyLimitFilter() {
+        FilterRegistrationBean<MiddlewareFilters.BodyLimitFilter> registration = new FilterRegistrationBean<>();
+        registration.setFilter(new MiddlewareFilters.BodyLimitFilter());
+        registration.addUrlPatterns("/*");
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
+        return registration;
+    }
+
+    /** 限流过滤器（WP1，默认关闭）：认证前按 X-User-Id + 归一化路径做令牌桶。 */
+    @Bean
+    public FilterRegistrationBean<MiddlewareFilters.RateLimitFilter> rateLimitFilter(
+            Settings settings, AgentRuntime runtime) {
+        FilterRegistrationBean<MiddlewareFilters.RateLimitFilter> registration = new FilterRegistrationBean<>();
+        registration.setFilter(new MiddlewareFilters.RateLimitFilter(settings, runtime.redis()));
+        registration.addUrlPatterns("/*");
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 2);
+        return registration;
+    }
+
+    /** 幂等过滤器（WP1，默认关闭）：受保护写请求按 Idempotency-Key 占位。 */
+    @Bean
+    public FilterRegistrationBean<MiddlewareFilters.IdempotencyFilter> idempotencyFilter(
+            Settings settings, AgentRuntime runtime) {
+        FilterRegistrationBean<MiddlewareFilters.IdempotencyFilter> registration = new FilterRegistrationBean<>();
+        registration.setFilter(new MiddlewareFilters.IdempotencyFilter(settings, runtime.redis()));
+        registration.addUrlPatterns("/*");
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 3);
+        return registration;
+    }
+
     @Bean
     public FilterRegistrationBean<WebFilters.MetricsFilter> metricsFilter(Settings settings) {
         FilterRegistrationBean<WebFilters.MetricsFilter> registration = new FilterRegistrationBean<>();
-        registration.setFilter(new WebFilters.MetricsFilter());
+        registration.setFilter(new WebFilters.MetricsFilter(
+                settings.observability.slowRequestThresholdSeconds));
         registration.addUrlPatterns("/*");
         // 异步请求（SSE）的收口观测依赖容器在流终态重入 ASYNC dispatch
         //（review C-P3）——缺省只挂 REQUEST 时 filter 看不到流结束。
         registration.setDispatcherTypes(DispatcherType.REQUEST, DispatcherType.ASYNC);
-        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 4);
         return registration;
     }
 

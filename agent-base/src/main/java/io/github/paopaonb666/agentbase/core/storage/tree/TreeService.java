@@ -114,7 +114,7 @@ public final class TreeService {
             }
             return () -> local.unlock();
         }
-        String key = "lock:tree:" + fullThreadId;
+        String key = io.github.paopaonb666.agentbase.core.RedisKeys.treeLock(fullThreadId);
         String token = redis.acquireLock(key, ttlSeconds, TREE_LOCK_TIMEOUT_SECONDS);
         if (token == null) {
             throw new TreeBusyError("会话正忙（另一写方持锁），请稍后再试");

@@ -457,6 +457,49 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         // 关键词索引由 MySQL FULLTEXT 引擎随写入自维护，无需应用层同步。
     }
 
+    /** 批量写入记忆（WP2 条目 13）：多行 REPLACE，每批 ≤200 行。 */
+    @Override
+    public void upsertMemories(List<Models.MemoryRecord> records) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        for (Models.MemoryRecord record : records) {
+            if (!Models.KNOWN_MEMORY_KINDS.contains(record.kind())) {
+                throw new Models.MemoryStoreError(
+                        "unknown memory kind '%s'; expected one of %s"
+                                .formatted(record.kind(), Models.KNOWN_MEMORY_KINDS));
+            }
+            if (!Models.KNOWN_MEMORY_STATUSES.contains(record.status())) {
+                throw new Models.MemoryStoreError(
+                        "unknown memory status '%s'; expected one of %s"
+                                .formatted(record.status(), Models.KNOWN_MEMORY_STATUSES));
+            }
+        }
+        String prefix = "REPLACE INTO memories (memory_id, user_id, agent_id, kind, content,"
+                + " tags_json, embedding, embedding_dim, salience, status, source_thread_id,"
+                + " source_refs_json, created_at, updated_at, last_accessed_at, access_count) VALUES ";
+        String row = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        for (int start = 0; start < records.size(); start += 200) {
+            List<Models.MemoryRecord> batch = records.subList(start, Math.min(start + 200, records.size()));
+            StringBuilder sql = new StringBuilder(prefix);
+            List<Object> params = new ArrayList<>();
+            for (int i = 0; i < batch.size(); i++) {
+                if (i > 0) {
+                    sql.append(", ");
+                }
+                sql.append(row);
+                Models.MemoryRecord record = batch.get(i);
+                params.addAll(java.util.Arrays.asList(concat(recordParams(record), new Object[]{
+                        toSqlTs(record.createdAt()),
+                        toSqlTs(record.updatedAt()),
+                        record.lastAccessedAt() == null ? null : toSqlTs(record.lastAccessedAt()),
+                        record.accessCount(),
+                })));
+            }
+            execute(sql.toString(), params.toArray());
+        }
+    }
+
     /** 拼接两段参数（模拟 Python 的元组解包追加）。 */
     private static Object[] concat(Object[] head, Object[] tail) {
         Object[] out = new Object[head.length + tail.length];
@@ -609,6 +652,19 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
     }
 
     @Override
+    public List<Models.MemoryBlock> listBlocksFor(String userId, String agentId) {
+        List<Object[]> rows = fetchAll("SELECT " + BLOCK_COLUMNS + " FROM memory_blocks"
+                + " WHERE user_id = ? AND agent_id IN ('*', ?)"
+                + " ORDER BY CASE WHEN agent_id = '*' THEN 0 ELSE 1 END, label ASC",
+                userId, agentId);
+        List<Models.MemoryBlock> out = new ArrayList<>();
+        for (Object[] row : rows) {
+            out.add(blockFromRow(row));
+        }
+        return out;
+    }
+
+    @Override
     public boolean deleteBlock(String userId, String agentId, String label) {
         return execute("DELETE FROM memory_blocks WHERE user_id = ? AND agent_id = ? AND label = ?",
                 userId, agentId, label) > 0;
@@ -636,16 +692,35 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
 
     @Override
     public void putChunks(List<Models.DocChunk> chunks) {
-        for (Models.DocChunk chunk : chunks) {
-            execute(replaceInto("doc_chunks",
-                            "chunk_id", "file_id", "thread_id", "user_id", "agent_id", "ordinal",
-                            "text", "offsets_json", "embedding", "embedding_dim", "created_at"),
-                    chunk.chunkId(), chunk.fileId(), chunk.threadId(), chunk.userId(),
-                    chunk.agentId(), chunk.ordinal(), chunk.text(),
-                    encodeOffsets(chunk.offsets()),
-                    chunk.embedding().length == 0 ? null : chunk.embedding(),
-                    chunk.embeddingDim(),
-                    toSqlTs(chunk.createdAt()));
+        if (chunks == null || chunks.isEmpty()) {
+            return;
+        }
+        String prefix = "REPLACE INTO doc_chunks (chunk_id, file_id, thread_id, user_id, agent_id,"
+                + " ordinal, text, offsets_json, embedding, embedding_dim, created_at) VALUES ";
+        String row = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        for (int start = 0; start < chunks.size(); start += 200) {
+            List<Models.DocChunk> batch = chunks.subList(start, Math.min(start + 200, chunks.size()));
+            StringBuilder sql = new StringBuilder(prefix);
+            List<Object> params = new ArrayList<>();
+            for (int i = 0; i < batch.size(); i++) {
+                if (i > 0) {
+                    sql.append(", ");
+                }
+                sql.append(row);
+                Models.DocChunk chunk = batch.get(i);
+                params.add(chunk.chunkId());
+                params.add(chunk.fileId());
+                params.add(chunk.threadId());
+                params.add(chunk.userId());
+                params.add(chunk.agentId());
+                params.add(chunk.ordinal());
+                params.add(chunk.text());
+                params.add(encodeOffsets(chunk.offsets()));
+                params.add(chunk.embedding().length == 0 ? null : chunk.embedding());
+                params.add(chunk.embeddingDim());
+                params.add(toSqlTs(chunk.createdAt()));
+            }
+            execute(sql.toString(), params.toArray());
         }
     }
 
@@ -749,6 +824,38 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
     }
 
     @Override
+    public void recordOps(List<Models.MemoryOp> ops) {
+        if (ops == null || ops.isEmpty()) {
+            return;
+        }
+        String prefix = "INSERT INTO memory_ops (" + OP_COLUMNS + ") VALUES ";
+        String row = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        for (int start = 0; start < ops.size(); start += 200) {
+            List<Models.MemoryOp> batch = ops.subList(start, Math.min(start + 200, ops.size()));
+            StringBuilder sql = new StringBuilder(prefix);
+            List<Object> params = new ArrayList<>();
+            for (int i = 0; i < batch.size(); i++) {
+                if (i > 0) {
+                    sql.append(", ");
+                }
+                sql.append(row);
+                Models.MemoryOp op = batch.get(i);
+                params.add(op.opId());
+                params.add(op.op());
+                params.add(op.userId());
+                params.add(op.agentId());
+                params.add(op.threadId());
+                params.add(writeDetail(op.detail()));
+                params.add(op.status());
+                params.add(op.errorText());
+                params.add(op.durationMs());
+                params.add(toSqlTs(op.createdAt()));
+            }
+            execute(sql.toString(), params.toArray());
+        }
+    }
+
+    @Override
     public List<Models.MemoryOp> listOps(String userId, int limit) {
         return listOps(userId, null, null, null, limit);
     }
@@ -806,6 +913,45 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         }
         sql.append(" ORDER BY created_at DESC, ").append(OPS_TIEBREAK).append(" LIMIT ?");
         params.add(Math.max(1, limit));
+        List<Object[]> rows = fetchAll(sql.toString(), params.toArray());
+        List<Models.MemoryOp> out = new ArrayList<>();
+        for (Object[] row : rows) {
+            out.add(opFromRow(row));
+        }
+        return out;
+    }
+
+    @Override
+    public List<Models.MemoryOp> listOps(String userId, String threadId,
+                                         Double sinceEpochSeconds, Double untilEpochSeconds,
+                                         int offset, int limit) {
+        StringBuilder sql = new StringBuilder("SELECT ").append(OP_COLUMNS)
+                .append(" FROM memory_ops");
+        List<Object> params = new ArrayList<>();
+        List<String> clauses = new ArrayList<>();
+        if (userId != null) {
+            clauses.add("user_id = ?");
+            params.add(userId);
+        }
+        if (threadId != null) {
+            clauses.add("thread_id = ?");
+            params.add(threadId);
+        }
+        if (sinceEpochSeconds != null) {
+            clauses.add("created_at >= ?");
+            params.add(toSqlTs(sinceEpochSeconds));
+        }
+        if (untilEpochSeconds != null) {
+            clauses.add("created_at <= ?");
+            params.add(toSqlTs(untilEpochSeconds));
+        }
+        if (!clauses.isEmpty()) {
+            sql.append(" WHERE ").append(String.join(" AND ", clauses));
+        }
+        sql.append(" ORDER BY created_at DESC, ").append(OPS_TIEBREAK)
+                .append(" LIMIT ? OFFSET ?");
+        params.add(Math.max(1, limit));
+        params.add(Math.max(0, offset));
         List<Object[]> rows = fetchAll(sql.toString(), params.toArray());
         List<Models.MemoryOp> out = new ArrayList<>();
         for (Object[] row : rows) {

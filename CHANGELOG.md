@@ -204,6 +204,84 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   登记）；SSE 镜像异步有序已在 W2.1 落地；`purge_thread_data` 抽取已在 W2.4
   落地；tests/CI 的 Python 专属项登记 N/A。
 
+
+### Added（Wave 3：中间件 WP0–WP4 + D1/D4）
+
+对齐 Python 仓库 `4d4bf81`..`3c3316e`（WP0 配置节/测试替身、P0 run lock 与
+MySQL 池、WP1 Redis 协调层、WP2 MySQL 数据层、WP3 RabbitMQ 任务队列、
+WP4 可观测性/安全/运维收口、D1/D4 内嵌 worker 与客户端选型）。
+
+- **WP0 配置节与默认关闭纪律**：`Settings` 新增 `MYSQL_POOL_*`、
+  `RATE_LIMIT_*`、`IDEMPOTENCY_*`、`RETENTION_AUDIT_*`、`TASK_QUEUE_*`
+  配置节（默认关闭/不覆盖既有默认；production 拒绝占位密码）；`.env.example`
+  补齐全部键；`FakeRedisService` 扩展 `rateLimitAllow`/`pipeline`。
+- **P0 run lock 与 MySQL 池**：`core/graph/RunLocks` 统一 run/compact 锁
+  （Redis `lock:run:{thread_id}` 非阻塞 `SET NX PX` + token + Lua 安全释放 +
+  TTL/3 续租，Redis 缺席/故障回退进程内 `ReentrantLock`；`CompiledGraph`
+  run 与 `compactThread` 共用）；`core/RedisKeys` 集中键命名；
+  `MySqlPools` 共享池工厂（`MYSQL_POOL_*` 解析、组件级覆盖、池指标
+  `mysql_pool_*`、`isRetryableMysqlError`/`runWithRetry` 3 次指数退避：
+  读重试 1213/1205/2006/2013，写仅 1213/1205）；`MysqlCoreStore` /
+  `MysqlMemoryStore` 接入重试；`MysqlUploadedFileStore` 改共享池。
+- **WP1 Redis 协调层**：`entrypoints/server/MiddlewareFilters` 新增
+  `RateLimitFilter`（按 user + 归一化路径 Lua 令牌桶，429 + `Retry-After`，
+  `RATE_LIMIT_FAIL_OPEN`）与 `IdempotencyFilter`（`Idempotency-Key`，
+  `SET NX EX` 占位、重复 409、5xx/异常释放、Redis 故障 fail-open）；
+  `CachedEmbedding` Redis 二级缓存（`emb:{model}:{sha256}`，TTL 3600s ±10%
+  抖动，重建锁防击穿，故障回退本地 LRU）；快照缓存 TTL 抖动与命中/未命中/
+  错误计数；`Metrics` 新增 `CacheMetrics`/`LockMetrics`/`RedisMetrics`/
+  `CounterMetrics` 并接入 `/metrics`；`RedisService` 新增 `rateLimitAllow`
+  Lua 与 `pipeline()`；compose Redis `--maxmemory-policy noeviction`。
+- **WP2 MySQL 数据层**：`claimOrGetThreadIndex` 一次往返；`listNodes` 支持
+  `afterSeq`/`limit`，`GET /threads/{tid}` 分页 + `next_cursor`；批量写
+  `putChunks`/`upsertMemories`/`recordOps` 多行 REPLACE/INSERT（每批 ≤200）；
+  `listBlocksFor` 单查询；`MemoryService` 检索缓存版本；`UploadedFileStore`
+  列裁剪 `_SELECT_META`/`_SELECT_TEXT`/`_SELECT_FULL` 与 `getMany(mode)`；
+  `outbox_events`/`task_idempotency` 表（迁移 0012 + 运行时 DDL + CoreStore
+  方法，MySQL/内存后端）；审计/版本保留期任务；请求体上限按端点（默认
+  10MB、上传 50MB、invoke/continue/resume 1MB）；`LLM_MAX_CONCURRENCY`
+  接入弹性 LLM；compose MySQL 慢查询日志（`long_query_time=0.2`）；
+  `scripts/backup_mysql.sh`；`docs/deployment.md` §4f。
+- **WP3 RabbitMQ 任务队列与事件总线（ADR-017）**：新增
+  `extensions/taskqueue`（`TaskQueue`/`TaskWorker`/`TaskHandlers`/
+  `TaskMessage`/`TaskQueueError`）与 `entrypoints/worker/TaskWorkerMain`；
+  拓扑 `agent-base.tasks`（direct）、`agent-base.events`（topic）、
+  `agent-base.dlx`、四个任务队列、`dlq.*`、`retry.<task_type>.<delay>s`；
+  `TASK_QUEUE_TASK_TYPES` 白名单、payload 脱敏/截断（16KB）、入队失败回退
+  进程内；worker 手动 ack + `task_idempotency` 消费幂等 + 单任务超时 +
+  TTL 重试/死信 + 断线重连 + 优雅停机；`--once`/`--queues`；消息属性
+  `delivery_mode=2`/`content_type`/`message_id`/`timestamp`/`headers`；
+  `/health` `rabbitmq` 组件、`/metrics` `task_queue_*` 与
+  `rabbitmq_queue_*`；compose `worker` profile 与 `TASK_QUEUE_URL`；
+  `docs/deployment.md` §4g、`docs/adr/017-rabbitmq-task-queue.md`。
+- **WP4 可观测性、安全与运维收口**：`/health` 新增 `mysql` 组件（共享池
+  探活，池缺席回退 checkpointer）；`/metrics` `METRICS_TOKEN` Bearer 鉴权；
+  `MemoryMetrics` 封闭 `MEMORY_OPS`、`CacheMetrics`/`LockMetrics` 封闭枚举
+  与 `snapshot()`；慢请求告警（`SLOW_REQUEST_THRESHOLD_SECONDS`，SSE 不告警）；
+  `MemoryService.healthProbe` 5s 缓存；CORS 方法/请求头白名单；gzip 压缩
+  （文本/JSON ≥1024 字节，SSE 不压缩）；W3C `traceparent` → `X-Trace-ID`、
+  日志 `trace_id/thread_id/user_id`、任务/事件 headers；`/threads/{tid}/tool-calls`
+  与 `/v1/memory/audit` 支持 `offset`/`since`/`until` 与 `next_offset`
+  （tool-calls 另返回 `total`）；新增只读 `GET /v1/ops/status`；
+  `CoreStore.countPendingOutboxEvents`；`MemoryTools` 检索结果缓存（TTL 30s、
+  容量 512、写操作与版本变化失效，命中时补发 sources 事件）；
+  `MEMORY_AUTH_SECRET` 多密钥轮换；`scripts/audit_sql_injection.py`；
+  上传扫描钩子（异常拒绝 400 不落库）；production 拒绝 MySQL 占位密码
+  `agent`；`docs/deployment.md` §4h。
+- **D1/D4 收口**：`TASK_QUEUE_EMBEDDED_WORKER=true` 默认内嵌 worker（Spring
+  生命周期先停 worker 再关运行时；`false` 时用独立 worker）；Java 侧
+  RabbitMQ 客户端选型 `com.rabbitmq:amqp-client`（随包，无额外安装步骤）；
+  Python 3.11/aio-pika 在 Java 登记 N/A。
+- **测试**：新增 `SettingsWave3Test`、`RunLocksTest`、`MiddlewareFiltersTest`、
+  `RedisWave3Test`、`CachedEmbeddingRedisTest`、`CoreStoreWave3Test`、
+  `MySqlPoolsRetryTest`、`MemoryStoreWave3Test`、`MemoryToolsCacheTest`、
+  `TaskQueueTest`、`TaskWorkerTest`、`TaskHandlersTest`、
+  `AuthSecretRotationTest`、`ObservabilityTraceTest`、`WebFiltersTraceTest`、
+  `SystemRoutesMetricsTokenTest`、`SystemRoutesOpsStatusTest`、
+  `FilesRoutesScanTest`、`UploadedFileStoreModeTest`、`MySqlPoolsConfigTest`、
+  `TaskWorkerMainTest`、`ServerConfigurationWave3Test` 等；全量 `mvn verify`
+  与 JaCoCo 双 bundle 覆盖门通过。
+
 ### 显式未迁移（启动期专项报错，非静默缺席）
 
 - `python_repl` 工具（exec 级隔离语义未承诺）、DuckDuckGo 搜索引擎

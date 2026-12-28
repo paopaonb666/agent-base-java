@@ -102,6 +102,51 @@ public final class ToolCallLoggers {
         }
 
         @Override
+        public List<Map<String, Object>> listForThread(String threadId, int limit, int offset,
+                                                       Double sinceEpochSeconds,
+                                                       Double untilEpochSeconds) {
+            List<ToolCallRecord> matched = new ArrayList<>();
+            synchronized (lock) {
+                for (ToolCallRecord r : records) {
+                    if (!r.threadId().equals(threadId)) {
+                        continue;
+                    }
+                    double ts = r.createdAtMillis() / 1000.0;
+                    if (sinceEpochSeconds != null && ts < sinceEpochSeconds) {
+                        continue;
+                    }
+                    if (untilEpochSeconds != null && ts > untilEpochSeconds) {
+                        continue;
+                    }
+                    matched.add(r);
+                }
+            }
+            return tailWindow(matched, limit, offset);
+        }
+
+        @Override
+        public long countForThread(String threadId, Double sinceEpochSeconds,
+                                   Double untilEpochSeconds) {
+            long count = 0;
+            synchronized (lock) {
+                for (ToolCallRecord r : records) {
+                    if (!r.threadId().equals(threadId)) {
+                        continue;
+                    }
+                    double ts = r.createdAtMillis() / 1000.0;
+                    if (sinceEpochSeconds != null && ts < sinceEpochSeconds) {
+                        continue;
+                    }
+                    if (untilEpochSeconds != null && ts > untilEpochSeconds) {
+                        continue;
+                    }
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        @Override
         public long deleteOlderThan(double cutoffEpochSeconds) {
             long cutoffMillis = (long) (cutoffEpochSeconds * 1000.0);
             long removed = 0;
@@ -209,6 +254,81 @@ public final class ToolCallLoggers {
                 out.add(ToolCallRecord.rowToDict(rows.get(i)));
             }
             return out;
+        }
+
+        @Override
+        public List<Map<String, Object>> listForThread(String threadId, int limit, int offset,
+                                                       Double sinceEpochSeconds,
+                                                       Double untilEpochSeconds) {
+            StringBuilder sql = new StringBuilder(
+                    "SELECT call_id, thread_id, module, request_id, tool, args_json, result_text,"
+                            + " status, error_text, duration_ms FROM tool_call_records"
+                            + " WHERE thread_id = ?");
+            List<Object> params = new ArrayList<>();
+            params.add(threadId);
+            if (sinceEpochSeconds != null) {
+                sql.append(" AND created_at >= ?");
+                params.add(new java.sql.Timestamp((long) (sinceEpochSeconds * 1000.0)));
+            }
+            if (untilEpochSeconds != null) {
+                sql.append(" AND created_at <= ?");
+                params.add(new java.sql.Timestamp((long) (untilEpochSeconds * 1000.0)));
+            }
+            sql.append(" ORDER BY id DESC LIMIT ? OFFSET ?");
+            params.add(limit);
+            params.add(Math.max(0, offset));
+            List<Object[]> rows = new ArrayList<>();
+            try (Connection conn = connect();
+                 PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                for (int i = 0; i < params.size(); i++) {
+                    ps.setObject(i + 1, params.get(i));
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        rows.add(new Object[]{
+                                rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                                rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8),
+                                rs.getString(9), rs.getObject(10)});
+                    }
+                }
+            } catch (SQLException e) {
+                LOG.error("toollog: mysql query failed", e);
+                return List.of();
+            }
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (int i = rows.size() - 1; i >= 0; i--) {
+                out.add(ToolCallRecord.rowToDict(rows.get(i)));
+            }
+            return out;
+        }
+
+        @Override
+        public long countForThread(String threadId, Double sinceEpochSeconds,
+                                   Double untilEpochSeconds) {
+            StringBuilder sql = new StringBuilder(
+                    "SELECT COUNT(*) FROM tool_call_records WHERE thread_id = ?");
+            List<Object> params = new ArrayList<>();
+            params.add(threadId);
+            if (sinceEpochSeconds != null) {
+                sql.append(" AND created_at >= ?");
+                params.add(new java.sql.Timestamp((long) (sinceEpochSeconds * 1000.0)));
+            }
+            if (untilEpochSeconds != null) {
+                sql.append(" AND created_at <= ?");
+                params.add(new java.sql.Timestamp((long) (untilEpochSeconds * 1000.0)));
+            }
+            try (Connection conn = connect();
+                 PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                for (int i = 0; i < params.size(); i++) {
+                    ps.setObject(i + 1, params.get(i));
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? rs.getLong(1) : 0L;
+                }
+            } catch (SQLException e) {
+                LOG.error("toollog: mysql count failed", e);
+                return -1;
+            }
         }
 
         @Override

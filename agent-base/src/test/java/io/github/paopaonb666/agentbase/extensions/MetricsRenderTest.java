@@ -207,8 +207,11 @@ class MetricsRenderTest {
 
     @Test
     void memoryOutcomeEnumIsClosed() {
-        String op = "add-" + System.nanoTime();
+        String op = "add";
         Metrics.MemoryMetricsImpl memory = new Metrics.MemoryMetricsImpl();
+        IllegalArgumentException unknownOp = assertThrows(IllegalArgumentException.class,
+                () -> memory.observe("banana-op", "ok", 0.1));
+        assertTrue(unknownOp.getMessage().contains("unknown memory op"));
         IllegalArgumentException unknown = assertThrows(IllegalArgumentException.class,
                 () -> memory.observe(op, "banana", 0.1));
         assertTrue(unknown.getMessage().contains("ok, error, degraded"));
@@ -307,7 +310,7 @@ class MetricsRenderTest {
         Metrics.http().observe("GET", route, 200, 0.01);
         String tool = uniq("t");
         Metrics.tool().observeTool(tool, "ok", 0.01);
-        String op = uniq("o");
+        String op = "search";
         Metrics.memory().observe(op, "ok", 0.01);
         Metrics.llm().observe("main", 7, 0);
 

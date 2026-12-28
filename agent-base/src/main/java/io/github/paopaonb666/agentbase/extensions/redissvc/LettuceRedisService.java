@@ -45,6 +45,32 @@ final class LettuceRedisService implements RedisService {
             end
             """;
 
+    /** 令牌桶（WP1 条目 29）：按时间连续补充令牌，原子执行避免并发超发。 */
+    private static final String TOKEN_BUCKET_LUA = """
+            local key = KEYS[1]
+            local rate = tonumber(ARGV[1])
+            local burst = tonumber(ARGV[2])
+            local now = tonumber(ARGV[3])
+            local ttl = tonumber(ARGV[4])
+            local data = redis.call('hmget', key, 'tokens', 'ts')
+            local tokens = tonumber(data[1])
+            local ts = tonumber(data[2])
+            if tokens == nil or ts == nil then
+                tokens = burst
+                ts = now
+            end
+            local delta = math.max(0, now - ts)
+            tokens = math.min(burst, tokens + delta * rate)
+            local allowed = 0
+            if tokens >= 1 then
+                tokens = tokens - 1
+                allowed = 1
+            end
+            redis.call('hset', key, 'tokens', tokens, 'ts', now)
+            redis.call('expire', key, ttl)
+            return allowed
+            """;
+
     /** 续租锁（compare-and-expire）：token 匹配才刷新 TTL。 */
     private static final String RENEW_LOCK_LUA = """
             if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -88,6 +114,20 @@ final class LettuceRedisService implements RedisService {
         return prefix + key;
     }
 
+    private <T> T timed(String cmd, java.util.function.Supplier<T> action) {
+        long started = System.nanoTime();
+        try {
+            T result = action.get();
+            io.github.paopaonb666.agentbase.extensions.Metrics.redis().observe(cmd,
+                    (System.nanoTime() - started) / 1_000_000_000.0, true);
+            return result;
+        } catch (RuntimeException e) {
+            io.github.paopaonb666.agentbase.extensions.Metrics.redis().observe(cmd,
+                    (System.nanoTime() - started) / 1_000_000_000.0, false);
+            throw e;
+        }
+    }
+
     private List<String> k(List<String> keys) {
         List<String> out = new ArrayList<>(keys.size());
         for (String key : keys) {
@@ -100,7 +140,7 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public void ping() {
-        sync.ping();
+        timed("ping", () -> { sync.ping(); return null; });
     }
 
     /** 测试观察面：TTL 读数（秒；键缺席 -2 / 无 TTL -1）——集成锁用，包内可见。 */
@@ -111,17 +151,17 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public String get(String key) {
-        return sync.get(k(key));
+        return timed("get", () -> sync.get(k(key)));
     }
 
     @Override
     public void setEx(String key, String value, long ttlSeconds) {
-        sync.setex(k(key), ttlSeconds, value);
+        timed("set_ex", () -> { sync.setex(k(key), ttlSeconds, value); return null; });
     }
 
     @Override
     public boolean setNx(String key, String value, long ttlSeconds) {
-        String ok = sync.set(k(key), value, SetArgs.Builder.nx().ex(ttlSeconds));
+        String ok = timed("set_nx", () -> sync.set(k(key), value, SetArgs.Builder.nx().ex(ttlSeconds)));
         return "OK".equals(ok);
     }
 
@@ -134,7 +174,7 @@ final class LettuceRedisService implements RedisService {
         for (String key : keys) {
             prefixed.add(prefix + key);
         }
-        Long n = sync.del(prefixed.toArray(new String[0]));
+        Long n = timed("delete", () -> sync.del(prefixed.toArray(new String[0])));
         return n == null ? 0 : n;
     }
 
@@ -156,7 +196,7 @@ final class LettuceRedisService implements RedisService {
         if (matched.isEmpty()) {
             return 0;
         }
-        Long n = sync.del(matched.toArray(new String[0]));
+        Long n = timed("delete_prefix", () -> sync.del(matched.toArray(new String[0])));
         return n == null ? 0 : n;
     }
 
@@ -175,13 +215,13 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public double incrByFloat(String key, double amount) {
-        Double value = sync.incrbyfloat(k(key), amount);
+        Double value = timed("incr_by_float", () -> sync.incrbyfloat(k(key), amount));
         return value == null ? 0.0 : value;
     }
 
     @Override
     public void expire(String key, long ttlSeconds) {
-        sync.expire(k(key), ttlSeconds);
+        timed("expire", () -> { sync.expire(k(key), ttlSeconds); return null; });
     }
 
     @Override
@@ -211,7 +251,7 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public long publish(String channel, String message) {
-        Long n = sync.publish(k(channel), message);
+        Long n = timed("publish", () -> sync.publish(k(channel), message));
         return n == null ? 0 : n;
     }
 
@@ -261,16 +301,97 @@ final class LettuceRedisService implements RedisService {
 
     @Override
     public boolean renewLock(String key, String token, long ttlSeconds) {
-        Long result = sync.eval(RENEW_LOCK_LUA, ScriptOutputType.INTEGER,
-                new String[]{k(key)}, token, String.valueOf(ttlSeconds));
+        Long result = timed("renew_lock", () -> sync.eval(RENEW_LOCK_LUA, ScriptOutputType.INTEGER,
+                new String[]{k(key)}, token, String.valueOf(ttlSeconds)));
         return result != null && result == 1;
     }
 
     @Override
     public boolean releaseLock(String key, String token) {
-        Long result = sync.eval(RELEASE_LOCK_LUA, ScriptOutputType.INTEGER,
-                new String[]{k(key)}, token);
+        Long result = timed("release_lock", () -> sync.eval(RELEASE_LOCK_LUA, ScriptOutputType.INTEGER,
+                new String[]{k(key)}, token));
         return result != null && result == 1;
+    }
+
+    @Override
+    public boolean rateLimitAllow(String key, double ratePerSecond, int burst,
+                                  double nowSeconds, long ttlSeconds) {
+        Long result = timed("rate_limit", () -> sync.eval(TOKEN_BUCKET_LUA, ScriptOutputType.INTEGER,
+                new String[]{k(key)}, String.valueOf(ratePerSecond), String.valueOf(burst),
+                String.valueOf(nowSeconds), String.valueOf(ttlSeconds)));
+        return result != null && result == 1;
+    }
+
+    @Override
+    public RedisPipeline pipeline() {
+        return new LettucePipeline();
+    }
+
+    /** 管道实现：连接级 autoFlush 关闭窗口内入队，一次 flush 后收集结果。 */
+    private final class LettucePipeline implements RedisPipeline {
+        private final List<java.util.function.Supplier<io.lettuce.core.RedisFuture<?>>> ops =
+                new ArrayList<>();
+
+        @Override
+        public RedisPipeline get(String key) {
+            ops.add(() -> commands.async().get(k(key)));
+            return this;
+        }
+
+        @Override
+        public RedisPipeline setEx(String key, String value, long ttlSeconds) {
+            ops.add(() -> commands.async().setex(k(key), ttlSeconds, value));
+            return this;
+        }
+
+        @Override
+        public RedisPipeline setNx(String key, String value, long ttlSeconds) {
+            ops.add(() -> commands.async().set(k(key), value, SetArgs.Builder.nx().ex(ttlSeconds)));
+            return this;
+        }
+
+        @Override
+        public RedisPipeline delete(String... keys) {
+            if (keys != null && keys.length > 0) {
+                List<String> prefixed = k(List.of(keys));
+                ops.add(() -> commands.async().del(prefixed.toArray(new String[0])));
+            }
+            return this;
+        }
+
+        @Override
+        public java.util.List<Object> execute() {
+            long started = System.nanoTime();
+            try {
+                synchronized (txLock) {
+                    commands.setAutoFlushCommands(false);
+                    List<io.lettuce.core.RedisFuture<?>> futures = new ArrayList<>(ops.size());
+                    try {
+                        for (var op : ops) {
+                            futures.add(op.get());
+                        }
+                    } finally {
+                        commands.flushCommands();
+                        commands.setAutoFlushCommands(true);
+                    }
+                    List<Object> results = new ArrayList<>(futures.size());
+                    for (var future : futures) {
+                        results.add(future.get());
+                    }
+                    io.github.paopaonb666.agentbase.extensions.Metrics.redis().observe("pipeline",
+                            (System.nanoTime() - started) / 1_000_000_000.0, true);
+                    return results;
+                }
+            } catch (RuntimeException e) {
+                io.github.paopaonb666.agentbase.extensions.Metrics.redis().observe("pipeline",
+                        (System.nanoTime() - started) / 1_000_000_000.0, false);
+                throw e;
+            } catch (Exception e) {
+                io.github.paopaonb666.agentbase.extensions.Metrics.redis().observe("pipeline",
+                        (System.nanoTime() - started) / 1_000_000_000.0, false);
+                throw new RedisService.RedisServiceError("redis pipeline failed", e);
+            }
+        }
     }
 
     // ── 生命周期 ────────────────────────────────────────────────────

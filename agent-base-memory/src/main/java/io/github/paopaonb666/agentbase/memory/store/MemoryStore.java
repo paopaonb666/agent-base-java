@@ -16,6 +16,16 @@ public interface MemoryStore extends AutoCloseable {
 
     void upsertMemory(Models.MemoryRecord record);
 
+    /** 批量写入记忆（WP2 条目 13）：默认逐条委托；SQL 后端覆写为多行 REPLACE。 */
+    default void upsertMemories(List<Models.MemoryRecord> records) {
+        if (records == null) {
+            return;
+        }
+        for (Models.MemoryRecord record : records) {
+            upsertMemory(record);
+        }
+    }
+
     Models.MemoryRecord getMemory(String memoryId);
 
     boolean deleteMemory(String memoryId);
@@ -75,6 +85,13 @@ public interface MemoryStore extends AutoCloseable {
 
     List<Models.MemoryBlock> listBlocks(String userId, String agentId);
 
+    /** 一次查询取 global（*）+ 当前 agent 的 blocks（WP2 条目 99）。 */
+    default List<Models.MemoryBlock> listBlocksFor(String userId, String agentId) {
+        List<Models.MemoryBlock> out = new java.util.ArrayList<>(listBlocks(userId, "*"));
+        out.addAll(listBlocks(userId, agentId));
+        return out;
+    }
+
     boolean deleteBlock(String userId, String agentId, String label);
 
     // ── SummaryRepo：线程滚动摘要（session_summaries 表） ─────────────
@@ -100,6 +117,16 @@ public interface MemoryStore extends AutoCloseable {
     // ── AuditRepo：记忆系统操作审计（memory_ops 表） ──────────────────
 
     void recordOp(Models.MemoryOp op);
+
+    /** 批量写操作审计（WP2 条目 14/101）：默认逐条委托；SQL 后端覆写为多行 INSERT。 */
+    default void recordOps(List<Models.MemoryOp> ops) {
+        if (ops == null) {
+            return;
+        }
+        for (Models.MemoryOp op : ops) {
+            recordOp(op);
+        }
+    }
 
     /**
      * 审计列表游标（#160）：定位上一页的边界行。{@code beforeEpochSeconds}
@@ -134,6 +161,35 @@ public interface MemoryStore extends AutoCloseable {
                                           Double sinceEpochSeconds, OpsCursor before,
                                           int limit) {
         return listOps(userId, limit);
+    }
+
+    /**
+     * 审计列表的 offset + 时间窗形态（WP4 条目 106）：{@code since}/{@code until}
+     * 为 epoch 秒（含边界），{@code offset} 从最新一端跳过。默认实现委托旧
+     * 过滤形态后内存分页；SQL/InMemory 后端覆写为下推。
+     */
+    default List<Models.MemoryOp> listOps(String userId, String threadId,
+                                          Double sinceEpochSeconds, Double untilEpochSeconds,
+                                          int offset, int limit) {
+        List<Models.MemoryOp> all = listOps(userId, threadId, sinceEpochSeconds, null,
+                Integer.MAX_VALUE);
+        List<Models.MemoryOp> out = new java.util.ArrayList<>();
+        int skip = Math.max(0, offset);
+        int bound = Math.max(1, limit);
+        for (Models.MemoryOp op : all) {
+            if (untilEpochSeconds != null && op.createdAt() > untilEpochSeconds) {
+                continue;
+            }
+            if (skip > 0) {
+                skip--;
+                continue;
+            }
+            out.add(op);
+            if (out.size() >= bound) {
+                break;
+            }
+        }
+        return out;
     }
 
     // ── VersionRepo：记忆内容版本史（memory_versions 表） ─────────────

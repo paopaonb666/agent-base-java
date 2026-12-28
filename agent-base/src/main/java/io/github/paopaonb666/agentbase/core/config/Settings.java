@@ -64,6 +64,10 @@ public final class Settings {
     public static final Set<String> KNOWN_ENVIRONMENTS = Set.of("development", "production");
     /** 基座知道如何装配的日志外送队列后端（ADR-015）。 */
     public static final Set<String> KNOWN_LOG_QUEUE_BACKENDS = Set.of("rabbitmq");
+    /** 异步任务队列（WP3）允许的后端与任务类型。 */
+    public static final Set<String> KNOWN_TASK_QUEUE_BACKENDS = Set.of("rabbitmq");
+    public static final Set<String> KNOWN_TASK_TYPES =
+            Set.of("memory_capture", "ingest", "scheduler", "retention");
     /** LOG_QUEUE_URL 的合法 scheme 白名单（对齐 Python KNOWN_LOG_QUEUE_URL_SCHEMES）。 */
     public static final Set<String> KNOWN_LOG_QUEUE_URL_SCHEMES = Set.of("amqp", "amqps");
     /** 交换机 / 队列名：AMQP 0-9-1 的合法字符集与长度上限。 */
@@ -148,6 +152,10 @@ public final class Settings {
     public final RetentionSettings retention = new RetentionSettings();
     public final ObservabilitySettings observability = new ObservabilitySettings();
     public final LogQueueSettings logQueue = new LogQueueSettings();
+    public final RateLimitSettings rateLimit = new RateLimitSettings();
+    public final IdempotencySettings idempotency = new IdempotencySettings();
+    public final TaskQueueSettings taskQueue = new TaskQueueSettings();
+    public final MysqlPoolSettings mysqlPool = new MysqlPoolSettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
 
@@ -168,6 +176,11 @@ public final class Settings {
         public double mainTimeoutSeconds = 300.0;
         public int mainRetries = 2;
         public int mainConcurrency = 8;
+        /**
+         * 后台管线并发上限（WP2 条目 90，LLM_MAX_CONCURRENCY）：ResilientLLM
+         * 信号量默认值；与 LLM_FAST_CONCURRENCY 同时配置时取较小值。
+         */
+        public int maxConcurrency = 2;
         /**
          * 模型上下文窗口（token，#4）：0 = 未配置，预算推导沿用
          * memory.contextMaxTokens 现状；配置后输入预算 =
@@ -614,6 +627,10 @@ public final class Settings {
         public boolean logJson = false;
         /** /health 是否真实探测 LLM 端点可达性（会打真实网络，默认关闭）。 */
         public boolean healthProbeModel = false;
+        /** /metrics 的 Bearer 鉴权令牌（WP4 条目 119）：为空 = 不鉴权。 */
+        public Secret metricsToken = Secret.of("");
+        /** 慢请求告警阈值（秒，WP4 条目 115）：仅对非 SSE 响应生效。 */
+        public double slowRequestThresholdSeconds = 1.0;
     }
 
     /**
@@ -693,6 +710,94 @@ public final class Settings {
             bytes.write(raw, 0, raw.length);
         }
         return bytes.toString(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 限流配置节：env 前缀 {@code RATE_LIMIT_}（WP1 令牌桶，默认关闭）。
+     *
+     * <p>默认关闭（{@code RATE_LIMIT_ENABLED=false}）：关闭时不挂中间件、不产生
+     * Redis 往返。开启后按 {@code user_id} + 路由模板做令牌桶（Redis Lua 原子，
+     * Redis 缺席按 {@code fail_open} 回退进程内或放行）；超限返回 429 +
+     * {@code Retry-After}。
+     */
+    public static final class RateLimitSettings {
+        public boolean enabled = false;
+        public int requestsPerMinute = 60;
+        public int burst = 10;
+        public boolean failOpen = true;
+        public List<String> protectedPrefixes = List.of("/v1/agents/");
+    }
+
+    /**
+     * 幂等键配置节：env 前缀 {@code IDEMPOTENCY_}（WP1，默认关闭）。
+     *
+     * <p>默认关闭（{@code IDEMPOTENCY_ENABLED=false}）：关闭时不读
+     * {@code Idempotency-Key} 头、不产生 Redis 往返。开启后对受保护路径的请求
+     * 按 {@code Idempotency-Key} 做 {@code SET NX EX} 占位（值 = 请求指纹），
+     * 重复键返回 409 或等待结果指针；完成后写结果指针（短 TTL）。
+     */
+    public static final class IdempotencySettings {
+        public boolean enabled = false;
+        public int ttlSeconds = 300;
+        public List<String> protectedPrefixes = List.of("/v1/agents/");
+    }
+
+    /**
+     * 异步任务队列配置节：env 前缀 {@code TASK_QUEUE_}（WP3，默认关闭）。
+     *
+     * <p>默认关闭（{@code TASK_QUEUE_ENABLED=false}）：关闭时不连 RabbitMQ，
+     * capture / ingest / scheduler / retention 全部保留进程内回退。开启后按
+     * {@code TASK_QUEUE_TASK_TYPES} 选择走队列的任务类型；连不上 RabbitMQ 不
+     * 阻塞启动（与 ADR-015 日志外送同口径），后台重连并在 {@code /health} 报 error。
+     */
+    public static final class TaskQueueSettings {
+        public boolean enabled = false;
+        public String backend = "rabbitmq";
+        public Secret url = Secret.of("amqp://agentbase:agentbase@127.0.0.1:5672/%2F");
+        public Secret password = Secret.of("");
+        public String vhost = "";
+        public String exchange = "agent-base.tasks";
+        public String eventsExchange = "agent-base.events";
+        public String deadLetterExchange = "agent-base.dlx";
+        public String captureQueue = "tasks.memory_capture";
+        public String ingestQueue = "tasks.ingest";
+        public String schedulerQueue = "tasks.scheduler";
+        public String retentionQueue = "tasks.retention";
+        public List<String> taskTypes = List.of("memory_capture", "ingest", "scheduler", "retention");
+        public List<Integer> retryDelaysSeconds = List.of(30, 120, 600);
+        public int maxAttempts = 3;
+        public int prefetchCount = 1;
+        public double taskTimeoutSeconds = 300.0;
+        public double reconnectMaxSeconds = 30.0;
+        /** 内嵌 worker（D1=A，默认 true）：false 时由独立 worker 主类消费。 */
+        public boolean embeddedWorker = true;
+
+        /** 实际生效的密码：TASK_QUEUE_PASSWORD 非空时优先，否则取 URL 内嵌的。 */
+        public String effectivePassword() {
+            String explicit = password.value();
+            if (explicit != null && !explicit.isEmpty()) {
+                return explicit;
+            }
+            return urlPassword(url.value());
+        }
+    }
+
+    /**
+     * MySQL 连接池配置节：env 前缀 {@code MYSQL_POOL_}（WP2 统一池工厂）。
+     *
+     * <p>各组件（core store / toollog / memory / filestore）默认沿用既有池大小
+     * （{@code size=0} 表示不覆盖）；显式设置 {@code MYSQL_POOL_SIZE} 后统一池上限
+     * 按该值生效，组件级 {@code *_SIZE} 可单独覆盖。{@code minSize} 为 0 表示不预建。
+     */
+    public static final class MysqlPoolSettings {
+        public int size = 0;
+        public int minSize = 0;
+        public double acquireTimeoutSeconds = 10.0;
+        public double connectTimeoutSeconds = 10.0;
+        public int coreSize = 0;
+        public int toollogSize = 0;
+        public int memorySize = 0;
+        public int filestoreSize = 0;
     }
 
     /** MCP 工具来源配置节：env 前缀 {@code MCP_}（stdio 先行，见 toolkit/mcp）。 */
@@ -940,7 +1045,8 @@ public final class Settings {
     private static final Set<String> SECTION_NAMES = Set.of(
             "llm", "llm_fast", "mcp", "checkpointer", "redis", "toolkit", "search",
             "doc_parse", "scheduler", "memory", "planner", "miner", "task_routing",
-            "observability", "retention", "log_queue");
+            "observability", "retention", "log_queue", "rate_limit", "idempotency",
+            "task_queue", "mysql_pool");
 
     static Map<String, Map<String, String>> liftLegacyFlatFields(Map<String, String> data) {
         // 有序：前缀匹配按声明顺序（llm_fast_ 先于 llm_）。
@@ -967,19 +1073,28 @@ public final class Settings {
                 Map.entry("scheduler_", "scheduler"),
                 Map.entry("retention_", "retention"),
                 Map.entry("log_queue_", "log_queue"),
+                Map.entry("rate_limit_", "rate_limit"),
+                Map.entry("idempotency_", "idempotency"),
+                Map.entry("task_queue_", "task_queue"),
+                Map.entry("mysql_pool_", "mysql_pool"),
                 Map.entry("log_json", "observability"),
-                Map.entry("health_probe_model", "observability"));
+                Map.entry("health_probe_model", "observability"),
+                Map.entry("metrics_token", "observability"),
+                Map.entry("slow_request_threshold_seconds", "observability"));
         // TOOL_*/观测整键迁移到节内的新名字。
-        Map<String, String> sectionInner = Map.of(
-                "tool_timeout_seconds", "timeout_seconds",
-                "tool_call_log_enabled", "call_log_enabled",
-                "tool_result_untrusted_marker", "tool_result_untrusted_marker",
-                "tool_result_spill_threshold", "tool_result_spill_threshold",
-                "tool_approval_mode", "approval_mode",
-                "tool_approval_timeout_seconds", "approval_timeout_seconds",
-                "log_json", "log_json",
-                "health_probe_model", "health_probe_model",
-                "tavily_api_key", "tavily_api_key");
+        Map<String, String> sectionInner = Map.ofEntries(
+                Map.entry("tool_timeout_seconds", "timeout_seconds"),
+                Map.entry("tool_call_log_enabled", "call_log_enabled"),
+                Map.entry("tool_result_untrusted_marker", "tool_result_untrusted_marker"),
+                Map.entry("tool_result_spill_threshold", "tool_result_spill_threshold"),
+                Map.entry("tool_approval_mode", "approval_mode"),
+                Map.entry("tool_approval_timeout_seconds", "approval_timeout_seconds"),
+                Map.entry("log_json", "log_json"),
+                Map.entry("health_probe_model", "health_probe_model"),
+                Map.entry("metrics_token", "metrics_token"),
+                Map.entry("slow_request_threshold_seconds", "slow_request_threshold_seconds"),
+                Map.entry("tavily_api_key", "tavily_api_key"),
+                Map.entry("mysql_pool_min", "min_size"));
         Map<String, Map<String, String>> lifted = new LinkedHashMap<>();
         Map<String, String> out = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : data.entrySet()) {
@@ -993,6 +1108,12 @@ public final class Settings {
                             .put(parts[1], e.getValue());
                     continue;
                 }
+            }
+            // Java 既有根级限流键（#78）与 WP1 的 RATE_LIMIT_* 配置节并存：
+            // RATE_LIMIT_PER_MINUTE 继续落根字段，其余 RATE_LIMIT_* 归节。
+            if ("rate_limit_per_minute".equals(lower)) {
+                out.put(lower, e.getValue());
+                continue;
             }
             // F2：旧契约键精确路由（优先于 llm_ 前缀匹配）。
             Map.Entry<String, String> exact = EXACT_KEY_SECTIONS.get(lower);
@@ -1106,6 +1227,10 @@ public final class Settings {
                 case "retention" -> applyRetention(s, vals);
                 case "observability" -> applyObservability(s, vals);
                 case "log_queue" -> applyLogQueue(s, vals);
+                case "rate_limit" -> applyRateLimit(s, vals);
+                case "idempotency" -> applyIdempotency(s, vals);
+                case "task_queue" -> applyTaskQueue(s, vals);
+                case "mysql_pool" -> applyMysqlPool(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
                 default -> { /* 未知节忽略（extra=ignore） */ }
@@ -1271,6 +1396,13 @@ public final class Settings {
                 throw new SettingsError("LLM_MAIN_CONCURRENCY must be >= 1, got %d".formatted(value));
             }
             t.mainConcurrency = value;
+        }
+        if (v.containsKey("max_concurrency")) {
+            int value = requireInt("max_concurrency", v.get("max_concurrency"));
+            if (value < 1) {
+                throw new SettingsError("LLM_MAX_CONCURRENCY must be >= 1, got %d".formatted(value));
+            }
+            t.maxConcurrency = value;
         }
         if (v.containsKey("max_context_tokens")) {
             int value = requireInt("max_context_tokens", v.get("max_context_tokens"));
@@ -1992,6 +2124,11 @@ public final class Settings {
         ObservabilitySettings t = s.observability;
         if (v.containsKey("log_json")) t.logJson = requireBool("log_json", v.get("log_json"));
         if (v.containsKey("health_probe_model")) t.healthProbeModel = requireBool("health_probe_model", v.get("health_probe_model"));
+        if (v.containsKey("metrics_token")) t.metricsToken = Secret.of(v.get("metrics_token"));
+        if (v.containsKey("slow_request_threshold_seconds")) {
+            t.slowRequestThresholdSeconds = requirePositiveSeconds("SLOW_REQUEST_THRESHOLD_SECONDS",
+                    v.get("slow_request_threshold_seconds"));
+        }
     }
 
     private static void applyLogQueue(Settings s, Map<String, String> v) {
@@ -2081,6 +2218,240 @@ public final class Settings {
                     .formatted(envName, LOG_QUEUE_RESERVED_PREFIX));
         }
         return raw;
+    }
+
+    private static void applyRateLimit(Settings s, Map<String, String> v) {
+        RateLimitSettings t = s.rateLimit;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("requests_per_minute")) {
+            int value = requireInt("requests_per_minute", v.get("requests_per_minute"));
+            if (value < 1) {
+                throw new SettingsError("RATE_LIMIT_REQUESTS_PER_MINUTE must be >= 1, got %d".formatted(value));
+            }
+            t.requestsPerMinute = value;
+        }
+        if (v.containsKey("burst")) {
+            int value = requireInt("burst", v.get("burst"));
+            if (value < 1) {
+                throw new SettingsError("RATE_LIMIT_BURST must be >= 1, got %d".formatted(value));
+            }
+            t.burst = value;
+        }
+        if (v.containsKey("fail_open")) t.failOpen = requireBool("fail_open", v.get("fail_open"));
+        if (v.containsKey("protected_prefixes")) {
+            List<String> prefixes = parseCsvOrJsonList(v.get("protected_prefixes"), "RATE_LIMIT_PROTECTED_PREFIXES");
+            for (String prefix : prefixes) {
+                if (!prefix.startsWith("/")) {
+                    throw new SettingsError("RATE_LIMIT_PROTECTED_PREFIXES entries must start with '/': [%s]"
+                            .formatted(prefix));
+                }
+            }
+            t.protectedPrefixes = prefixes;
+        }
+    }
+
+    private static void applyIdempotency(Settings s, Map<String, String> v) {
+        IdempotencySettings t = s.idempotency;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("ttl_seconds")) {
+            int value = requireInt("ttl_seconds", v.get("ttl_seconds"));
+            if (value < 1) {
+                throw new SettingsError("IDEMPOTENCY_TTL_SECONDS must be >= 1, got %d".formatted(value));
+            }
+            t.ttlSeconds = value;
+        }
+        if (v.containsKey("protected_prefixes")) {
+            List<String> prefixes = parseCsvOrJsonList(v.get("protected_prefixes"), "IDEMPOTENCY_PROTECTED_PREFIXES");
+            for (String prefix : prefixes) {
+                if (!prefix.startsWith("/")) {
+                    throw new SettingsError("IDEMPOTENCY_PROTECTED_PREFIXES entries must start with '/': [%s]"
+                            .formatted(prefix));
+                }
+            }
+            t.protectedPrefixes = prefixes;
+        }
+    }
+
+    private static void applyTaskQueue(Settings s, Map<String, String> v) {
+        TaskQueueSettings t = s.taskQueue;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("backend")) {
+            String value = requireStr("backend", v.get("backend"));
+            if (!KNOWN_TASK_QUEUE_BACKENDS.contains(value)) {
+                throw new SettingsError("unknown TASK_QUEUE_BACKEND '%s'; expected one of %s"
+                        .formatted(value, sorted(KNOWN_TASK_QUEUE_BACKENDS)));
+            }
+            t.backend = value;
+        }
+        if (v.containsKey("url")) {
+            String raw = requireStr("url", v.get("url"));
+            String scheme = raw.contains("://")
+                    ? raw.substring(0, raw.indexOf("://")).toLowerCase(Locale.ROOT) : "";
+            if (!KNOWN_LOG_QUEUE_URL_SCHEMES.contains(scheme)) {
+                throw new SettingsError(
+                        "TASK_QUEUE_URL must start with one of %s://, got scheme '%s'"
+                                .formatted(sorted(KNOWN_LOG_QUEUE_URL_SCHEMES), scheme));
+            }
+            t.url = Secret.of(raw);
+        }
+        if (v.containsKey("password")) t.password = Secret.of(v.get("password"));
+        if (v.containsKey("vhost")) {
+            String value = requireStr("vhost", v.get("vhost"));
+            if (!value.isEmpty() && !LOG_QUEUE_VHOST_RE.matcher(value).matches()) {
+                throw new SettingsError("TASK_QUEUE_VHOST must match '%s', got '%s'"
+                        .formatted(LOG_QUEUE_VHOST_RE.pattern(), value));
+            }
+            t.vhost = value;
+        }
+        if (v.containsKey("exchange")) t.exchange = validateLogQueueName("TASK_QUEUE_EXCHANGE", v.get("exchange"));
+        if (v.containsKey("events_exchange")) {
+            t.eventsExchange = validateLogQueueName("TASK_QUEUE_EVENTS_EXCHANGE", v.get("events_exchange"));
+        }
+        if (v.containsKey("dead_letter_exchange")) {
+            t.deadLetterExchange = validateLogQueueName("TASK_QUEUE_DEAD_LETTER_EXCHANGE",
+                    v.get("dead_letter_exchange"));
+        }
+        if (v.containsKey("capture_queue")) {
+            t.captureQueue = validateLogQueueName("TASK_QUEUE_CAPTURE_QUEUE", v.get("capture_queue"));
+        }
+        if (v.containsKey("ingest_queue")) {
+            t.ingestQueue = validateLogQueueName("TASK_QUEUE_INGEST_QUEUE", v.get("ingest_queue"));
+        }
+        if (v.containsKey("scheduler_queue")) {
+            t.schedulerQueue = validateLogQueueName("TASK_QUEUE_SCHEDULER_QUEUE", v.get("scheduler_queue"));
+        }
+        if (v.containsKey("retention_queue")) {
+            t.retentionQueue = validateLogQueueName("TASK_QUEUE_RETENTION_QUEUE", v.get("retention_queue"));
+        }
+        if (v.containsKey("task_types")) {
+            List<String> types = parseCsvOrJsonList(v.get("task_types"), "TASK_QUEUE_TASK_TYPES");
+            java.util.Set<String> unknown = new java.util.TreeSet<>();
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            java.util.Set<String> duplicates = new java.util.TreeSet<>();
+            for (String type : types) {
+                if (!KNOWN_TASK_TYPES.contains(type)) {
+                    unknown.add(type);
+                }
+                if (!seen.add(type)) {
+                    duplicates.add(type);
+                }
+            }
+            if (!unknown.isEmpty()) {
+                throw new SettingsError("unknown TASK_QUEUE_TASK_TYPES entries %s; expected subset of %s"
+                        .formatted(unknown, sorted(KNOWN_TASK_TYPES)));
+            }
+            if (!duplicates.isEmpty()) {
+                throw new SettingsError("TASK_QUEUE_TASK_TYPES contains duplicates: " + duplicates);
+            }
+            t.taskTypes = types;
+        }
+        if (v.containsKey("retry_delays_seconds")) {
+            List<Integer> delays = parseIntList(v.get("retry_delays_seconds"), "TASK_QUEUE_RETRY_DELAYS_SECONDS");
+            if (delays.isEmpty()) {
+                throw new SettingsError("TASK_QUEUE_RETRY_DELAYS_SECONDS must not be empty");
+            }
+            for (int delay : delays) {
+                if (delay < 1) {
+                    throw new SettingsError("TASK_QUEUE_RETRY_DELAYS_SECONDS entries must be >= 1, got %s"
+                            .formatted(delays));
+                }
+            }
+            t.retryDelaysSeconds = delays;
+        }
+        if (v.containsKey("max_attempts")) {
+            int value = requireInt("max_attempts", v.get("max_attempts"));
+            if (value < 1) throw new SettingsError("TASK_QUEUE_MAX_ATTEMPTS must be >= 1, got %d".formatted(value));
+            t.maxAttempts = value;
+        }
+        if (v.containsKey("prefetch_count")) {
+            int value = requireInt("prefetch_count", v.get("prefetch_count"));
+            if (value < 1) throw new SettingsError("TASK_QUEUE_PREFETCH_COUNT must be >= 1, got %d".formatted(value));
+            t.prefetchCount = value;
+        }
+        if (v.containsKey("task_timeout_seconds")) {
+            t.taskTimeoutSeconds = requirePositiveSeconds("TASK_QUEUE_TASK_TIMEOUT_SECONDS",
+                    v.get("task_timeout_seconds"));
+        }
+        if (v.containsKey("reconnect_max_seconds")) {
+            t.reconnectMaxSeconds = requirePositiveSeconds("TASK_QUEUE_RECONNECT_MAX_SECONDS",
+                    v.get("reconnect_max_seconds"));
+        }
+        if (v.containsKey("embedded_worker")) {
+            t.embeddedWorker = requireBool("embedded_worker", v.get("embedded_worker"));
+        }
+    }
+
+    private static void applyMysqlPool(Settings s, Map<String, String> v) {
+        MysqlPoolSettings t = s.mysqlPool;
+        for (String key : List.of("size", "min_size", "core_size", "toollog_size", "memory_size", "filestore_size")) {
+            if (!v.containsKey(key)) {
+                continue;
+            }
+            int value = requireInt(key, v.get(key));
+            if (value < 0) {
+                throw new SettingsError("MYSQL_POOL_%s must be >= 0, got %d"
+                        .formatted(key.toUpperCase(Locale.ROOT), value));
+            }
+            switch (key) {
+                case "size" -> t.size = value;
+                case "min_size" -> t.minSize = value;
+                case "core_size" -> t.coreSize = value;
+                case "toollog_size" -> t.toollogSize = value;
+                case "memory_size" -> t.memorySize = value;
+                case "filestore_size" -> t.filestoreSize = value;
+                default -> { }
+            }
+        }
+        if (v.containsKey("acquire_timeout_seconds")) {
+            t.acquireTimeoutSeconds = requirePositiveSeconds("MYSQL_POOL_ACQUIRE_TIMEOUT_SECONDS",
+                    v.get("acquire_timeout_seconds"));
+        }
+        if (v.containsKey("connect_timeout_seconds")) {
+            t.connectTimeoutSeconds = requirePositiveSeconds("MYSQL_POOL_CONNECT_TIMEOUT_SECONDS",
+                    v.get("connect_timeout_seconds"));
+        }
+        if (t.size > 0 && t.minSize > t.size) {
+            throw new SettingsError("MYSQL_POOL_MIN (%d) must be <= MYSQL_POOL_SIZE (%d)"
+                    .formatted(t.minSize, t.size));
+        }
+    }
+
+    /** 整数列表解析（逗号或 JSON 数组；空串 -> 空列表；非整数响亮失败）。 */
+    private static List<Integer> parseIntList(String value, String fieldName) {
+        if (value == null) {
+            return List.of();
+        }
+        String text = value.strip();
+        if (text.isEmpty()) {
+            return List.of();
+        }
+        List<String> rawItems = new ArrayList<>();
+        if (text.startsWith("[")) {
+            if (!text.endsWith("]")) {
+                throw new SettingsError("%s JSON array is invalid: '%s'".formatted(fieldName, text));
+            }
+            String inner = text.substring(1, text.length() - 1).strip();
+            if (!inner.isEmpty()) {
+                for (String part : inner.split(",")) {
+                    rawItems.add(part.strip());
+                }
+            }
+        } else {
+            for (String part : text.split(",")) {
+                if (!part.strip().isEmpty()) {
+                    rawItems.add(part.strip());
+                }
+            }
+        }
+        List<Integer> out = new ArrayList<>();
+        for (String item : rawItems) {
+            try {
+                out.add(Integer.parseInt(item));
+            } catch (NumberFormatException e) {
+                throw new SettingsError("%s must be a list of integers: '%s'".formatted(fieldName, value));
+            }
+        }
+        return List.copyOf(out);
     }
 
     private static void applyMcp(Settings s, Map<String, String> v) {
@@ -2185,6 +2556,11 @@ public final class Settings {
             if (!missing.isEmpty()) {
                 throw new SettingsError("%s required in production with CHECKPOINTER_BACKEND=mysql"
                         .formatted(String.join(", ", missing)));
+            }
+            if ("agent".equals(checkpointer.mysqlPassword.value())) {
+                throw new SettingsError(
+                        "CHECKPOINTER_MYSQL_PASSWORD must not be the placeholder value in production "
+                                + "(ENV=production) with CHECKPOINTER_BACKEND=mysql; set a real password");
             }
         }
         // 日志外送队列（ADR-015）：启用时不得沿用仓库自带的占位密码

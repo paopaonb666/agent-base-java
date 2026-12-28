@@ -51,8 +51,21 @@ public final class Metrics {
     public static final List<String> TOOL_OUTCOMES =
             List.of("ok", "timeout", "error", "invalid");
 
+    /** 记忆系统操作的封闭枚举（M6 / WP1 条目 34）。 */
+    public static final List<String> MEMORY_OPS = List.of(
+            "add", "update", "delete", "search", "ingest", "revoke", "extract",
+            "consolidate", "profile", "summary", "rerank", "search_knowledge",
+            "capture_retry", "self_check");
+
     /** 记忆系统操作的封闭枚举（M6）。 */
     public static final List<String> MEMORY_OUTCOMES = List.of("ok", "error", "degraded");
+
+    /** 缓存名的封闭枚举（WP1 条目 35）。 */
+    public static final List<String> CACHE_NAMES =
+            List.of("embedding", "snapshot", "bm25", "tool_vectors");
+
+    /** 锁名的封闭枚举（WP1 条目 45）。 */
+    public static final List<String> LOCK_NAMES = List.of("run", "tree", "capture");
 
     /** 事件丢弃原因的封闭枚举（#210：面板缺条目可诊断）。 */
     public static final List<String> EVENT_DROP_REASONS = List.of("cancelled", "ping_full");
@@ -247,8 +260,12 @@ public final class Metrics {
         @Override
         String bucketPrefix() { return "memory_duration_seconds"; }
 
-        /** 记录一次已完成的记忆操作；outcome 必须属于 MEMORY_OUTCOMES。 */
+        /** 记录一次已完成的记忆操作；op/outcome 必须属于封闭枚举。 */
         public void observe(String op, String outcome, double duration) {
+            if (!MEMORY_OPS.contains(op)) {
+                throw new IllegalArgumentException(
+                        "unknown memory op '%s'; expected %s".formatted(op, MEMORY_OPS));
+            }
             if (!MEMORY_OUTCOMES.contains(outcome)) {
                 throw new IllegalArgumentException(
                         "unknown memory outcome '%s'; expected %s".formatted(outcome, MEMORY_OUTCOMES));
@@ -375,6 +392,205 @@ public final class Metrics {
         }
     }
 
+    /** 通用进程级计数器（WP1/WP4：限流/幂等/鉴权/SSE 丢弃等无 label 计数）。 */
+    public static final class CounterMetrics {
+        private final Map<String, Long> counters = new ConcurrentHashMap<>();
+
+        public void inc(String name) {
+            counters.merge(name, 1L, Long::sum);
+        }
+
+        public void add(String name, long delta) {
+            counters.merge(name, delta, Long::sum);
+        }
+
+        public long get(String name) {
+            return counters.getOrDefault(name, 0L);
+        }
+
+        public String render() {
+            List<String> lines = new ArrayList<>();
+            for (Map.Entry<String, Long> e : counters.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .collect(java.util.stream.Collectors.toList())) {
+                lines.add("%s %d".formatted(e.getKey(), e.getValue()));
+            }
+            return lines.isEmpty() ? "" : String.join("\n", lines) + "\n";
+        }
+    }
+
+    /** Redis 命令延迟/失败指标（WP1 条目 36）。 */
+    public static final class RedisMetrics {
+        private final Map<List<String>, Long> counts = new ConcurrentHashMap<>();
+        private final Map<String, double[]> durations = new ConcurrentHashMap<>();
+
+        public void observe(String cmd, double durationSeconds, boolean ok) {
+            String status = ok ? "ok" : "error";
+            counts.merge(List.of(cmd, status), 1L, Long::sum);
+            double[] cell = durations.computeIfAbsent(cmd, k -> new double[2]);
+            synchronized (cell) {
+                cell[0] += durationSeconds;
+                cell[1] += 1.0;
+            }
+        }
+
+        public String render() {
+            List<String> lines = new ArrayList<>();
+            for (Map.Entry<List<String>, Long> e : counts.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey(KEY_ORDER))
+                    .collect(java.util.stream.Collectors.toList())) {
+                lines.add("redis_commands_total{cmd=\"%s\",status=\"%s\"} %d"
+                        .formatted(e.getKey().get(0), e.getKey().get(1), e.getValue()));
+            }
+            for (Map.Entry<String, double[]> e : new TreeMap<>(durations).entrySet()) {
+                double[] cell = e.getValue();
+                synchronized (cell) {
+                    lines.add(String.format(java.util.Locale.ROOT,
+                            "redis_command_duration_seconds_sum{cmd=\"%s\"} %.6f",
+                            e.getKey(), cell[0]));
+                    lines.add("redis_command_duration_seconds_count{cmd=\"%s\"} %d"
+                            .formatted(e.getKey(), (long) cell[1]));
+                }
+            }
+            return lines.isEmpty() ? "" : String.join("\n", lines) + "\n";
+        }
+    }
+
+    /** 缓存命中/未命中/错误指标（WP1 条目 34/35）。 */
+    public static final class CacheMetrics {
+        private final Map<String, Long> hits = new ConcurrentHashMap<>();
+        private final Map<String, Long> misses = new ConcurrentHashMap<>();
+        private final Map<String, Long> errors = new ConcurrentHashMap<>();
+
+        private static void check(String cache) {
+            if (!CACHE_NAMES.contains(cache)) {
+                throw new IllegalArgumentException(
+                        "unknown cache '%s'; expected %s".formatted(cache, CACHE_NAMES));
+            }
+        }
+
+        public void hit(String cache) { check(cache); hits.merge(cache, 1L, Long::sum); }
+        public void miss(String cache) { check(cache); misses.merge(cache, 1L, Long::sum); }
+        public void error(String cache) { check(cache); errors.merge(cache, 1L, Long::sum); }
+
+        /** 当前各缓存的命中/未命中/错误计数（运维只读 API 用）。 */
+        public Map<String, Map<String, Long>> snapshot() {
+            Map<String, Map<String, Long>> out = new LinkedHashMap<>();
+            for (String cache : CACHE_NAMES) {
+                Map<String, Long> row = new LinkedHashMap<>();
+                row.put("hits", hits.getOrDefault(cache, 0L));
+                row.put("misses", misses.getOrDefault(cache, 0L));
+                row.put("errors", errors.getOrDefault(cache, 0L));
+                out.put(cache, row);
+            }
+            return out;
+        }
+
+        public String render() {
+            List<String> lines = new ArrayList<>();
+            for (Map.Entry<String, Long> e : new TreeMap<>(hits).entrySet()) {
+                lines.add("cache_hits_total{cache=\"%s\"} %d".formatted(e.getKey(), e.getValue()));
+            }
+            for (Map.Entry<String, Long> e : new TreeMap<>(misses).entrySet()) {
+                lines.add("cache_misses_total{cache=\"%s\"} %d".formatted(e.getKey(), e.getValue()));
+            }
+            for (Map.Entry<String, Long> e : new TreeMap<>(errors).entrySet()) {
+                lines.add("cache_errors_total{cache=\"%s\"} %d".formatted(e.getKey(), e.getValue()));
+            }
+            return lines.isEmpty() ? "" : String.join("\n", lines) + "\n";
+        }
+    }
+
+    /** 锁争用指标（WP1 条目 45）：等待次数/总时长/超时次数。 */
+    public static final class LockMetrics {
+        private final Map<String, double[]> waits = new ConcurrentHashMap<>();
+        private final Map<String, double[]> holds = new ConcurrentHashMap<>();
+        private final Map<String, Long> timeouts = new ConcurrentHashMap<>();
+
+        private static void check(String lock) {
+            if (!LOCK_NAMES.contains(lock)) {
+                throw new IllegalArgumentException(
+                        "unknown lock '%s'; expected %s".formatted(lock, LOCK_NAMES));
+            }
+        }
+
+        public void observeWait(String lock, double durationSeconds) {
+            check(lock);
+            double[] cell = waits.computeIfAbsent(lock, k -> new double[2]);
+            synchronized (cell) {
+                cell[0] += durationSeconds;
+                cell[1] += 1.0;
+            }
+        }
+
+        public void observeHold(String lock, double durationSeconds) {
+            check(lock);
+            double[] cell = holds.computeIfAbsent(lock, k -> new double[2]);
+            synchronized (cell) {
+                cell[0] += durationSeconds;
+                cell[1] += 1.0;
+            }
+        }
+
+        public void timeout(String lock) {
+            check(lock);
+            timeouts.merge(lock, 1L, Long::sum);
+        }
+
+        private static Map<String, Map<String, Object>> snapshotSeries(Map<String, double[]> series) {
+            Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+            for (Map.Entry<String, double[]> e : new TreeMap<>(series).entrySet()) {
+                double[] cell = e.getValue();
+                synchronized (cell) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("count", (long) cell[1]);
+                    row.put("avg_seconds", cell[1] > 0 ? cell[0] / cell[1] : 0.0);
+                    out.put(e.getKey(), row);
+                }
+            }
+            return out;
+        }
+
+        /** 当前锁等待/持有样本与超时计数（运维只读 API 用）。 */
+        public Map<String, Object> snapshot() {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("waits", snapshotSeries(waits));
+            out.put("holds", snapshotSeries(holds));
+            Map<String, Long> sortedTimeouts = new LinkedHashMap<>();
+            for (Map.Entry<String, Long> e : new TreeMap<>(timeouts).entrySet()) {
+                sortedTimeouts.put(e.getKey(), e.getValue());
+            }
+            out.put("timeouts", sortedTimeouts);
+            return out;
+        }
+
+        public String render() {
+            List<String> lines = new ArrayList<>();
+            for (Map.Entry<String, double[]> e : new TreeMap<>(waits).entrySet()) {
+                double[] cell = e.getValue();
+                synchronized (cell) {
+                    lines.add(String.format(java.util.Locale.ROOT,
+                            "lock_wait_seconds_sum{lock=\"%s\"} %.6f", e.getKey(), cell[0]));
+                    lines.add("lock_wait_seconds_count{lock=\"%s\"} %d"
+                            .formatted(e.getKey(), (long) cell[1]));
+                }
+            }
+            for (Map.Entry<String, double[]> e : new TreeMap<>(holds).entrySet()) {
+                double[] cell = e.getValue();
+                synchronized (cell) {
+                    lines.add(String.format(java.util.Locale.ROOT,
+                            "lock_hold_seconds_sum{lock=\"%s\"} %.6f", e.getKey(), cell[0]));
+                    lines.add("lock_hold_seconds_count{lock=\"%s\"} %d"
+                            .formatted(e.getKey(), (long) cell[1]));
+                }
+            }
+            for (Map.Entry<String, Long> e : new TreeMap<>(timeouts).entrySet()) {
+                lines.add("lock_timeouts_total{lock=\"%s\"} %d".formatted(e.getKey(), e.getValue()));
+            }
+            return lines.isEmpty() ? "" : String.join("\n", lines) + "\n";
+        }
+    }
+
     // ── 进程级单例（对应 Python 的 TOOL_METRICS / MEMORY_METRICS / LLM_METRICS） ──
 
     private static final HttpMetrics HTTP = new HttpMetrics();
@@ -383,6 +599,10 @@ public final class Metrics {
     private static final LlmMetrics LLM = new LlmMetrics();
     private static final EventDropMetrics EVENTS = new EventDropMetrics();
     private static final ContextMetrics CONTEXT = new ContextMetrics();
+    private static final CounterMetrics SERVER = new CounterMetrics();
+    private static final RedisMetrics REDIS = new RedisMetrics();
+    private static final CacheMetrics CACHE = new CacheMetrics();
+    private static final LockMetrics LOCKS = new LockMetrics();
 
     public static HttpMetrics http() { return HTTP; }
 
@@ -395,6 +615,14 @@ public final class Metrics {
     public static EventDropMetrics events() { return EVENTS; }
 
     public static ContextMetrics context() { return CONTEXT; }
+
+    public static CounterMetrics server() { return SERVER; }
+
+    public static RedisMetrics redis() { return REDIS; }
+
+    public static CacheMetrics cache() { return CACHE; }
+
+    public static LockMetrics locks() { return LOCKS; }
 
     // ── A-#166：embedding 失败冷却 gauge ─────────────────────────────────
 

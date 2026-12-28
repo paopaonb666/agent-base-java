@@ -55,6 +55,90 @@ public final class MemoryTools {
     /** knowledge_search 单条结果回给模型的文本截断（防止单块撑爆上下文）。 */
     public static final int KNOWLEDGE_SNIPPET_CHARS = 400;
 
+    /** 检索工具结果缓存 TTL（秒，WP4 条目 106）。 */
+    public static final double TOOL_SEARCH_CACHE_TTL_SECONDS = 30.0;
+
+    /** 检索工具缓存容量上限（WP4 条目 106）：有界 + 主动清理过期项。 */
+    public static final int TOOL_SEARCH_CACHE_MAX_ENTRIES = 512;
+
+    private record SearchCacheKey(String kind, String userId, String query, int limit) {}
+
+    private record SearchCacheValue(String text,
+            List<io.github.paopaonb666.agentbase.extensions.events.Events.Source> sources) {}
+
+    private record SearchCacheEntry(long storedAtNanos, SearchCacheValue value) {}
+
+    /** 每次 build 独立的有界检索缓存（对齐 Python 闭包内 search_cache）。 */
+    private static final class SearchCache {
+        private final MemoryService memory;
+        private final java.util.Map<SearchCacheKey, SearchCacheEntry> entries =
+                new java.util.HashMap<>();
+        private long version;
+
+        SearchCache(MemoryService memory) {
+            this.memory = memory;
+            this.version = memory.searchCacheVersion();
+        }
+
+        private void syncVersion() {
+            long current = memory.searchCacheVersion();
+            if (current != version) {
+                entries.clear();
+                version = current;
+            }
+        }
+
+        synchronized SearchCacheValue get(String kind, String userId, String query, int limit) {
+            syncVersion();
+            SearchCacheKey key = new SearchCacheKey(kind, userId, query, limit);
+            SearchCacheEntry hit = entries.get(key);
+            if (hit == null) {
+                return null;
+            }
+            if ((System.nanoTime() - hit.storedAtNanos()) / 1_000_000_000.0
+                    >= TOOL_SEARCH_CACHE_TTL_SECONDS) {
+                entries.remove(key);
+                return null;
+            }
+            return hit.value();
+        }
+
+        synchronized void put(String kind, String userId, String query, int limit,
+                              SearchCacheValue value) {
+            syncVersion();
+            long now = System.nanoTime();
+            entries.put(new SearchCacheKey(kind, userId, query, limit),
+                    new SearchCacheEntry(now, value));
+            prune(now);
+        }
+
+        private void prune(long now) {
+            entries.entrySet().removeIf(e ->
+                    (now - e.getValue().storedAtNanos()) / 1_000_000_000.0
+                            >= TOOL_SEARCH_CACHE_TTL_SECONDS);
+            int overflow = entries.size() - TOOL_SEARCH_CACHE_MAX_ENTRIES;
+            if (overflow > 0) {
+                List<java.util.Map.Entry<SearchCacheKey, SearchCacheEntry>> ordered =
+                        new java.util.ArrayList<>(entries.entrySet());
+                ordered.sort(java.util.Comparator.comparingLong(
+                        e -> e.getValue().storedAtNanos()));
+                for (int i = 0; i < overflow && i < ordered.size(); i++) {
+                    entries.remove(ordered.get(i).getKey());
+                }
+            }
+        }
+
+        synchronized void invalidate() {
+            entries.clear();
+            version = memory.searchCacheVersion();
+        }
+
+        void invalidateService() {
+            memory.invalidateSearchCache();
+            invalidate();
+        }
+    }
+
     /** 读取作用域 → (user_id, agent_id, full_thread_id)。 */
     private record Scope(String userId, String agentId, String threadId) {
 
@@ -106,6 +190,7 @@ public final class MemoryTools {
      * 默认值一致。
      */
     public static List<AgentTool> build(MemoryService memory, boolean sensitiveContentFilter) {
+        SearchCache searchCache = new SearchCache(memory);
         return List.of(
                 new AgentTool() {
                     @Override public String name() { return "memory_search"; }
@@ -145,20 +230,29 @@ public final class MemoryTools {
                         }
                         // 检索是用户级的（S1）：跨模块可见；user 隔离是硬边界。
                         String userId = Scope.current().userId();
+                        SearchCacheValue cached = searchCache.get("memory", userId, query, limit);
+                        if (cached != null) {
+                            return cached.text();
+                        }
                         var scored = memory.searchScored(userId, null, query, limit);
+                        String result;
                         if (scored.isEmpty()) {
-                            return "（没有找到相关记忆）";
+                            result = "（没有找到相关记忆）";
+                        } else {
+                            // 带 memory_id：agent 可据此调用 memory_delete 更正过时记忆。
+                            StringBuilder sb = new StringBuilder("找到的相关记忆：");
+                            for (var item : scored) {
+                                MemoryRecord record = item.record();
+                                sb.append("\n-（相关度 ").append(String.format(java.util.Locale.ROOT, "%.2f", item.score()))
+                                        .append("）[id=")
+                                        .append(record.memoryId(), 0, Math.min(12, record.memoryId().length()))
+                                        .append("] ").append(record.content());
+                            }
+                            result = sb.toString();
                         }
-                        // 带 memory_id：agent 可据此调用 memory_delete 更正过时记忆。
-                        StringBuilder sb = new StringBuilder("找到的相关记忆：");
-                        for (var item : scored) {
-                            MemoryRecord record = item.record();
-                            sb.append("\n-（相关度 ").append(String.format(java.util.Locale.ROOT, "%.2f", item.score()))
-                                    .append("）[id=")
-                                    .append(record.memoryId(), 0, Math.min(12, record.memoryId().length()))
-                                    .append("] ").append(record.content());
-                        }
-                        return sb.toString();
+                        searchCache.put("memory", userId, query, limit,
+                                new SearchCacheValue(result, List.of()));
+                        return result;
                     }
                 },
                 new AgentTool() {
@@ -218,6 +312,7 @@ public final class MemoryTools {
                         MemoryRecord record = memory.addMemory(scope.userId(), scope.agentId(),
                                 content, str(a, "kind", "semantic"), tags, 0.5,
                                 scope.threadId());
+                        searchCache.invalidate();
                         return "已记住（memory_id="
                                 + record.memoryId().substring(0, Math.min(12, record.memoryId().length()))
                                 + "…，kind=" + record.kind() + "）";
@@ -308,6 +403,7 @@ public final class MemoryTools {
                         memory.store().upsertBlock(new MemoryBlock(scope.userId(), agent, label,
                                 merged, charLimit, version,
                                 io.github.paopaonb666.agentbase.memory.store.Models.now()));
+                        searchCache.invalidateService();
                         return "记忆块 '" + label + "' 已更新（v" + version + "，"
                                 + CharMetrics.len(merged) + "/" + charLimit + " 字符）";
                     }
@@ -353,6 +449,7 @@ public final class MemoryTools {
                             return "无法删除：该记忆不属于当前用户。";
                         }
                         boolean deleted = memory.deleteMemory(memoryId);
+                        searchCache.invalidate();
                         return deleted
                                 ? "已删除：" + CharMetrics.head(record.content(), 60)
                                 : "删除失败（记录已不存在）";
@@ -395,9 +492,20 @@ public final class MemoryTools {
                         }
                         // 同 memory_search：知识库检索为用户级——文档是用户的知识资产。
                         String userId = Scope.current().userId();
+                        SearchCacheValue cached = searchCache.get("knowledge", userId, query, limit);
+                        if (cached != null) {
+                            if (ctx != null && !cached.sources().isEmpty()) {
+                                ctx.emit(new io.github.paopaonb666.agentbase.extensions.events.Events.SourcesEvent(
+                                        cached.sources()));
+                            }
+                            return cached.text();
+                        }
                         var scored = memory.searchKnowledge(userId, null, query, limit);
                         if (scored.isEmpty()) {
-                            return "（知识库中没有相关内容）";
+                            String empty = "（知识库中没有相关内容）";
+                            searchCache.put("knowledge", userId, query, limit,
+                                    new SearchCacheValue(empty, List.of()));
+                            return empty;
                         }
                         // #254/#338：[n] 引用锚 + 来源事件——回复引用约定的一半。
                         // 序号与 emit 的 sources 事件同序对齐，模型在最终回复里
@@ -436,7 +544,10 @@ public final class MemoryTools {
                             ctx.emit(new io.github.paopaonb666.agentbase.extensions.events.Events.SourcesEvent(
                                     sources));
                         }
-                        return sb.toString();
+                        String result = sb.toString();
+                        searchCache.put("knowledge", userId, query, limit,
+                                new SearchCacheValue(result, List.copyOf(sources)));
+                        return result;
                     }
 
                     /** 父块分组键：span 可用按 file+span 聚；否则退化为逐块。 */

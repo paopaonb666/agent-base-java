@@ -70,10 +70,23 @@ public interface AgentModule {
             PlanStorePort planStore,
             io.github.paopaonb666.agentbase.core.tools.ToolPool toolPool,
             CompiledGraph.CompactionHook compactionHook,
-            io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore fileStore) {
+            io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore fileStore,
+            io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
 
         public ModuleContext {
             tools = tools == null ? List.of() : List.copyOf(tools);
+        }
+
+        /** 九参便利构造（redis=null：既有装配/测试直构零破坏）。 */
+        public ModuleContext(io.github.paopaonb666.agentbase.core.config.Settings settings,
+                             ModelRuntime llm,
+                             io.github.paopaonb666.agentbase.core.graph.Checkpointer checkpointer,
+                             List<AgentTool> tools, MemoryPort memory, PlanStorePort planStore,
+                             io.github.paopaonb666.agentbase.core.tools.ToolPool toolPool,
+                             CompiledGraph.CompactionHook compactionHook,
+                             io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore fileStore) {
+            this(settings, llm, checkpointer, tools, memory, planStore, toolPool, compactionHook,
+                    fileStore, null);
         }
 
         /** 八参便利构造（fileStore=null：#328 形态的既有装配/测试直构零破坏）。 */

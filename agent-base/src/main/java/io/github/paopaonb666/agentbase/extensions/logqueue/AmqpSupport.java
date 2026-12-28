@@ -121,7 +121,7 @@ public final class AmqpSupport {
         }
     }
 
-    static String percentEncode(String value) {
+    public static String percentEncode(String value) {
         if (value == null || value.isEmpty()) {
             return "";
         }
@@ -138,7 +138,7 @@ public final class AmqpSupport {
         return out.toString();
     }
 
-    static String percentDecode(String value) {
+    public static String percentDecode(String value) {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);

@@ -56,7 +56,7 @@ public final class SseStreams {
      * <b>user 侧</b> thread id（与 Python 一致）。
      */
     public static String sseChannel(String userThreadId) {
-        return "sse:" + userThreadId;
+        return io.github.paopaonb666.agentbase.core.RedisKeys.sseChannel(userThreadId);
     }
 
     /**

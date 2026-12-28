@@ -206,7 +206,7 @@ public final class SupervisorGraphs {
                 })
                 .addEdge("handoffs", "supervisor")
                 // 压缩终态钩子（#328）随 ModuleContext 带入（#330 写回互斥）。
-                .compile(ctx.checkpointer(), MODULE_NAME, ctx.toolPool(), ctx.compactionHook());
+                .compile(ctx.checkpointer(), MODULE_NAME, ctx.toolPool(), ctx.compactionHook(), ctx.redis());
     }
 
     /**

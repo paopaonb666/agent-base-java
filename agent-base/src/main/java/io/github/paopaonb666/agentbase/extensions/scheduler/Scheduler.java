@@ -209,6 +209,32 @@ public final class Scheduler {
     private void execute(JobState state) {
         SchedulerJob job = state.job;
         state.lastRunAt = System.currentTimeMillis() / 1000.0;
+        var taskQueue = runtime.taskQueue();
+        if (taskQueue != null && taskQueue.supports("scheduler")) {
+            try {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("job_name", job.name());
+                payload.put("job_type", job.type());
+                payload.put("params", job.params());
+                Map<String, String> headers = new LinkedHashMap<>();
+                String rid = io.github.paopaonb666.agentbase.extensions.Observability.requestId();
+                String trace = io.github.paopaonb666.agentbase.extensions.Observability.traceId();
+                if (!rid.isEmpty()) {
+                    headers.put("request_id", rid);
+                }
+                if (!trace.isEmpty()) {
+                    headers.put("trace_id", trace);
+                }
+                taskQueue.publish("scheduler", payload, headers);
+                state.consecutiveFailures = 0;
+                state.lastOutcome = "queued";
+                state.lastError = "";
+                LOG.info("scheduler: 任务 {} 已入队", job.name());
+                return;
+            } catch (Exception e) {
+                LOG.warn("scheduler: 任务 {} 入队失败，回退进程内执行", job.name(), e);
+            }
+        }
         JobRunners.JobRunner runner = JobRunners.get(job.type());
         try {
             Object result = runner.run(runtime, job.params());

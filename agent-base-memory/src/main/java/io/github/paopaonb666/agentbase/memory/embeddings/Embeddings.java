@@ -307,6 +307,12 @@ public final class Embeddings {
 
     /** 按 settings 装配 embedding 客户端：未启用/未配 key 一律降级。 */
     public static EmbeddingClient build(Settings settings) {
+        return build(settings, null);
+    }
+
+    /** 同上；redis 非空时 CachedEmbedding 增加 Redis 二级缓存（WP1 条目 31/111）。 */
+    public static EmbeddingClient build(Settings settings,
+                                        io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         if (!settings.memory.embeddingEnabled) {
             LOG.info("memory: 语义检索已禁用（MEMORY_EMBEDDING_ENABLED=false）");
             return new NullEmbedding();
@@ -327,7 +333,8 @@ public final class Embeddings {
         if (cacheSize <= 0) {
             return client;
         }
-        return new CachedEmbedding(client, settings.memory.embeddingModel, cacheSize);
+        return new CachedEmbedding(client, settings.memory.embeddingModel, cacheSize,
+                CachedEmbedding.TTL_SECONDS, System::nanoTime, redis, CachedEmbedding.TTL_SECONDS);
     }
 
     // ── 底层工具 ─────────────────────────────────────────────────────

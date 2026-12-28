@@ -24,6 +24,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -298,6 +299,7 @@ class ApiEndpointMatrixTest {
         assertEquals("c2", calls1.get(0).get("call_id"), "offset=0 取最新 2 条");
         assertEquals("c3", calls1.get(1).get("call_id"));
         assertEquals(2, page1.get("next_offset"));
+        assertEquals(3L, page1.get("total"));
 
         Map<String, Object> page2 = mapOf(routes.toolCalls("chat", "t1", 2, 2,
                 "alice", null, null, null));
@@ -305,7 +307,9 @@ class ApiEndpointMatrixTest {
         List<Map<String, Object>> calls2 = (List<Map<String, Object>>) page2.get("tool_calls");
         assertEquals(1, calls2.size());
         assertEquals("c1", calls2.get(0).get("call_id"), "翻页向更旧方向");
-        assertFalse(page2.containsKey("next_offset"), "无更多时不发键");
+        assertTrue(page2.containsKey("next_offset"), "WP4：next_offset 恒发键");
+        assertNull(page2.get("next_offset"), "无更多时为 null");
+        assertEquals(3L, page2.get("total"));
 
         // recorder 缺席 → 空清单（审计旁路缺席不打断读取）。
         AgentRuntime bare = runtime(Map.of("chat", graphStub("chat")), null, index,
@@ -659,5 +663,45 @@ class ApiEndpointMatrixTest {
         Map<String, Object> shorthand = mapOf(routes.threadHistory("chat", "sys", "alice",
                 null, null, null, "1"));
         assertEquals(1, ((List<?>) shorthand.get("messages")).size(), "\"1\" 与 true 同语义");
+    }
+
+    @Test
+    void toolCallsTimeWindowAndTotal() throws Exception {
+        var index = Mockito.mock(io.github.paopaonb666.agentbase.core.storage.CoreStore.class);
+        when(index.getThreadIndex(anyString()))
+                .thenReturn(ThreadIndexRecord.create("chat:t1", "alice", "chat", "t"));
+        var recorder = new io.github.paopaonb666.agentbase.extensions.toollog.ToolCallLoggers
+                .MemoryToolCallRecorder();
+        long base = 1_800_000_000_000L;
+        for (int i = 0; i < 4; i++) {
+            recorder.record(new ToolCallRecord("c" + i, "web_search", "ok", "{}",
+                    "r" + i, "", 10, "chat:t1", "chat", "req", base + i * 1000L));
+        }
+        AgentRuntime runtime = runtime(Map.of("chat", graphStub("chat")), null, null,
+                null, null, recorder, null);
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
+
+        double since = base / 1000.0 + 1;
+        double until = base / 1000.0 + 2;
+        Map<String, Object> out = mapOf(routes.toolCalls("chat", "t1", 10, 0, since, until,
+                "alice", null, null, null));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> calls = (List<Map<String, Object>>) out.get("tool_calls");
+        assertEquals(2, calls.size());
+        assertEquals("c1", calls.get(0).get("call_id"));
+        assertEquals("c2", calls.get(1).get("call_id"));
+        assertEquals(2L, out.get("total"));
+        assertTrue(out.containsKey("next_offset"));
+        assertNull(out.get("next_offset"));
+
+        Map<String, Object> page = mapOf(routes.toolCalls("chat", "t1", 1, 0, since, until,
+                "alice", null, null, null));
+        assertEquals(1, ((List<?>) page.get("tool_calls")).size());
+        assertEquals(2L, page.get("total"));
+        assertEquals(1, page.get("next_offset"));
+
+        HttpError bad = assertThrows(HttpError.class, () -> routes.toolCalls("chat", "t1", 10, 0,
+                until, since, "alice", null, null, null));
+        assertEquals(400, bad.status());
     }
 }

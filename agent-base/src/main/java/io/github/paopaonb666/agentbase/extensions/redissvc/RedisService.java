@@ -132,6 +132,36 @@ public interface RedisService extends AutoCloseable {
      */
     boolean releaseLock(String key, String token);
 
+    // ── 限流 / pipeline（WP1 条目 29/37） ────────────────────────────
+
+    /**
+     * 令牌桶原子判定（Lua）：按时间连续补充令牌，返回 true 放行、false 拒绝。
+     *
+     * @param key           逻辑键（已含 rl: 前缀）
+     * @param ratePerSecond 每秒补充速率
+     * @param burst         桶容量
+     * @param nowSeconds    当前时间（秒，浮点）
+     * @param ttlSeconds    键 TTL（秒）
+     */
+    boolean rateLimitAllow(String key, double ratePerSecond, int burst,
+                           double nowSeconds, long ttlSeconds);
+
+    /** 返回命令合并管道：多次往返合并为一次 execute。 */
+    RedisPipeline pipeline();
+
+    /** 管道句柄：键自动拼接前缀，execute 返回按命令顺序的结果列表。 */
+    interface RedisPipeline {
+        RedisPipeline get(String key);
+
+        RedisPipeline setEx(String key, String value, long ttlSeconds);
+
+        RedisPipeline setNx(String key, String value, long ttlSeconds);
+
+        RedisPipeline delete(String... keys);
+
+        java.util.List<Object> execute();
+    }
+
     /** 释放连接（幂等；未启用时 {@code AgentRuntime.close} 不调用）。 */
     @Override
     void close();
