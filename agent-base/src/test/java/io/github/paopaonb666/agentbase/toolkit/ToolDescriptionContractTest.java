@@ -6,9 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -66,8 +65,7 @@ class ToolDescriptionContractTest {
 
     @Test
     void webSearchDescriptionStaysVerbatimWithPythonDocstring() throws IOException {
-        Path pythonSource = locatePythonToolSource();
-        String docstring = extractTopLevelToolDocstring(Files.readAllLines(pythonSource));
+        String docstring = readPythonDocstringBaseline();
         String javaDescription = new WebSearchTool(null, null, 30.0).description();
         assertEquals(docstring, javaDescription,
                 "web_search description 必须与 Python docstring 逐字一致"
@@ -75,59 +73,19 @@ class ToolDescriptionContractTest {
     }
 
     /**
-     * 向上逐级查找仓库内的 Python 源（surefire 工作目录是模块目录
-     * {@code java/agent-base}，源码在仓库根 {@code src/} 下）。
+     * 独立仓库不再携带 Python 源码：比对基线固化为测试资源
+     * {@code contracts/web_search_docstring.txt}（内容为 Python 侧
+     * {@code build_web_search_tool} 的 BaseTool docstring，剥公共缩进后的
+     * 逐字快照）。Python 侧改文案时同步更新该 fixture 与 Java 描述。
      */
-    private static Path locatePythonToolSource() throws IOException {
-        Path dir = Paths.get("").toAbsolutePath();
-        for (int i = 0; i < 8 && dir != null; i++, dir = dir.getParent()) {
-            Path candidate = dir.resolve("src").resolve("agent_base")
-                    .resolve("tools").resolve("search").resolve("tool.py");
-            if (Files.isRegularFile(candidate)) {
-                return candidate;
+    private static String readPythonDocstringBaseline() throws IOException {
+        try (InputStream in = ToolDescriptionContractTest.class.getClassLoader()
+                .getResourceAsStream("contracts/web_search_docstring.txt")) {
+            if (in == null) {
+                throw new IOException("找不到 contracts/web_search_docstring.txt"
+                        + "（web_search 描述一致性锁定的比对基线）");
             }
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8).stripTrailing();
         }
-        throw new IOException("找不到 src/agent_base/tools/search/tool.py"
-                + "（web_search 描述一致性锁定的比对基线）");
-    }
-
-    /**
-     * 从 Python 源里抽出 {@code build_web_search_tool} 装配的 BaseTool
-     * docstring（{@code """搜索互联网…"""}），剥公共缩进后返回。锁定的
-     * 是工具 docstring 本身，不是模块顶部的说明注释。
-     */
-    private static String extractTopLevelToolDocstring(List<String> lines) {
-        String openContent = null;
-        List<String> raw = new ArrayList<>();
-        int commonIndent = Integer.MAX_VALUE;
-        for (String line : lines) {
-            String stripped = line.strip();
-            if (openContent == null) {
-                if (stripped.startsWith("\"\"\"搜索互联网获取最新信息")) {
-                    openContent = stripped.substring(3);
-                }
-                continue;
-            }
-            if (stripped.equals("\"\"\"")) {
-                break;
-            }
-            raw.add(line);
-            if (!stripped.isEmpty()) {
-                commonIndent = Math.min(commonIndent, line.length()
-                        - line.stripLeading().length());
-            }
-        }
-        if (openContent == null) {
-            throw new IllegalStateException("tool.py 里没有找到 web_search docstring");
-        }
-        StringBuilder out = new StringBuilder(openContent);
-        for (String line : raw) {
-            out.append('\n');
-            // 剥公共缩进（docstring 的 8 空格基准），空行原样归空。
-            out.append(line.isBlank() ? ""
-                    : line.substring(Math.min(commonIndent, line.length())));
-        }
-        // 对齐 Java 侧 text block 的 stripTrailing()。
-        return out.toString().stripTrailing();
     }
 }

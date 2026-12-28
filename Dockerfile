@@ -1,15 +1,15 @@
 # syntax=docker/dockerfile:1
 #
-# agent-base（Java 重构版）runtime image。
+# agent-base-java runtime image。
 # 多阶段构建：builder 用 Maven 产出两个 exec jar（Spring Boot fat jar）；
 # runtime 只带 JRE 与 jar。Java 侧没有 alembic——表结构由 SchemaMigrations
 # 在服务启动时自举（memory 与 core_files 两 store 声明式迁移），所以镜像
 # 内不含任何迁移资产，compose 里也不需要迁移命令。
 #
 # 构建与运行：
-#   docker build -t agent-base-java:local ./java
+#   docker build -t agent-base-java:local .
 #   docker run --rm -p 8000:8000 --env-file .env agent-base-java:local
-# 或经仓库根 docker-compose.yml 的 app-java 服务（profiles: ["java"]）。
+# 或经 docker-compose.yml 的 app 服务（docker compose up --build）。
 
 FROM maven:3.9-eclipse-temurin-21 AS builder
 
@@ -17,11 +17,11 @@ ENV MAVEN_OPTS="-Dfile.encoding=UTF-8"
 
 WORKDIR /build
 
-# 整个 java/ 目录（父 POM + 两个模块 + 项目级 mvn-settings.xml）。
+# 整个仓库（父 POM + 两个模块 + 项目级 mvn-settings.xml）。
 COPY . .
 
-# -Dmaven.repo.local 覆盖 mvn-settings.xml 里写给开发机（Windows）的
-# localRepository——容器内必须落在 Linux 路径上。
+# -Dmaven.repo.local 覆盖 mvn-settings.xml 的 localRepository——
+# 容器内必须落在 Linux 路径上。
 # -s 使用项目级 settings：阿里云 https 镜像，不依赖容器内的全局 settings。
 RUN mvn -B -s mvn-settings.xml -Dmaven.repo.local=/build/.m2-repo \
         package -DskipTests
@@ -45,7 +45,7 @@ WORKDIR /app
 COPY --from=builder /build/agent-base/target/agent-base-0.3.0-exec.jar /app/agent-base-0.3.0-exec.jar
 COPY --from=builder /build/agent-base-memory/target/agent-base-memory-0.3.0-exec.jar /app/agent-base-memory-0.3.0-exec.jar
 
-# Writable location for the sqlite fallback checkpointer / uploads.
+# Writable location for uploads / runtime data.
 RUN mkdir -p /app/data && chown -R app:app /app
 
 USER app

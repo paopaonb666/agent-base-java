@@ -6,3 +6,9 @@ target/
 *.db
 *.db-shm
 *.db-wal
+.env
+logs/
+artifacts/
+.idea/
+*.iml
+.DS_Store

@@ -1,17 +1,24 @@
-# agent-base（Java 重构）
+# agent-base-java
 
-`agent-base` 的 Java 21 / Spring Boot 3 重写版，对应仓库根的 Python 实现
+`agent-base` 的 Java 21 / Spring Boot 3 实现，对应 Python 仓库
+[`paopaonb666/agent-base`](https://github.com/paopaonb666/agent-base)
 （`src/agent_base` + `packages/agent-base-memory`）。目标：**对外行为一模
 一样**——同一套 `.env` 配置契约、同一套 HTTP API + SSE 事件契约、同一套
-业务表结构、同样的 fail-fast 语义。分支 `feat/java-rewrite`。
+业务表结构、同样的 fail-fast 语义。
+
+本仓库由 `agent-base` 的 `feat/java-rewrite` 分支拆分而来（保留 240 个
+Java 提交历史），后续独立演进；与 Python 实现的差异登记在
+[`docs/java-differences.md`](docs/java-differences.md)。
 
 ## 模块结构
 
 ```
-java/
+.
 ├── pom.xml                # 父 POM（版本集中在 dependencyManagement）
 ├── mvn-settings.xml       # 项目级 Maven 设置（阿里云 https 镜像 + 正确的本地仓库）
-├── agent-base/            # 基座（对应 src/agent_base）
+├── Dockerfile             # 多阶段构建（Maven builder + JRE runtime）
+├── docker-compose.yml     # MySQL + Redis + app（本地/单机部署）
+├── agent-base/            # 基座（对应 Python src/agent_base）
 │   ├── core/              # config（配置契约）/ contracts / registry / llm / bootstrap
 │   │                      # · context（上下文引擎）/ graphs（共享图工厂）/ graph（迷你图运行时★）
 │   │                      # · tools（工具池）/ storage（thread_index+plan_snapshots）
@@ -21,7 +28,7 @@ java/
 │   ├── toolkit/           # current_time / calculator / json_query / web_search(Tavily) / parsing
 │   ├── modules/           # chat / writer / hello / planner（与 Python 侧一一对应）
 │   └── entrypoints/       # cli（java -jar）+ server（Spring Boot：routes/auth/sse）
-└── agent-base-memory/     # 记忆子系统（对应 packages/agent-base-memory，独立发行包）
+└── agent-base-memory/     # 记忆子系统（对应 Python packages/agent-base-memory，独立发行包）
     └── memory/
         ├── store/         # 六张记忆表模型 + MemoryStore SPI + InMemory/Sqlite/Mysql
         ├── textkit/       # chunk_text 段落感知切块 + ChunkSpan + 画像截断
@@ -39,20 +46,24 @@ java/
 
 ```bash
 # 需 JDK 21 与 Maven 3.9+（-s 指定项目级 settings，绕过全局失效镜像）
-cd java
 mvn -s mvn-settings.xml test      # 全部测试
+mvn -s mvn-settings.xml verify    # 测试 + JaCoCo 覆盖率门
 mvn -s mvn-settings.xml install   # 构建 fat jar（-exec 分类器）并刷新本地仓库
 ```
+
+> Windows Git Bash 下若 `mvn` 脚本因路径问题启动失败，请显式设置
+> `JAVA_HOME` 指向 JDK 21 并改用 `mvn.cmd`（例如
+> `JAVA_HOME='C:\Program Files\Java\jdk-21' mvn.cmd -s mvn-settings.xml verify`）。
 
 产物（`classifier=exec` 是 Spring Boot fat jar；普通 jar 保留给 reactor 解析）：
 
 - `agent-base/target/agent-base-0.3.0-exec.jar` —— 基座（不含记忆包；装它时 `/v1/memory` 是 404，对应 Python「只装基座」语义）
 - `agent-base-memory/target/agent-base-memory-0.3.0-exec.jar` —— **基座 + 记忆包的完整部署形态**（对应 Python 镜像内置记忆包的形态，日常用这个）
 
-容器部署：`java/Dockerfile` 多阶段构建同一产物（非 root、HEALTHCHECK `/health`，
-入口为完整形态 jar）。可单独 `docker build -t agent-base-java ./java`，或用
-仓库根 compose 的 `app-java` 服务：`docker compose --profile java up --build`
-（共享 MySQL 与 `.env`；Java 侧无 alembic，表结构由 SchemaMigrations 启动自举）。
+容器部署：`Dockerfile` 多阶段构建同一产物（非 root、HEALTHCHECK `/health`，
+入口为完整形态 jar）。可单独 `docker build -t agent-base-java .`，或用
+`docker compose up --build`（共享 MySQL 与 `.env`；Java 侧无 alembic，表结构
+由 SchemaMigrations 启动自举）。
 
 ## 运行
 
@@ -77,8 +88,8 @@ jar 的 CI 冒烟用同一旗标。旗标被 CliMain 识别（不会落「未知
 
 配套前端 `agent-base-ui` 无需任何改动：SSE 事件契约（`ping/step/delta/
 tool_call/plan/sources/done/error`）、端点路径与状态码语义与 Python 版逐
-字节对齐（见仓库根 README 的「事件契约（SSE）」节）。Java 侧扩展（#91，
-向后兼容加键）：HTTP 错误体与 `error` 事件在人类可读 `detail`/`message`
+字节对齐（见 Python 仓库 README 的「事件契约（SSE）」节）。Java 侧扩展
+（#91，向后兼容加键）：HTTP 错误体与 `error` 事件在人类可读 `detail`/`message`
 旁挂结构化 `code`（封闭枚举 `rate_limited/budget_blocked/run_gate_saturated/
 thread_busy/unauthorized/not_found/validation/bad_request/module_unavailable/
 storage_unavailable/llm_unavailable/recursion_limit/internal_error` 等）——
@@ -122,7 +133,7 @@ tool_calls；不绑工具的调用（纯对话、记忆形成管线）不受影�
 
 以下为核心差异摘要（均为**内部实现口径**，不影响 HTTP 行为与配置契约）。
 完整登记簿——**有意差异 / Java 侧扩展 / 待修** 三分类、逐条 file 锚点与
-存活状态——见 [`docs/java-differences.md`](../docs/java-differences.md)：
+存活状态——见 [`docs/java-differences.md`](docs/java-differences.md)：
 
 | 差异 | 说明 |
 | --- | --- |
@@ -138,11 +149,32 @@ supervisor 派生线程键、web_search/knowledge_search 引用格式扩展等�
 
 ## 质量门
 
-Java 侧质量门为 `mvn test`（JUnit 5）：核心行为测试覆盖配置契约、HMAC
-签名防重放（golden 向量与 Python `scripts/memory_user_sig.py` 交叉验证）、
+Java 侧质量门为 `mvn verify`（JUnit 5 + JaCoCo）：核心行为测试覆盖配置契约、
+HMAC 签名防重放（golden 向量与 Python `scripts/memory_user_sig.py` 交叉验证）、
 SSE 事件帧逐字节、混合检索打分、token 预算修剪、预算熔断、文档切块、
 线程命名空间、图执行（scripted 模型）、服务器路由契约；JaCoCo 行覆盖门
-生效（`java/pom.xml`）。CI（`.github/workflows/ci.yml`）已接入：`java` job
+生效（`pom.xml`）。CI（`.github/workflows/ci.yml`）已接入：`java` job
 跑 `mvn verify` + memory exec jar 产物冒烟（`/health` 200 + `/v1/memory`
 非 404），`java-dependency-check` job 跑 OWASP dependency-check 依赖审计门
 （CVSS≥9 fail，经 `-Powasp` profile 触发）。
+
+## 端到端验收脚本
+
+`scripts/` 下提供本地验收辅助：
+
+- `scripts/mock_llm.py`：OpenAI 兼容的本地 mock LLM（默认端口 9999）。
+- `scripts/e2e_tree_check.py`：消息树端到端验收（对真实运行的服务器跑完整流程）。
+- `scripts/e2e_mock_server.py`：确定性 SSE mock 服务。
+
+```bash
+python scripts/mock_llm.py 9999
+# 另开终端启动服务后：
+python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8000
+```
+
+## 文档
+
+- [`docs/java-differences.md`](docs/java-differences.md)：Java ↔ Python 差异登记簿
+- [`docs/adr/004-java-mini-graph-engine.md`](docs/adr/004-java-mini-graph-engine.md)：Java 侧迷你图运行时决策
+- [`docs/deployment.md`](docs/deployment.md)：部署与配置说明
+- [`CHANGELOG.md`](CHANGELOG.md)：版本变更记录
