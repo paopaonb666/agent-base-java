@@ -329,8 +329,10 @@ final class LettuceRedisService implements RedisService {
     public String xadd(String key, java.util.Map<String, String> fields, int maxLen,
                        long expireSeconds) {
         return timed("xadd", () -> {
-            String id = sync.xadd(k(key), fields,
-                    XAddArgs.Builder.maxlen(Math.max(1, maxLen)).approximateTrimming());
+            // Lettuce 签名为 xadd(key, XAddArgs, body)：顺序写反会落到
+            // xadd(K, Object...) 变参重载，Netty 编码期抛 EncoderException。
+            XAddArgs args = XAddArgs.Builder.maxlen(Math.max(1, maxLen)).approximateTrimming();
+            String id = sync.xadd(k(key), args, fields);
             sync.expire(k(key), Math.max(1, expireSeconds));
             return id;
         });

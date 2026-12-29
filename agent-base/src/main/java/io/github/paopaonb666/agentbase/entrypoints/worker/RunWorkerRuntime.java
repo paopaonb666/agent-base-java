@@ -103,6 +103,7 @@ public final class RunWorkerRuntime implements AutoCloseable {
             r = relayThread;
             m = maintenanceThread;
         }
+        LOG.info("run-worker: 开始停机 drain（timeout={}s）", settings.run.drainTimeoutSeconds);
         try {
             worker.drainAndStop(settings.run.drainTimeoutSeconds);
         } catch (RuntimeException e) {
@@ -124,6 +125,7 @@ public final class RunWorkerRuntime implements AutoCloseable {
         } catch (RuntimeException e) {
             LOG.debug("run-worker: runtime.close 异常：{}", e.toString());
         }
+        LOG.info("run-worker: 停机完成");
     }
 
     @Override

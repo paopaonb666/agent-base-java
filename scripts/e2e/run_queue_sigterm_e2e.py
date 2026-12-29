@@ -126,6 +126,7 @@ def main():
             raise SystemExit(f"[sigterm-e2e] claim 后 attempt 应为 1：{running}")
         time.sleep(1.0)  # 确保慢 LLM 调用已在途
         rc = stop_worker(worker1, log1, timeout=args.drain_timeout + 15.0)
+        print(f"[sigterm-e2e] worker1 SIGTERM 退出码={rc}", flush=True)
         if rc not in (0, 143, -signal.SIGTERM):
             raise SystemExit(f"[sigterm-e2e] worker1 SIGTERM 退出码 {rc}（期望 0/143）")
         queued = wait_status(base, run_id, {"queued", "succeeded", "failed", "cancelled"}, timeout=15.0)
@@ -147,6 +148,14 @@ def main():
         if rc2 not in (0, 143, -signal.SIGTERM):
             raise SystemExit(f"[sigterm-e2e] worker2 SIGTERM 退出码 {rc2}（期望 0/143）")
         print(f"[sigterm-e2e] OK run={run_id} attempt={attempt_before} -> queued -> {final.get('status')}")
+    except SystemExit:
+        for path in (slow_log, fast_log):
+            if os.path.isfile(path):
+                print(f"----- {path} tail -----", flush=True)
+                with open(path, "rb") as fh:
+                    data = fh.read()[-4000:]
+                print(data.decode("utf-8", "replace"), flush=True)
+        raise
     finally:
         if worker1.poll() is None:
             stop_worker(worker1, log1)

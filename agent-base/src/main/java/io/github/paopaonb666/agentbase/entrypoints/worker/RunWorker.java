@@ -146,6 +146,7 @@ public final class RunWorker implements AutoCloseable {
      */
     public int drainAndStop(int timeoutSeconds) {
         draining.set(true);
+        LOG.info("run-worker: drain 开始 active={} timeout={}s", active.size(), timeoutSeconds);
         long deadline = System.nanoTime() + Math.max(1, timeoutSeconds) * 1_000_000_000L;
         while (!active.isEmpty() && System.nanoTime() < deadline) {
             try {
@@ -165,7 +166,7 @@ public final class RunWorker implements AutoCloseable {
                 LOG.info("run-worker: drain 优雅让出 run={} attempt={}",
                         run.claim.run().runId(), run.claim.run().attempt());
             } catch (RuntimeException e) {
-                LOG.debug("run-worker: drain 让出跳过（run 已终态或租约已变化）run={}：{}",
+                LOG.warn("run-worker: drain 让出跳过（run 已终态或租约已变化）run={}：{}",
                         run.claim.run().runId(), e.toString());
             }
             if (run.thread != null) {
@@ -181,6 +182,7 @@ public final class RunWorker implements AutoCloseable {
                 break;
             }
         }
+        LOG.info("run-worker: drain 结束 yielded={} remaining={}", yielded, active.size());
         return yielded;
     }
 

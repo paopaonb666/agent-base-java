@@ -173,4 +173,32 @@ class RedisServiceIntegrationTest {
             redis.close();
         }
     }
+
+    @Test
+    void streamXaddAndXreadReplayFromZeroOnRealRedis() {
+        RedisService redis = assumeRedisUp();
+        try {
+            String key = "it:stream:" + System.nanoTime();
+            java.util.Map<String, String> first = new java.util.LinkedHashMap<>();
+            first.put("type", "step");
+            first.put("data", "{\"name\":\"chat\"}");
+            java.util.Map<String, String> second = new java.util.LinkedHashMap<>();
+            second.put("type", "done");
+            second.put("data", "{\"type\":\"done\"}");
+            String id1 = redis.xadd(key, first, 100, 60);
+            String id2 = redis.xadd(key, second, 100, 60);
+            assertTrue(id1 != null && !id1.isEmpty());
+            assertTrue(id2 != null && !id2.isEmpty());
+            java.util.List<RedisService.StreamEntry> entries = redis.xread(key, "0-0", 100, 200L);
+            assertEquals(2, entries.size(), "XREAD 0-0 必须回放全部 stream 条目");
+            assertEquals(id1, entries.get(0).id());
+            assertEquals("step", entries.get(0).fields().get("type"));
+            assertEquals(id2, entries.get(1).id());
+            assertEquals("done", entries.get(1).fields().get("type"));
+            assertEquals(1, redis.xread(key, id1, 100, 200L).size());
+            redis.delete(key);
+        } finally {
+            redis.close();
+        }
+    }
 }
