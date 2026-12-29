@@ -74,6 +74,8 @@ public final class RunWorkerMain {
                                java.util.function.Consumer<Thread> hookRegistrar) {
         AgentRuntime runtime = null;
         RunWorkerRuntime workerRuntime = null;
+        io.github.paopaonb666.agentbase.core.storage.MySqlPools.ShutdownGate mysqlGate =
+                io.github.paopaonb666.agentbase.core.storage.MySqlPools.expectGracefulShutdown();
         try {
             runtime = runtimeFactory.get();
             RunStore store = runtime.runStore();
@@ -95,6 +97,7 @@ public final class RunWorkerMain {
                     finalRuntime.shutdown();
                 } finally {
                     stopped.countDown();
+                    mysqlGate.close();
                 }
             }, "run-worker-shutdown"));
             stopped.await();
@@ -107,6 +110,7 @@ public final class RunWorkerMain {
                     + "): " + e.getMessage());
             return 1;
         } finally {
+            mysqlGate.close();
             if (workerRuntime != null) {
                 workerRuntime.shutdown();
             } else if (runtime != null) {

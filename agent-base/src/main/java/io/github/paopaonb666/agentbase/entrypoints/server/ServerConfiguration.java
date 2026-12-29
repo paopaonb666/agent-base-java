@@ -40,8 +40,24 @@ public class ServerConfiguration {
         return Settings.load(Map.of());
     }
 
+    /** 优雅停机门：Spring 关闭上下文时，依赖关系保证 runtime 先关闭再释放此门。 */
     @Bean(destroyMethod = "close")
+    public io.github.paopaonb666.agentbase.core.storage.MySqlPools.ShutdownGate mysqlPoolsShutdownGate() {
+        return io.github.paopaonb666.agentbase.core.storage.MySqlPools.expectGracefulShutdown();
+    }
+
+    /** 非 Spring 直调重载（测试/脚本），不登记停机门。 */
     public AgentRuntime agentRuntime(Settings settings) {
+        return createAgentRuntime(settings);
+    }
+
+    @Bean(destroyMethod = "close")
+    public AgentRuntime agentRuntime(Settings settings,
+                                     io.github.paopaonb666.agentbase.core.storage.MySqlPools.ShutdownGate mysqlPoolsShutdownGate) {
+        return createAgentRuntime(settings);
+    }
+
+    private AgentRuntime createAgentRuntime(Settings settings) {
         AgentRuntime runtime = AgentRuntime.create(settings);
         Observability.setupLogging(settings.observability.logJson,
                 runtime.logQueue() == null ? null : runtime.logQueue().appender());

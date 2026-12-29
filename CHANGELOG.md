@@ -56,7 +56,7 @@
 - Dockerfile 增加 `ARG REVISION=0.6.0`、`mvn -Drevision=${REVISION}`、版本 label、通配 COPY `agent-base-*-exec.jar` / `agent-base-memory-*-exec.jar` 为固定 `/app/agent-base-exec.jar` 与 `/app/agent-base-memory-exec.jar`（ENTRYPOINT 后者）。
 - e2e 脚本整理入 `scripts/e2e/`（`git mv` `mock_llm.py`/`e2e_mock_server.py`/`tree_check.py`）：新增零依赖 stdlib OpenAI mock `mock_llm_stdlib.py`（模型名含 slow 时 sleep `E2E_SLOW_SECONDS` 默认 10s）、`run_protocol_e2e.py`（POST /v1/runs → SSE /events → 终态/usage/跨用户 404，`--tier live|off|inline`）、`run_queue_sigterm_e2e.py`（真 SIGTERM drain：慢 LLM 在途让出 queued attempt-1 → 新 worker 续跑 succeeded attempt 回原值）、`run_e2e.sh`（mock stdlib + 消息树 memory + queue live/off 两 app + worker + SIGTERM 段；支持 `E2E_SKIP_TREE=1`/`E2E_SKIP_QUEUE=1`）。
 - 生产接线：`RunWorker.handleRun` 与 `RunInlineDispatcher.execute` 构造 `RunLiveBridge` 并把 `liveTap(runId)` 传给 `executor.execute`，执行后 `tapTerminal` 向 live tap 补发 error/done（补齐 queue live 逐 token 与 inline live 帧）；`RunWorkerMain` 抽出 `runWithSettings`/`buildWorkerRuntime` 可测 seam。
-- 新增 W6 测试：`VersionTest` 2、`VersionInfoIT` 1（failsafe）、`RunStoreDefaultsTest` 2、`UsageLedgerTest` 1、`RunRelayRunnerTest` 2、`MemoryRunStoreBranchesTest` 6、`RunServiceBranchesTest` 7、`RunQueueEdgeTest` 6、`RunLiveBridgeTest` 扩至 9、`RunEventStreamTest` 扩至 12、`RunWorkerMainTest` 扩至 6（surefire 合计 +39；另修复 `MemoryRunStoreBranchesTest` 同毫秒 createdAt 依赖随机 runId 排序的抖动）。
+- 新增 W6 测试：`VersionTest` 2、`VersionInfoIT` 1（failsafe）、`RunStoreDefaultsTest` 2、`UsageLedgerTest` 1、`RunRelayRunnerTest` 2、`MemoryRunStoreBranchesTest` 6、`RunServiceBranchesTest` 7、`RunQueueEdgeTest` 6、`RunLiveBridgeTest` 扩至 9、`RunEventStreamTest` 扩至 12、`RunWorkerMainTest` 扩至 6、`RedisServiceIntegrationTest` 扩至 8（新增真 Redis stream `XADD`/`XREAD 0-0` 回放用例；surefire 合计 +40；另修复 `MemoryRunStoreBranchesTest` 同毫秒 createdAt 依赖随机 runId 排序的抖动）。
 - 文档：新增 `docs/adr/018-run-entity-and-durable-execution.md`（Run 实体/持久化/队列/drain/流式降级/D2 修订/0.5→0.6 混跑升级）与 `docs/adr/019-usage-record-only.md`（计量只记不拦）；重写 `README.md`（`<!-- version:0.6.0 -->`、模块/构建/运行/inline+queue/端点/配置/质量门/差异表/scripts/e2e/文档索引）与 `docs/releasing.md`（版本单源、可执行验证命令、staging gate 步骤、tag/Central 发布、部署顺序/回滚、流式降级与 D2、发布后确认）；`docs/deployment.md` 版本/脚本路径更新并新增 §9 0.6.0 部署补充；`docs/reference-differences.md` 追加 0.6.0 W1–W6 差异行并更新脚本路径。
 
 ### Changed
@@ -69,6 +69,7 @@
 - W4：旧 `/continue` 非 miner 由「200 done-only 空转」改为 409（`run_conflict`，指引新对话或 `/v1/runs/{id}/resume`），非终态线程 409 指引 resume（行为变化）；`MysqlRunStore.lockUserGuard` 由 `INSERT IGNORE` 改为 `INSERT ... ON DUPLICATE KEY UPDATE user_id=user_id`（并发建 run 时直接取排他锁，消除共享锁升级死锁；同步 `feat/mainline-w3` 修复 CI 偶发失败）。
 - W5：`AgentRuntime.close()` 关停顺序改为先 drain `UsageRecorder`（≤5s）再关其余组件、最后关闭 MySQL 共享池；`/health` 增 `usage` 组件、`/metrics` 增 usage recorder 指标；`Settings` 解析 `TOOL_*` 韧性/路由/few-shot 与 `LANGSMITH_*` 键（此前被静默忽略）；`.env.example` 的 `LANGSMITH_TRACING` 默认 `true` → `false`（与 Java 默认关闭追踪一致）。
 - W6：`RunWorker`/`RunInlineDispatcher` 执行 run 时向 `RunLiveBridge` 发 live 帧并在结束补 error/done；`RunWorkerMain` 支持注入 runtime factory 测试；`scripts/e2e/*` 旧脚本路径迁移（文档与脚本引用同步）；Dockerfile 通配 COPY exec jar 并带版本 label；CI `java` job 增 MySQL IT 强制与超时 30 分钟。
+- W6 修复：`LettuceRedisService.xadd` 参数顺序修正为 `sync.xadd(key, args, fields)`（原调用误落变参重载导致 Netty `EncoderException`、live tap 静默失败只剩 `done` 兜底）；`MySqlPools` 新增 `ShutdownGate`/`expectGracefulShutdown()`，JVM `mysql-pools-close` hook 等待 worker/Spring 优雅停机门关闭（上限 40s）后再关池，`RunWorkerMain` 与 `ServerConfiguration` 登记并释放门，避免 SIGTERM drain 让出时池已关闭导致 `IllegalStateException`。
 
 ### Docs
 
@@ -78,7 +79,7 @@
 - W3 后实测：`mvn -B verify` 1447 tests（1200 + 247）、0 skipped、JaCoCo 行覆盖 0.8338 / 0.8227（`core.run` 0.8477 / 0.6934）；215 env 键；真 MySQL 8 集成测试 23 用例通过（详见 `baseline.md` 的「W3 后」节）。
 - W4 后实测：`mvn -B verify` 1480 tests（1233 + 247）、0 skipped、JaCoCo 行覆盖 0.8319 / 0.8227（BRANCH 0.7203；`core.run` 0.8471 / 0.6975）；220 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W4 后」节）。
 - W5 后实测：`mvn -B verify` 1499 tests（1252 + 247）、0 skipped、JaCoCo 行覆盖 0.8349 / 0.8227（BRANCH 0.7239；`core.run` 0.8451 / 0.6920）；225 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W5 后」节）。
-- W6 后实测：`mvn -B verify` 1538 tests（1291 + 247）、0 skipped、JaCoCo 行覆盖 0.8502 / 0.8220（BRANCH 0.7388；新类 includes 聚合 0.9023 / 0.7893；`core.run` 0.8987 / 0.7938）；PIT `core.run` 1240 变异杀 764（62%，test strength 81%，48s）；真 MySQL 8 集成测试 26 用例 + `VersionInfoIT` 1 通过；225 env 键 / 9 SSE 事件 / 迁移 0011–0015 / 版本 0.6.0；SBOM 两模块 71/72 组件（compile/runtime）；staging Gate 本地 PASS（详见 `baseline.md` 的「W6 后」节）。
+- W6 后实测：`mvn -B verify` 1539 tests（1292 + 247）、0 skipped、JaCoCo 行覆盖 0.8507 / 0.8220（BRANCH 0.7389；新类 includes 聚合 0.9024 / 0.7893；`core.run` 0.8987 / 0.7938）；PIT `core.run` 1240 变异杀 765（62%，test strength 81%，51s）；真 MySQL 8 集成测试 26 用例 + `VersionInfoIT` 1 通过；225 env 键 / 9 SSE 事件 / 迁移 0011–0015 / 版本 0.6.0；SBOM 两模块 71/72 组件（compile/runtime）；staging Gate 本地 PASS（详见 `baseline.md` 的「W6 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29
