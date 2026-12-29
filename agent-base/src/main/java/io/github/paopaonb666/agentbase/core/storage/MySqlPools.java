@@ -36,6 +36,8 @@ public final class MySqlPools {
     private static final Set<Integer> RETRYABLE_MYSQL_ERRNOS = Set.of(1213, 1205, 2006, 2013);
     /** 写路径只重试死锁/锁等待（事务未提交，重试安全）。 */
     private static final Set<Integer> WRITE_RETRYABLE_MYSQL_ERRNOS = Set.of(1213, 1205);
+    /** W5：JDBC socketTimeout（毫秒）——半开连接 15s 内失败，防读挂死。 */
+    public static final int SOCKET_TIMEOUT_MS = 15_000;
     private static final int RETRY_ATTEMPTS = 3;
     private static final long RETRY_BASE_DELAY_MILLIS = 50L;
     private static volatile Settings configuredSettings;
@@ -54,7 +56,18 @@ public final class MySqlPools {
 
     /** 测试清理：关闭并移除全部池（不触碰全局配置）。 */
     static void resetForTest() {
-        POOLS.values().forEach(HikariDataSource::close);
+        closeAll();
+    }
+
+    /** 优雅关闭全部已建池（AgentRuntime.close 末尾调用；幂等）。 */
+    public static void closeAll() {
+        POOLS.values().forEach(ds -> {
+            try {
+                ds.close();
+            } catch (RuntimeException ignored) {
+                // 关闭异常不阻断其余池释放。
+            }
+        });
         POOLS.clear();
     }
 
@@ -141,6 +154,7 @@ public final class MySqlPools {
             ds.setConnectionTimeout(Math.max(250L, acquireTimeoutMillis));
             ds.setPoolName("agent-base-mysql-" + POOLS.size());
             ds.addDataSourceProperty("connectTimeout", String.valueOf(Math.max(1L, connectTimeoutMillis)));
+            ds.addDataSourceProperty("socketTimeout", String.valueOf(SOCKET_TIMEOUT_MS));
             return ds;
         });
     }

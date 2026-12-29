@@ -242,14 +242,19 @@ public final class ToolPool {
             AtomicBoolean cancelledByTimeout = new AtomicBoolean(false);
             io.github.paopaonb666.agentbase.core.run.LeaseGuard guard =
                     ctx != null ? ctx.leaseGuard() : null;
+            io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution usageAttr =
+                    io.github.paopaonb666.agentbase.core.llm.UsageContext.current();
             try {
                 future = executor.submit(Observability.wrapCallable(() -> {
+                    io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution prevUsage =
+                            io.github.paopaonb666.agentbase.core.llm.UsageContext.bind(usageAttr);
                     try {
                         if (guard != null) {
                             guard.assertHeld();
                         }
                         return entry.inner().call(argsJson, new AgentTool.ToolContext(config, ctx));
                     } finally {
+                        io.github.paopaonb666.agentbase.core.llm.UsageContext.restore(prevUsage);
                         if (cancelledByTimeout.get()) {
                             leakedTasks.incrementAndGet();
                         }
@@ -349,8 +354,12 @@ public final class ToolPool {
                 if (entry != null && entry.inner().readOnly()) {
                     // #162：并发槽同样转发 MDC（wrapSupplier 在调用方线程捕获快照）。
                     try {
+                        io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution usageAttr =
+                                io.github.paopaonb666.agentbase.core.llm.UsageContext.current();
                         java.util.function.Supplier<String> wrapped =
-                                Observability.wrapSupplier(() -> runner.apply(request));
+                                Observability.wrapSupplier(() ->
+                                        io.github.paopaonb666.agentbase.core.llm.UsageContext.with(
+                                                usageAttr, () -> runner.apply(request)));
                         java.util.concurrent.Future<String> future = executor.submit(wrapped::get);
                         concurrent.add(future);
                         slots.add(future);

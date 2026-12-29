@@ -70,8 +70,11 @@ class MySqlPoolsConfigTest {
         assertEquals(3, ds.getMinimumIdle());
         assertEquals(2500L, ds.getConnectionTimeout());
         assertEquals("3500", ds.getDataSourceProperties().getProperty("connectTimeout"));
+        assertEquals("15000", ds.getDataSourceProperties().getProperty("socketTimeout"));
         assertTrue(MySqlPools.hasPool(s));
         assertFalse(MySqlPools.hasPool(new Settings()));
+        MySqlPools.closeAll();
+        assertFalse(MySqlPools.hasPool(s));
     }
 
     @Test

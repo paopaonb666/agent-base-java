@@ -324,9 +324,20 @@ public final class Observability {
      * 厂商 SDK——它只把环境已经决定好的状态暴露出来。
      */
     public static void logTracingConfig() {
+        logTracingConfig(null);
+    }
+
+    /** 读取已装载的 Settings 判定 LangSmith 状态（null 时回退裸环境变量）。 */
+    public static void logTracingConfig(
+            io.github.paopaonb666.agentbase.core.config.Settings settings) {
         org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(CONFIG_LOGGER);
-        String langsmithTracing = envOrNull("LANGSMITH_TRACING");
-        boolean langsmith = isTruthy(langsmithTracing) || !envOrNull("LANGSMITH_API_KEY").isEmpty();
+        boolean langsmith;
+        if (settings != null) {
+            var obs = settings.observability;
+            langsmith = obs.langsmithTracing || !obs.langsmithApiKey.value().isEmpty();
+        } else {
+            langsmith = isTruthy(envOrNull("LANGSMITH_TRACING")) || !envOrNull("LANGSMITH_API_KEY").isEmpty();
+        }
         boolean langfuse = !envOrNull("LANGFUSE_PUBLIC_KEY").isEmpty()
                 && !envOrNull("LANGFUSE_SECRET_KEY").isEmpty();
         logger.info("tracing: langsmith={} langfuse={} （设置 LANGSMITH_TRACING=true / LANGFUSE_* 密钥以启用）",

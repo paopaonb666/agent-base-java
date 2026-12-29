@@ -78,6 +78,8 @@ public final class AgentRuntime {
     private final io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue;
     /** 异步任务队列（ADR-017）：null = TASK_QUEUE_ENABLED=false。 */
     private final io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue;
+    /** 非 run 来源计量批刷器（W5）：null = 测试手工构造未注入。 */
+    private final io.github.paopaonb666.agentbase.core.llm.UsageRecorder usageRecorder;
     // 惰性缓存被并发 HTTP 请求线程读写（Python dict 有事件循环串行化 +
     // GIL 兜底；Java 侧必须自己保证并发安全——LinkedHashMap 并发 put 可
     // 能丢条目甚至损坏结构）。
@@ -158,6 +160,22 @@ public final class AgentRuntime {
                  io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue,
                  io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue,
                  io.github.paopaonb666.agentbase.core.run.RunStore runStore) {
+        this(settings, llm, modules, tools, checkpointer, toolRecorder, fileStore, memory,
+                threadIndex, planStore, mcpAssembly, compaction, redis, logQueue, taskQueue,
+                runStore, null);
+    }
+
+    AgentRuntime(Settings settings, ModelRuntime llm, Map<String, AgentModule> modules,
+                 ToolPool tools, Checkpointer checkpointer, ToolCallRecorder toolRecorder,
+                 UploadedFileStore fileStore, AgentModule.MemoryServicePort memory,
+                 CoreStore threadIndex, AgentModule.PlanStorePort planStore,
+                 io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly,
+                 CompactionService compaction,
+                 io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
+                 io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue,
+                 io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue,
+                 io.github.paopaonb666.agentbase.core.run.RunStore runStore,
+                 io.github.paopaonb666.agentbase.core.llm.UsageRecorder usageRecorder) {
         this.settings = settings;
         this.llm = llm;
         this.modules = modules;
@@ -174,6 +192,12 @@ public final class AgentRuntime {
         this.redis = redis;
         this.logQueue = logQueue;
         this.taskQueue = taskQueue;
+        this.usageRecorder = usageRecorder;
+    }
+
+    /** 非 run 来源计量批刷器（W5；测试构造可能为 null）。 */
+    public io.github.paopaonb666.agentbase.core.llm.UsageRecorder usageRecorder() {
+        return usageRecorder;
     }
 
     /** 请求的模块不在 AGENT_MODULES 清单中（入口层据此给出友好报错）。 */
@@ -270,9 +294,11 @@ public final class AgentRuntime {
         // LlmUsageMeter(profile="fast")）——图执行走视图自己的 runtime，不会
         // 经过主 sink。
         ModelRuntime fastLlm = LlmFactory.buildLlm(settings, "fast",
-                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("fast"));
+                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("fast"),
+                usageRecorder == null ? null : usageRecorder.observer());
         AgentRuntime view = new AgentRuntime(settings, fastLlm, modules, tools, checkpointer,
-                toolRecorder, fileStore, memory, threadIndex, planStore, null, compaction, redis);
+                toolRecorder, fileStore, memory, threadIndex, planStore, null, compaction, redis,
+                null, null, runStore, usageRecorder);
         profileViews.put(profile, view);
         return view;
     }
@@ -356,6 +382,10 @@ public final class AgentRuntime {
 
     /** 释放运行时持有的资源（checkpointer 连接、审计写线程、MCP 子进程等）。 */
     public void close() {
+        // W5：先 drain 计量批刷器（≤5s）再关存储/连接池，避免在途计量写已关闭的池。
+        if (usageRecorder != null) {
+            usageRecorder.close();
+        }
         if (tools != null) {
             // MCP server 子进程随池的工具收敛关闭（McpTool.close 幂等）。
             for (AgentTool tool : tools.registeredTools()) {
@@ -402,6 +432,8 @@ public final class AgentRuntime {
         if (logQueue != null) {
             logQueue.close();
         }
+        // W5 关池顺序：所有存储组件（checkpointer/core/memory/file/run）关闭后再关共享 MySQL 池。
+        io.github.paopaonb666.agentbase.core.storage.MySqlPools.closeAll();
     }
 
     /** 根据 settings 创建运行时；配置错误时快速失败。 */
@@ -437,10 +469,27 @@ public final class AgentRuntime {
         // 共享池，与模块/工具库/记忆工具同规。
         io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcp =
                 io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.load(resolved);
+        io.github.paopaonb666.agentbase.core.run.RunStore runStore;
+        try {
+            runStore = io.github.paopaonb666.agentbase.core.run.RunStores.build(resolved);
+        } catch (RuntimeException e) {
+            LOG.warn("run store: 装配失败（Run 存储内核降级为不可用）: {}", e.getMessage());
+            runStore = null;
+        }
+        // W5：非 run 来源计量批刷器（memory_capture/compaction/internal）；
+        // run 来源经 UsageContext 汇入 finish 事务的 UsageLedger。
+        io.github.paopaonb666.agentbase.core.llm.UsageRecorder usageRecorder =
+                new io.github.paopaonb666.agentbase.core.llm.UsageRecorder(runStore,
+                        resolved.usage.enabled, resolved.usage.flushIntervalMs,
+                        resolved.usage.batchSize, resolved.usage.queueCapacity,
+                        resolved.usage.windowSeconds);
+        io.github.paopaonb666.agentbase.core.llm.LlmCallObserver usageObserver =
+                usageRecorder.observer();
         // usage 采集（#89）：无条件挂 LLM 用量观测 sink（只记不限，对应
         // Python build_llm 恒挂 LlmUsageMeter）。
         ModelRuntime llm = LlmFactory.buildLlm(resolved, "main",
-                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"));
+                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"),
+                usageObserver);
         // 主路径弹性包（#1/#10/#73/#75/#71/#72）：并发信号量 + 指数退避重试 +
         // 滑窗重试预算 + LLM_FALLBACKS 备用模型链 + 逐链元素熔断器（主力
         // open 时链自动跳备用模型），图执行节点经 ModuleContext.llm() 透明
@@ -449,14 +498,15 @@ public final class AgentRuntime {
         java.util.List<ModelRuntime> chain = new java.util.ArrayList<>();
         chain.add(breakered(llm, resolved));
         for (ModelRuntime fallback : LlmFactory.buildFallbacks(resolved,
-                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"))) {
+                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"),
+                usageObserver)) {
             chain.add(breakered(fallback, resolved));
         }
         int effectiveMainConcurrency = Math.min(resolved.llm.mainConcurrency,
                 resolved.llm.maxConcurrency);
         llm = new io.github.paopaonb666.agentbase.core.llm.ResilientModelRuntime(
                 chain.get(0), chain.subList(1, chain.size()),
-                resolved.llm.mainRetries, effectiveMainConcurrency);
+                resolved.llm.mainRetries, effectiveMainConcurrency, usageObserver);
         Map<String, AgentModule> modules = ModuleRegistry.loadModules(
                 resolved.agentModules, null,
                 resolved.agentModulePackages.stream().map(ModuleRegistry::normalizePackage).toList());
@@ -511,7 +561,8 @@ public final class AgentRuntime {
                 && !"all_main".equals(resolved.memory.pipelineProfile)) {
             fastLlm = new ResilientLlm(
                     LlmFactory.buildLlm(resolved, "fast",
-                            io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("fast")),
+                            io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("fast"),
+                            usageObserver),
                     llm,
                     Math.min(resolved.llmFast.concurrency, resolved.llm.maxConcurrency));
         }
@@ -575,17 +626,10 @@ public final class AgentRuntime {
                 resolved.taskQueue.enabled
                         ? new io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue(resolved.taskQueue)
                         : null;
-        io.github.paopaonb666.agentbase.core.run.RunStore runStore;
-        try {
-            runStore = io.github.paopaonb666.agentbase.core.run.RunStores.build(resolved);
-        } catch (RuntimeException e) {
-            LOG.warn("run store: 装配失败（Run 存储内核降级为不可用）: {}", e.getMessage());
-            runStore = null;
-        }
         return new AgentRuntime(resolved, llm, modules, pool, checkpointer, recorder,
                 fileStore, memoryService, coreStore,
                 coreStore == null ? null : new io.github.paopaonb666.agentbase.core.storage.PlanStoreAdapter(coreStore),
-                mcp, compaction, redis, logQueue, taskQueue, runStore);
+                mcp, compaction, redis, logQueue, taskQueue, runStore, usageRecorder);
     }
 
     private static java.util.List<AgentTool> moduleTools(Map<String, AgentModule> modules) {

@@ -34,6 +34,31 @@ public final class TaskHandlers {
         return handlers;
     }
 
+    /**
+     * W5：Finalizer 的 memory_capture 派发（复用本类既有 memoryCapture）：
+     * 任务队列启用且支持该类型时发布（幂等键由 TaskQueue 侧保证），否则本地执行。
+     */
+    public static void dispatchCapture(AgentRuntime runtime,
+                                       io.github.paopaonb666.agentbase.core.run.RunRecord run) {
+        var memory = runtime.memory();
+        if (memory == null || !memory.captureReady() || run == null) {
+            return;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("user_id", run.userId());
+        payload.put("agent_id", run.module());
+        payload.put("thread_id", run.threadId());
+        payload.put("run_id", run.runId());
+        var taskQueue = runtime.taskQueue();
+        if (taskQueue != null && taskQueue.supports("memory_capture")) {
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("idempotency_key", "capture:" + run.runId());
+            taskQueue.publish("memory_capture", payload, headers);
+        } else {
+            memoryCapture(runtime, payload);
+        }
+    }
+
     private static String str(Map<String, Object> payload, String key, String fallback) {
         Object value = payload.get(key);
         return value == null || String.valueOf(value).isEmpty() ? fallback : String.valueOf(value);
@@ -59,7 +84,11 @@ public final class TaskHandlers {
         if (messages.isEmpty()) {
             return;
         }
-        memory.captureTurn(userId, module, threadId, messages, false, 0);
+        io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution usageAttr =
+                new io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution(
+                        null, userId, module, threadId, "memory_capture", 0, null);
+        io.github.paopaonb666.agentbase.core.llm.UsageContext.run(usageAttr,
+                () -> memory.captureTurn(userId, module, threadId, messages, false, 0));
     }
 
     private static void ingest(AgentRuntime runtime, Map<String, Object> payload) {

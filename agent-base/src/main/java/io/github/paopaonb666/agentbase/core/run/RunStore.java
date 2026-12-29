@@ -127,6 +127,13 @@ public interface RunStore extends AutoCloseable {
         return List.of();
     }
 
+    /** 批量写入非 run 来源计量（W5 UsageRecorder 批刷；默认不支持）。 */
+    default void insertUsageRecords(List<UsageRecordDraft> records) {
+        if (records != null && !records.isEmpty()) {
+            throw new UnsupportedOperationException("insertUsageRecords not supported");
+        }
+    }
+
     /** 读取 run 输入快照（W4；不存在返回 empty）。 */
     default Optional<RunInput> findRunInput(String runId) {
         return Optional.empty();

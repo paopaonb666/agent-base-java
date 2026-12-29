@@ -45,7 +45,7 @@ public class ServerConfiguration {
         AgentRuntime runtime = AgentRuntime.create(settings);
         Observability.setupLogging(settings.observability.logJson,
                 runtime.logQueue() == null ? null : runtime.logQueue().appender());
-        Observability.logTracingConfig();
+        Observability.logTracingConfig(settings);
         return runtime;
     }
 

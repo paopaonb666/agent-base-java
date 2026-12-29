@@ -43,6 +43,13 @@
 - `Settings.RunSettings` 新增 W4 配置：`RUN_LIVE_STREAM=redis-stream`、`RUN_SSE_IDLE_PROBE_MS=2000`、`RUN_SSE_MAX_PER_USER=3`、`RUN_SSE_REPLAY_BATCH=200`、`RUN_EVENTS_PRUNE_KEEP=2000`（含校验）；`RateLimitSettings`/`IdempotencySettings` 默认保护前缀新增 `/v1/runs`、`/v1/usage`；同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 215 → 220）。
 - 新增 W4 测试：`RunsRoutesTest` 11、`RunEventStreamTest` 8、`RunLiveBridgeTest` 5、`RunInlineDispatcherTest` 2、`RunCommitterPruneTest` 1、`SettingsRunTest` W4 用例，以及真 MySQL 8 集成测试 `MysqlRunProtocolIntegrationTest` 3（run_inputs 往返、listRunsByUser 键集分页、prune 水位）。
 
+- W5 计量与配置单源（0.6.0 主干一期）：新增 `core.llm.{LlmCallEnd,LlmCallObserver,LlmCallScope,UsageContext,UsageRecorder}`；`LangChain4jRuntime` 对每次 invoke/stream/fallback 尝试计时上报 `duration_ms/ok/errorKind`（stream_stalled/timeout/interrupted/error），`ResilientModelRuntime` 通过 `LlmCallScope` 传 `fallbackIndex`（primary=0，第 i 个 fallback=i+1）且避免内层/包装层双计；`UsageContext` 绑定 run 来源（`ledger()::record`）与非 run 来源（`memory_capture`/`compaction`/`internal`），`UsageRecorder` 有界队列 + 单守护线程按 1s/批量刷盘 + 失败/丢弃窗口健康（窗口滑过自愈）+ `/metrics` 导出 + close drain ≤5s。
+- `RunStore`/`MemoryRunStore`/`MysqlRunStore` 新增 `insertUsageRecords(List<UsageRecordDraft>)` 批写；`AgentRuntime` 提前构建 `RunStore`/`UsageRecorder` 并把 observer 透传给主/fallback/fast/memory pipeline LLM，`close()` 先 drain `UsageRecorder` 再关组件最后 `MySqlPools.closeAll()`；`CompiledGraph.executeNode` 绑定 run 来源 `UsageContext`、`ToolPool` 线程包装透传上下文；`CompactionService.onRunTerminated` 绑定 `source='compaction'`；`TaskHandlers.memoryCapture` 绑定 `source='memory_capture'` 并新增 `dispatchCapture(runtime, run)`（taskQueue 支持时 publish + `idempotency_key=capture:{runId}`，否则本地执行），`RunInlineDispatcher`/`RunWorkerMain` 的 `RunFinalizer` 注入该派发。
+- `MySqlPools` 增加 `socketTimeout=15000` 与 `closeAll()`（避免半开连接无限阻塞、保证关池顺序）；`SystemRoutes` `/health` 增 `usage` 组件（窗口内丢弃/失败或刷盘停滞为 degraded，窗口滑过自愈），`/metrics` 追加 `usage_recorder_*` 指标。
+- `Settings.UsageSettings` 新增 `USAGE_ENABLED=true`、`USAGE_FLUSH_INTERVAL_MS=1000`、`USAGE_BATCH_SIZE=200`、`USAGE_QUEUE_CAPACITY=4096`、`USAGE_WINDOW_SECONDS=60`（含校验）；`.env.example` 增 5 键（225 键）。`EnvKeyCatalog` 扩展为 `(key, section, sampleValue, consumedBySettings)` 并由 `scripts/contracts/gen_env_catalog.py` 同步生成 `contracts/env.contract.json`（含 `sampleValue`/`consumedBySettings`）；新增 `EnvKeyCatalogParameterizedTest` 逐键以 `sampleValue` 调 `Settings.load` 断言快照变化（单值枚举键断言非法值被点名拒绝，Python 专属 `SEARCH_DDGS_BACKEND` 断言显式忽略）。
+- 配置补齐：`Settings.ToolkitSettings` 新增并解析 `TOOL_RETRY_*`、`TOOL_BLACKLIST_*`、`TOOL_GLOBAL_FAILURE_*`、`TOOL_ARG_REPAIR_MAX_ATTEMPTS`、`TOOL_ROUTING_*`、`TOOL_FEWSHOT_*`（此前 `.env.example` 有文档但 Java 静默忽略）；`liftLegacyFlatFields` 增加 `tool_` 前缀；`ObservabilitySettings` 新增 `langsmithTracing/langsmithApiKey` 并接入 `Observability.logTracingConfig(Settings)`（`.env.example` 的 `LANGSMITH_TRACING` 默认改为 `false` 与 Java 实际默认一致）。
+- 新增 W5 测试：`LlmCallObserverTest` 5、`UsageRecorderTest` 5、`TaskHandlersCaptureTest` 3、`CompactionUsageSourceTest` 1、`SettingsUsageTest` 2、`EnvKeyCatalogParameterizedTest` 2、`RunsRoutesTest` +1 签名身份用量隔离、`MySqlPoolsConfigTest` +socketTimeout/closeAll 断言（合计 19 个新用例）。
+
 ### Changed
 
 - 差异登记簿改名：`git mv` 迁移为 `docs/reference-differences.md`（保留历史）；全仓引用同步更新；文件头补三行性质说明，§二改称「规范面（原 Java 侧扩展）」，§三「待修」保留（清零目标 W6）。
@@ -51,6 +58,7 @@
 - W1：`CoreStore.insertOutboxEvent` 改为 `INSERT IGNORE`（幂等）；`MysqlCoreStore` 自举入口抽出 `MysqlSchema.ensure` 与 `MysqlMigrationExecutor` 供 RunStore 共用；`AgentRuntime` 增加 `runStore()`（随 checkpointer 后端装配 memory/mysql，未知后端为 null）。
 - W2：`CompiledGraph` 压缩钩子由「失败/取消也触发」改为仅 `DONE`/`PARTIAL` 成功终态触发（v3 §2.3）；`RunService.finish` 终态写 `done`/`error` 事件并累加汇总（旧 3/4 参重载保留委托）；`ToolPool` 工具执行前增加租约栅栏。
 - W4：旧 `/continue` 非 miner 由「200 done-only 空转」改为 409（`run_conflict`，指引新对话或 `/v1/runs/{id}/resume`），非终态线程 409 指引 resume（行为变化）；`MysqlRunStore.lockUserGuard` 由 `INSERT IGNORE` 改为 `INSERT ... ON DUPLICATE KEY UPDATE user_id=user_id`（并发建 run 时直接取排他锁，消除共享锁升级死锁；同步 `feat/mainline-w3` 修复 CI 偶发失败）。
+- W5：`AgentRuntime.close()` 关停顺序改为先 drain `UsageRecorder`（≤5s）再关其余组件、最后关闭 MySQL 共享池；`/health` 增 `usage` 组件、`/metrics` 增 usage recorder 指标；`Settings` 解析 `TOOL_*` 韧性/路由/few-shot 与 `LANGSMITH_*` 键（此前被静默忽略）；`.env.example` 的 `LANGSMITH_TRACING` 默认 `true` → `false`（与 Java 默认关闭追踪一致）。
 
 ### Docs
 
@@ -59,6 +67,7 @@
 - W2 后实测：`mvn -B verify` 1423 tests（1176 + 247）、0 skipped、JaCoCo 行覆盖 0.8447 / 0.8227（`core.run` 0.8842 / 0.7350）；200 env 键；真 MySQL 8 集成测试 19 用例通过（详见 `baseline.md` 的「W2 后」节）。
 - W3 后实测：`mvn -B verify` 1447 tests（1200 + 247）、0 skipped、JaCoCo 行覆盖 0.8338 / 0.8227（`core.run` 0.8477 / 0.6934）；215 env 键；真 MySQL 8 集成测试 23 用例通过（详见 `baseline.md` 的「W3 后」节）。
 - W4 后实测：`mvn -B verify` 1480 tests（1233 + 247）、0 skipped、JaCoCo 行覆盖 0.8319 / 0.8227（BRANCH 0.7203；`core.run` 0.8471 / 0.6975）；220 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W4 后」节）。
+- W5 后实测：`mvn -B verify` 1499 tests（1252 + 247）、0 skipped、JaCoCo 行覆盖 0.8349 / 0.8227（BRANCH 0.7239；`core.run` 0.8451 / 0.6920）；225 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W5 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29

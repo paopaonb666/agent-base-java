@@ -66,6 +66,8 @@ public final class ResilientModelRuntime implements ModelRuntime {
     private final int budgetPerWindow;
     private final AtomicLong budgetWindowStart = new AtomicLong(System.nanoTime());
     private final AtomicInteger budgetSpent = new AtomicInteger();
+    /** W5：包装层观测（内层均为 LangChain4jRuntime 时由内层携带 token 上报，本层不重复）。 */
+    private final LlmCallObserver observer;
 
     public ResilientModelRuntime(ModelRuntime delegate, int maxRetries, int maxConcurrency) {
         this(delegate, List.of(), maxRetries, maxConcurrency, DEFAULT_BASE_DELAY_SECONDS,
@@ -87,12 +89,29 @@ public final class ResilientModelRuntime implements ModelRuntime {
                 budgetWindowSeconds, budgetPerWindow);
     }
 
+    /** W5 链式构造：携带 observer（fallback 下标/包装层观测）。 */
+    public ResilientModelRuntime(ModelRuntime delegate, List<ModelRuntime> fallbacks,
+                                 int maxRetries, int maxConcurrency, LlmCallObserver observer) {
+        this(delegate, fallbacks, maxRetries, maxConcurrency, DEFAULT_BASE_DELAY_SECONDS,
+                DEFAULT_RETRY_BUDGET_WINDOW_SECONDS, DEFAULT_RETRY_BUDGET_PER_WINDOW, observer);
+    }
+
     /** 链式构造（#71）：fallbacks 按序尝试，空链等价旧形态。 */
     public ResilientModelRuntime(ModelRuntime delegate, List<ModelRuntime> fallbacks,
                                  int maxRetries, int maxConcurrency,
                                  double baseDelaySeconds, double budgetWindowSeconds,
                                  int budgetPerWindow) {
+        this(delegate, fallbacks, maxRetries, maxConcurrency, baseDelaySeconds,
+                budgetWindowSeconds, budgetPerWindow, null);
+    }
+
+    /** W5 全参构造：携带 observer。 */
+    public ResilientModelRuntime(ModelRuntime delegate, List<ModelRuntime> fallbacks,
+                                 int maxRetries, int maxConcurrency,
+                                 double baseDelaySeconds, double budgetWindowSeconds,
+                                 int budgetPerWindow, LlmCallObserver observer) {
         this.delegate = delegate;
+        this.observer = observer;
         this.fallbacks = fallbacks == null ? List.of() : List.copyOf(fallbacks);
         if (maxRetries < 0) {
             throw new IllegalArgumentException("max_retries must be >= 0, got " + maxRetries);
@@ -157,8 +176,8 @@ public final class ResilientModelRuntime implements ModelRuntime {
         for (int attempt = 0; attempt <= maxRetries; attempt++) {
             deltaEmitted.set(false);
             try {
-                AiMessage message = callWithLimit(() -> delegate.stream(messages, tools, guarded),
-                        "stream", attempt);
+                AiMessage message = callWithLimit(() -> observeCall(0,
+                        () -> delegate.stream(messages, tools, guarded)), "stream", attempt);
                 if (attempt > 0) {
                     LOG.info("llm: stream 第 {} 次尝试成功（重试恢复）", attempt + 1);
                 }
@@ -191,9 +210,11 @@ public final class ResilientModelRuntime implements ModelRuntime {
         RuntimeException lastError = primaryFailure;
         for (int i = 0; i < fallbacks.size(); i++) {
             ModelRuntime candidate = fallbacks.get(i);
+            final int fallbackIndex = i + 1;
             deltaEmitted.set(false);
             try {
-                AiMessage message = callWithLimit(() -> candidate.stream(messages, tools, onDelta),
+                AiMessage message = callWithLimit(() -> observeCall(fallbackIndex,
+                        () -> candidate.stream(messages, tools, onDelta)),
                         "stream-fallback#" + i, 0);
                 LOG.warn("llm: stream 成功经 fallback #{}/{}（主力已耗尽重试）",
                         i + 1, fallbacks.size());
@@ -216,7 +237,8 @@ public final class ResilientModelRuntime implements ModelRuntime {
         RuntimeException lastError = null;
         for (int attempt = 0; attempt <= maxRetries; attempt++) {
             try {
-                AiMessage message = callWithLimit(() -> delegate.invoke(messages), "invoke", attempt);
+                AiMessage message = callWithLimit(() -> observeCall(0,
+                        () -> delegate.invoke(messages)), "invoke", attempt);
                 if (attempt > 0) {
                     LOG.info("llm: invoke 第 {} 次尝试成功（重试恢复）", attempt + 1);
                 }
@@ -238,9 +260,10 @@ public final class ResilientModelRuntime implements ModelRuntime {
         RuntimeException lastError = primaryFailure;
         for (int i = 0; i < fallbacks.size(); i++) {
             ModelRuntime candidate = fallbacks.get(i);
+            final int fallbackIndex = i + 1;
             try {
-                AiMessage message = callWithLimit(() -> candidate.invoke(messages),
-                        "invoke-fallback#" + i, 0);
+                AiMessage message = callWithLimit(() -> observeCall(fallbackIndex,
+                        () -> candidate.invoke(messages)), "invoke-fallback#" + i, 0);
                 LOG.warn("llm: invoke 成功经 fallback #{}/{}（主力已耗尽重试）",
                         i + 1, fallbacks.size());
                 return message;
@@ -252,6 +275,50 @@ public final class ResilientModelRuntime implements ModelRuntime {
             lastError.addSuppressed(primaryFailure);
         }
         throw lastError;
+    }
+
+    private boolean innerObserves() {
+        if (!(delegate instanceof LangChain4jRuntime)) {
+            return false;
+        }
+        for (ModelRuntime fallback : fallbacks) {
+            if (!(fallback instanceof LangChain4jRuntime)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 单次真实 provider 尝试的观测包装：传递 fallbackIndex 给内层；内层
+     * 非 LangChain4jRuntime（拿不到 TokenUsage）时由本层以 tokens=0 上报。
+     */
+    private <T> T observeCall(int fallbackIndex, java.util.function.Supplier<T> body) {
+        boolean wrapperReports = observer != null && !innerObserves();
+        long started = System.nanoTime();
+        try {
+            T result = LlmCallScope.call(fallbackIndex, wrapperReports, body);
+            if (wrapperReports) {
+                report(started, true, null, fallbackIndex);
+            }
+            return result;
+        } catch (RuntimeException e) {
+            if (wrapperReports) {
+                report(started, false, e.getClass().getSimpleName().toLowerCase(java.util.Locale.ROOT),
+                        fallbackIndex);
+            }
+            throw e;
+        }
+    }
+
+    private void report(long startedNanos, boolean ok, String errorKind, int fallbackIndex) {
+        long durationMs = Math.max(0L, (System.nanoTime() - startedNanos) / 1_000_000L);
+        try {
+            observer.onCallEnd(new LlmCallEnd("", profile(), 0, 0, durationMs, ok,
+                    fallbackIndex, errorKind));
+        } catch (RuntimeException ignored) {
+            // 计量只记不拦。
+        }
     }
 
     /** 信号量内执行单次真实调用（并发上限 + attempt 日志）。 */

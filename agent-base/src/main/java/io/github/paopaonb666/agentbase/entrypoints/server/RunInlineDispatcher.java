@@ -46,7 +46,11 @@ public final class RunInlineDispatcher implements AutoCloseable {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.store = Objects.requireNonNull(store, "store");
         this.service = new RunService(store, settings);
-        this.executor = new RunExecutor(store, service, settings, new RunFinalizer(store));
+        this.executor = new RunExecutor(store, service, settings, new RunFinalizer(store,
+                null,
+                run -> io.github.paopaonb666.agentbase.extensions.taskqueue.TaskHandlers
+                        .dispatchCapture(runtime, run),
+                null));
         int threads = Math.max(1, settings.run.workerConcurrency);
         AtomicInteger seq = new AtomicInteger();
         this.pool = Executors.newFixedThreadPool(threads, r -> {
