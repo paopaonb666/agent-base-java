@@ -11,7 +11,6 @@ import com.fasterxml.jackson.annotation.JsonValue;
  * <p>产生点映射：
  * <ul>
  *   <li>rate_limited —— per-user 令牌桶 429（#78）</li>
- *   <li>budget_blocked —— 成本预算熔断 429</li>
  *   <li>run_gate_saturated —— 全局 run 并发闸门 429（#79）</li>
  *   <li>thread_busy —— 同 thread 并发 409（#197）</li>
  *   <li>unauthorized —— 鉴权 401；not_found —— 资源缺席/属主掩蔽 404</li>
@@ -26,7 +25,6 @@ import com.fasterxml.jackson.annotation.JsonValue;
 public enum ErrorCode {
 
     RATE_LIMITED("rate_limited"),
-    BUDGET_BLOCKED("budget_blocked"),
     RUN_GATE_SATURATED("run_gate_saturated"),
     THREAD_BUSY("thread_busy"),
     UNAUTHORIZED("unauthorized"),

@@ -204,4 +204,107 @@ class ToolPoolBatchTest {
         assertTrue(pool.callAll(List.of(), CONFIG, null,
                 r -> pool.call(r.name(), r.arguments(), CONFIG, null)).isEmpty());
     }
+
+    @Test
+    void pauseForApprovalPropagatesThroughCall() {
+        // X1：工具内嵌套 interrupt（审批暂停）必须透传，不能被归一成错误文本。
+        AgentTool pausing = new AgentTool() {
+            @Override public String name() { return "pausing"; }
+            @Override public String description() { return "probe"; }
+            @Override public ToolSpecification specification() {
+                return ToolSpecification.builder().name("pausing").build();
+            }
+            @Override public String call(String argsJson, ToolContext ctx) {
+                throw new io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException(
+                        "node", "pending_calls=1;tools=pausing");
+            }
+        };
+        ToolPool pool = ToolPool.build(List.of(pausing), List.of(), 30.0, Map.of(), null);
+        assertThrows(io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException.class,
+                () -> pool.call("pausing", "{}", CONFIG, null));
+    }
+
+    @Test
+    void serialFailureCancelsConcurrentSiblings() throws Exception {
+        // R3-1：串行槽异常时取消已提交的并发兄弟，避免孤儿任务继续跑。
+        CountDownLatch slowStarted = new CountDownLatch(1);
+        CountDownLatch slowInterrupted = new CountDownLatch(1);
+        AgentTool slow = new AgentTool() {
+            @Override public String name() { return "slow"; }
+            @Override public String description() { return "probe"; }
+            @Override public ToolSpecification specification() {
+                return ToolSpecification.builder().name("slow").build();
+            }
+            @Override public String call(String argsJson, ToolContext ctx) {
+                slowStarted.countDown();
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException e) {
+                    slowInterrupted.countDown();
+                    Thread.currentThread().interrupt();
+                }
+                return "slow-done";
+            }
+        };
+        ToolPool pool = ToolPool.build(List.of(slow), List.of(), 30.0, Map.of(), null);
+        assertThrows(IllegalStateException.class, () -> pool.callAll(
+                List.of(req("slow"), req("serial")), CONFIG, null,
+                r -> {
+                    if ("serial".equals(r.name())) {
+                        try {
+                            slowStarted.await(2, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        throw new IllegalStateException("serial blew up");
+                    }
+                    return pool.call(r.name(), r.arguments(), CONFIG, null);
+                }));
+        assertTrue(slowInterrupted.await(2, TimeUnit.SECONDS), "并发兄弟应被取消");
+    }
+
+    @Test
+    void concurrentPauseCancelsSiblingsAndPropagates() throws Exception {
+        // R3-1：并发槽失败（含审批暂停）先取消兄弟再上抛。
+        CountDownLatch slowStarted = new CountDownLatch(1);
+        CountDownLatch slowInterrupted = new CountDownLatch(1);
+        AgentTool slow = new AgentTool() {
+            @Override public String name() { return "slow"; }
+            @Override public String description() { return "probe"; }
+            @Override public ToolSpecification specification() {
+                return ToolSpecification.builder().name("slow").build();
+            }
+            @Override public String call(String argsJson, ToolContext ctx) {
+                slowStarted.countDown();
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException e) {
+                    slowInterrupted.countDown();
+                    Thread.currentThread().interrupt();
+                }
+                return "slow-done";
+            }
+        };
+        AgentTool pausing = new AgentTool() {
+            @Override public String name() { return "pausing"; }
+            @Override public String description() { return "probe"; }
+            @Override public ToolSpecification specification() {
+                return ToolSpecification.builder().name("pausing").build();
+            }
+            @Override public String call(String argsJson, ToolContext ctx) {
+                try {
+                    slowStarted.await(2, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException(
+                        "node", "pending_calls=1;tools=pausing");
+            }
+        };
+        ToolPool pool = ToolPool.build(List.of(slow, pausing), List.of(), 30.0, Map.of(), null);
+        assertThrows(io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException.class,
+                () -> pool.callAll(List.of(req("pausing"), req("slow")), CONFIG, null,
+                        r -> pool.call(r.name(), r.arguments(), CONFIG, null)));
+        assertTrue(slowInterrupted.await(2, TimeUnit.SECONDS), "并发兄弟应被取消");
+    }
 }

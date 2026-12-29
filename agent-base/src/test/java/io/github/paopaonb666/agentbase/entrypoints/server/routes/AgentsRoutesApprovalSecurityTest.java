@@ -15,7 +15,6 @@ import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.web.MockHttpServletResponse;
 
 import java.lang.reflect.Constructor;
@@ -62,32 +61,6 @@ class AgentsRoutesApprovalSecurityTest {
         }
     };
 
-    private static ObjectProvider<io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor>
-            providerOf(io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getObject() {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getObject(
-                    Object... args) {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getIfAvailable() {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getIfUnique() {
-                return governor;
-            }
-        };
-    }
-
     private static AgentRuntime buildRuntime(Map<String, AgentModule> modules,
                                              Object checkpointer, Object threadIndex)
             throws Exception {
@@ -114,7 +87,7 @@ class AgentsRoutesApprovalSecurityTest {
     }
 
     private static AgentsRoutes route(AgentRuntime runtime) {
-        return new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        return new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
     }
 
     /** 产出 pending_approval marker 的模块（快照可被 getState 读回）。 */

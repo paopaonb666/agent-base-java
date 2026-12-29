@@ -22,6 +22,11 @@ public final class PlannerPrompts {
 
     /** 预算内重规划：只输出剩余需要执行的子任务，保留已完成结果不再规划。 */
     public static String replan(String goal, String done, String failed, int maxSubtasks) {
+        return replan(goal, done, failed, "（无）", maxSubtasks);
+    }
+
+    public static String replan(String goal, String done, String failed, String pending,
+                                int maxSubtasks) {
         return """
                 你是任务规划器。一次多步执行中有子任务失败了，请重新规划剩余工作。
                 总目标：%s
@@ -32,30 +37,47 @@ public final class PlannerPrompts {
                 失败的子任务及原因：
                 %s
 
+                尚未开始、仍然需要的子任务（不要重复规划，除非目标已由失败子任务覆盖）：
+                %s
+
                 请输出新的 JSON 数组，只包含**剩余需要执行**的子任务（最多 %d 条），格式：
                 [{"id": 1, "goal": "一句话目标"}, ...]
-                只输出 JSON 数组，不要输出任何其他文字。""".formatted(goal, done, failed, maxSubtasks);
+                只输出 JSON 数组，不要输出任何其他文字。""".formatted(goal, done, failed, pending, maxSubtasks);
     }
 
-    /** 子任务执行（execute 节点的 SystemMessage）。 */
-    public static String execute(String goal, String done, String current) {
+    /**
+     * 恒定纪律前缀（目录 #54）：跨子任务逐字节稳定——它是 execute 输入的
+     * 首条消息，供应商前缀缓存从它起算。goal/done/current 三个逐子任务
+     * 变化的插值拆到 {@link #executeTask}，由节点贴尾注入。
+     */
+    public static final String EXECUTE_SYSTEM =
+            "你正在执行一个多步计划中的一个子任务。"
+                    + "围绕当前子任务工作（可用工具）；完成后用一段话总结结果，不要再调用工具。";
+
+    /** 子任务执行变量段（贴尾 HumanMessage；对应 Python EXECUTE_TASK_TEMPLATE）。 */
+    public static String executeTask(String goal, String done, String current) {
         return """
-                你正在执行一个多步计划中的一个子任务。
                 总目标：%s
                 已完成子任务及其结果：
                 %s
-                当前子任务：%s
-                围绕当前子任务工作（可用工具）；完成后用一段话总结结果，不要再调用工具。"""
-                .formatted(goal, done, current);
+                当前子任务：%s""".formatted(goal, done, current);
     }
 
-    /** 最终综合（synthesize 节点的 SystemMessage；保持无工具）。 */
-    public static String synth(String plan) {
+    /**
+     * 恒定段（目录 #4/#55）：synthesize 无工具、无工具往返，执行历史对综合
+     * 是纯浪费——只发子任务清单摘要与原始 goal。
+     */
+    public static final String SYNTH_SYSTEM =
+            "你是执行总结者。把子任务清单与各自结果综合成给用户的连贯最终答复；"
+                    + "如实标注未完成/失败的子任务，不要虚构。";
+
+    /** 最终综合变量段（贴尾 HumanMessage；对应 Python SYNTH_TASK_TEMPLATE）。 */
+    public static String synthTask(String plan, String goal) {
         return """
-                你是执行总结者。下面是一次多步执行的子任务清单与各自结果。
-                综合它们给用户一个连贯的最终答复；如实标注未完成/失败的子任务，不要虚构。
                 子任务清单：
-                %s""".formatted(plan);
+                %s
+
+                用户原始目标：%s""".formatted(plan, goal);
     }
 
     /** 语义判分（#63，PLANNER_VERDICT=llm）：对照目标判定输出达成度。 */

@@ -39,10 +39,19 @@ public final class ToolCallRecord {
     private final String threadId;
     private final String module;
     private final String requestId;
+    private final long createdAtMillis;
 
     public ToolCallRecord(String callId, String tool, String status, String argsJson,
                           String resultText, String errorText, long durationMs,
                           String threadId, String module, String requestId) {
+        this(callId, tool, status, argsJson, resultText, errorText, durationMs,
+                threadId, module, requestId, System.currentTimeMillis());
+    }
+
+    public ToolCallRecord(String callId, String tool, String status, String argsJson,
+                          String resultText, String errorText, long durationMs,
+                          String threadId, String module, String requestId,
+                          long createdAtMillis) {
         this.callId = callId == null ? "" : callId;
         this.tool = tool == null ? "" : tool;
         this.status = status == null ? "" : status;
@@ -53,6 +62,7 @@ public final class ToolCallRecord {
         this.threadId = threadId == null ? "" : threadId;
         this.module = module == null ? "" : module;
         this.requestId = requestId == null ? "" : requestId;
+        this.createdAtMillis = createdAtMillis;
     }
 
     public String callId() { return callId; }
@@ -74,6 +84,9 @@ public final class ToolCallRecord {
     public String module() { return module; }
 
     public String requestId() { return requestId; }
+
+    /** 记录创建时刻（epoch 毫秒；保留期清理用）。 */
+    public long createdAtMillis() { return createdAtMillis; }
 
     /** HTTP 端点的序列化视图（args 解析为对象；error 空串转 null）。 */
     public Map<String, Object> asDict() {
@@ -126,5 +139,5 @@ public final class ToolCallRecord {
     /** INSERT 列清单（sqlite 与 MySQL 的占位符由各实现决定）。 */
     public static final List<String> INSERT_COLUMNS = List.of(
             "call_id", "thread_id", "module", "request_id", "tool",
-            "args_json", "result_text", "status", "error_text", "duration_ms");
+            "args_json", "result_text", "status", "error_text", "duration_ms", "created_at");
 }

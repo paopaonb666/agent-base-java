@@ -126,4 +126,24 @@ class MemoryApiControllerSearchFilterTest {
         // 与查询零交集 → 空结果（空态可达）。
         assertTrue(search("量子纠缠香蕉花园", null).isEmpty());
     }
+
+    // ── W3：kind 过滤前移（3×limit 超取） ───────────────────────────────
+
+    @Test
+    void kindFilterDoesNotMissHitBeyondTopK() {
+        // 前两条 semantic 分数更高；episodic 命中排第 3。limit=1 时若只取
+        // top-1 再过滤 kind 会直接空返回（W3 修复前）。
+        memory.addMemory("alice", "chat", "数据库备份每天凌晨三点执行", "semantic",
+                List.of(), 0.9, "");
+        memory.addMemory("alice", "chat", "数据库扩容需要先加只读副本", "semantic",
+                List.of(), 0.8, "");
+        MemoryRecord episodic = memory.addMemory("alice", "chat", "数据库迁移窗口在周末",
+                "episodic", List.of(), 0.1, "");
+        Map<String, Object> out = controller.list("数据库", null, "episodic", null, 1,
+                "alice", null, null, null);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> memories = (List<Map<String, Object>>) out.get("memories");
+        assertEquals(1, memories.size(), "kind 命中不得被 top_k 截断挤出：" + memories);
+        assertEquals(episodic.memoryId(), memories.get(0).get("memory_id"));
+    }
 }

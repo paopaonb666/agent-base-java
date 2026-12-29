@@ -5,10 +5,8 @@ import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.tools.AgentTool;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
-import org.springframework.beans.factory.ObjectProvider;
 
 import java.lang.reflect.Constructor;
 import java.util.List;
@@ -20,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * /health 渲染矩阵（roadmap #294）：组件映射（checkpointer 三态、model
- * 四态、memory 可选、cost 可选）、degraded 判定与组件序。运行时经反射
+ * 四态、memory 可选）、degraded 判定与组件序。运行时经反射
  * 构造（包私有构造器），探活走 SystemRoutes.probeModel 的包内重载预热
  * TTL 缓存——health() 命中缓存后不打真实网络。
  */
@@ -44,38 +42,14 @@ class SystemRoutesHealthTest {
                 null, memory, null, null);
     }
 
-    private static ObjectProvider<CostGovernor> providerOf(CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override
-            public CostGovernor getObject() {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getObject(Object... args) {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getIfAvailable() {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getIfUnique() {
-                return governor;
-            }
-        };
+    @SuppressWarnings("unchecked")
+    private static SystemRoutes routes(AgentRuntime runtime) {
+        return new SystemRoutes(runtime, new AuthBackends.HmacHeaderAuth());
     }
 
     @SuppressWarnings("unchecked")
-    private static SystemRoutes routes(AgentRuntime runtime, CostGovernor governor) {
-        return new SystemRoutes(runtime, new AuthBackends.HmacHeaderAuth(), providerOf(governor));
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> healthOf(AgentRuntime runtime, CostGovernor governor) {
-        return (Map<String, Object>) routes(runtime, governor).health();
+    private static Map<String, Object> healthOf(AgentRuntime runtime) {
+        return (Map<String, Object>) routes(runtime).health();
     }
 
     @SuppressWarnings("unchecked")
@@ -98,18 +72,18 @@ class SystemRoutesHealthTest {
         // 缺席 ≠ 故障：未配置 checkpointer 报 unconfigured（仍算 degraded？——
         // unconfigured 不是 "ok"，整体状态转 degraded，这是刻意的）。
         Settings s = settingsWith("", "http://health-unconfigured", false);
-        Map<String, String> c = components(healthOf(buildRuntime(s, null, null), null));
+        Map<String, String> c = components(healthOf(buildRuntime(s, null, null)));
         assertEquals("unconfigured", c.get("checkpointer"));
-        assertEquals("degraded", healthOf(buildRuntime(s, null, null), null).get("status"));
+        assertEquals("degraded", healthOf(buildRuntime(s, null, null)).get("status"));
 
         var healthy = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
         Mockito.when(healthy.healthy()).thenReturn(true);
         assertEquals("ok", components(
-                healthOf(buildRuntime(s, healthy, null), null)).get("checkpointer"));
+                healthOf(buildRuntime(s, healthy, null))).get("checkpointer"));
 
         var sick = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
         Mockito.when(sick.healthy()).thenReturn(false);
-        Map<String, Object> sickHealth = healthOf(buildRuntime(s, sick, null), null);
+        Map<String, Object> sickHealth = healthOf(buildRuntime(s, sick, null));
         assertEquals("error", components(sickHealth).get("checkpointer"));
         assertEquals("degraded", sickHealth.get("status"));
     }
@@ -118,13 +92,13 @@ class SystemRoutesHealthTest {
     void modelComponentCoversUnconfiguredMisconfiguredAndProbe() throws Exception {
         // 未配 apiKey → unconfigured（探活也不该打）。
         Settings bare = settingsWith("", "http://health-bare-" + System.nanoTime(), true);
-        Map<String, String> c = components(healthOf(buildRuntime(bare, null, null), null));
+        Map<String, String> c = components(healthOf(buildRuntime(bare, null, null)));
         assertEquals("unconfigured", c.get("model"));
 
         // baseUrl 非 http(s) → misconfigured（明示配置错误而不是探活失败）。
         Settings wrong = settingsWith("sk-x", "not-a-url", true);
         assertEquals("misconfigured", components(
-                healthOf(buildRuntime(wrong, null, null), null)).get("model"));
+                healthOf(buildRuntime(wrong, null, null))).get("model"));
 
         // 探活开启：先用包内重载预热 TTL 缓存（假 fetcher 应答 2xx+data 数组），
         // health() 命中缓存 → ok，不打真实网络。
@@ -143,67 +117,43 @@ class SystemRoutesHealthTest {
         var healthyCp = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
         Mockito.when(healthyCp.healthy()).thenReturn(true);
         AgentRuntime runtime = buildRuntime(probed, healthyCp, null);
-        Map<String, Object> health = healthOf(runtime, null);
+        Map<String, Object> health = healthOf(runtime);
         assertEquals("ok", components(health).get("model"));
 
-        // 全组件 ok（memory/cost 缺席不算降级）→ status ok。
+        // 全组件 ok（memory 缺席不算降级）→ status ok。
         assertEquals("ok", health.get("status"));
 
         // 探活关闭（默认）：不碰网络，直接 ok。
         Settings noProbe = settingsWith("sk-x", "http://health-noprobe-" + System.nanoTime(), false);
         assertEquals("ok", components(
-                healthOf(buildRuntime(noProbe, null, null), null)).get("model"));
+                healthOf(buildRuntime(noProbe, null, null))).get("model"));
     }
 
     @Test
     void memoryComponentOnlyWhenServiceAttached() throws Exception {
         Settings s = settingsWith("", "http://health-mem-" + System.nanoTime(), false);
         // 服务缺席：组件不出现（缺席 ≠ 降级）。
-        Map<String, String> absent = components(healthOf(buildRuntime(s, null, null), null));
+        Map<String, String> absent = components(healthOf(buildRuntime(s, null, null)));
         assertFalse(absent.containsKey("memory"));
 
         // 探针 ok 不改变整体；degraded 拖垮整体状态。
         AgentModule.MemoryServicePort okMemory =
                 Mockito.mock(AgentModule.MemoryServicePort.class);
         Mockito.when(okMemory.healthProbe()).thenReturn("ok");
-        Map<String, Object> okHealth = healthOf(buildRuntime(s, null, okMemory), null);
+        Map<String, Object> okHealth = healthOf(buildRuntime(s, null, okMemory));
         assertEquals("ok", components(okHealth).get("memory"));
 
         AgentModule.MemoryServicePort sickMemory =
                 Mockito.mock(AgentModule.MemoryServicePort.class);
         Mockito.when(sickMemory.healthProbe()).thenReturn("degraded");
-        Map<String, Object> sickHealth = healthOf(buildRuntime(s, null, sickMemory), null);
+        Map<String, Object> sickHealth = healthOf(buildRuntime(s, null, sickMemory));
         assertEquals("degraded", components(sickHealth).get("memory"));
         assertEquals("degraded", sickHealth.get("status"));
     }
 
     @Test
-    void costGovernorOnlyWhenPresentAndCanDegrade() throws Exception {
-        Settings s = settingsWith("", "http://health-cost-" + System.nanoTime(), false);
-        // governor 缺席（COST_ENABLED=false）：组件不出现。
-        assertFalse(components(healthOf(buildRuntime(s, null, null), null)).containsKey("cost"));
-
-        // blocked → 组件报 blocked 且整体 degraded。
-        CostGovernor blocked = Mockito.mock(CostGovernor.class);
-        Mockito.when(blocked.status()).thenReturn("blocked");
-        Map<String, Object> blockedHealth = healthOf(buildRuntime(s, null, null), blocked);
-        assertEquals("blocked", components(blockedHealth).get("cost"));
-        assertEquals("degraded", blockedHealth.get("status"));
-
-        // warn 同样拖垮整体（放行但可见）。
-        CostGovernor warn = Mockito.mock(CostGovernor.class);
-        Mockito.when(warn.status()).thenReturn("warn");
-        assertEquals("degraded", healthOf(buildRuntime(s, null, null), warn).get("status"));
-
-        // ok governor 不降级（其余组件 unconfigured 仍会 degraded，只看 cost 键）。
-        CostGovernor ok = Mockito.mock(CostGovernor.class);
-        Mockito.when(ok.status()).thenReturn("ok");
-        assertEquals("ok", components(healthOf(buildRuntime(s, null, null), ok)).get("cost"));
-    }
-
-    @Test
     void componentOrderIsStableForHumans() throws Exception {
-        // 渲染顺序锁定（LinkedHashMap）：checkpointer → model → memory → cost
+        // 渲染顺序锁定（LinkedHashMap）：checkpointer → model → memory
         // → pools → sse/threads（A-#214 观测数值段尾族）。
         Settings s = settingsWith("", "http://health-order-" + System.nanoTime(), false);
         var checkpointer = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
@@ -211,10 +161,8 @@ class SystemRoutesHealthTest {
         AgentModule.MemoryServicePort memory =
                 Mockito.mock(AgentModule.MemoryServicePort.class);
         Mockito.when(memory.healthProbe()).thenReturn("ok");
-        CostGovernor governor = Mockito.mock(CostGovernor.class);
-        Mockito.when(governor.status()).thenReturn("ok");
-        Map<String, String> c = components(healthOf(buildRuntime(s, checkpointer, memory), governor));
-        assertEquals("[checkpointer, model, memory, cost, pools, sse, threads]",
+        Map<String, String> c = components(healthOf(buildRuntime(s, checkpointer, memory)));
+        assertEquals("[checkpointer, model, memory, pools, sse, threads]",
                 c.keySet().toString());
         assertTrue(c.containsKey("memory"));
     }
@@ -226,25 +174,24 @@ class SystemRoutesHealthTest {
         Settings s = settingsWith("", "http://health-sse-threads-" + System.nanoTime(), false);
         var checkpointer = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
         Mockito.when(checkpointer.healthy()).thenReturn(true);
-        Map<String, String> c = components(healthOf(buildRuntime(s, checkpointer, null), null));
+        Map<String, String> c = components(healthOf(buildRuntime(s, checkpointer, null)));
         assertTrue(c.get("sse").startsWith("inflight:0/"), String.valueOf(c.get("sse")));
         assertEquals("active:0", c.get("threads"), "无在途 run 时活跃数为 0");
         // 其余组件全 ok 时整体状态仍 ok（sse/threads 不参与判定）。
         Settings allOk = settingsWith("sk-test", "http://health-sse-ok-" + System.nanoTime(), false);
         var okRuntime = buildRuntime(allOk, checkpointer, null);
-        Map<String, Object> health = healthOf(okRuntime, null);
+        Map<String, Object> health = healthOf(okRuntime);
         assertEquals("ok", health.get("status"));
     }
 
     @Test
     void poolsComponentReportsGaugesWithoutFlippingStatus() throws Exception {
-        // #81：池水位是观测数值段（tool 在飞/排队/泄漏 + bg_pending +
-        // cost_dropped），不参与 ok/degraded 判定；tools 缺席时省 tool 段。
+        // #81：池水位是观测数值段（tool 在飞/排队/泄漏 + bg_pending），
+        // 不参与 ok/degraded 判定；tools 缺席时省 tool 段。
         Settings s = settingsWith("", "http://health-pools", false);
-        Map<String, String> c = components(healthOf(buildRuntime(s, null, null), null));
+        Map<String, String> c = components(healthOf(buildRuntime(s, null, null)));
         String pools = c.get("pools");
-        assertTrue(pools != null && pools.startsWith("bg_pending:0")
-                && pools.contains("cost_dropped:0"), String.valueOf(pools));
+        assertTrue(pools != null && pools.startsWith("bg_pending:0"), String.valueOf(pools));
         assertFalse(pools.contains("tool:"), "tools 缺席应省 tool 段：" + pools);
 
         // 带真身工具池 + 健康 checkpointer + 已配 model：tool 段出现且数值为
@@ -266,7 +213,7 @@ class SystemRoutesHealthTest {
         ctor.setAccessible(true);
         AgentRuntime withPool = ctor.newInstance(allOkSettings, null, Map.of(), pool, checkpointer, null,
                 null, null, null, null);
-        Map<String, Object> health = healthOf(withPool, null);
+        Map<String, Object> health = healthOf(withPool);
         String withTool = components(health).get("pools");
         assertTrue(withTool.startsWith("tool:0/0,leaked:0,"), withTool);
         assertEquals("ok", health.get("status"), "pools 数值段不得翻转整体状态");
@@ -316,7 +263,7 @@ class SystemRoutesHealthTest {
         AgentRuntime withPool = ctor.newInstance(settingsWith("", "http://tools-endpoint", false),
                 null, Map.of(), pool, checkpointer, null, null, null, null, null);
         Map<String, Object> out = new SystemRoutes(withPool,
-                new AuthBackends.HmacHeaderAuth(), providerOf(null)).listTools();
+                new AuthBackends.HmacHeaderAuth()).listTools();
         List<?> tools = (List<?>) out.get("tools");
         assertEquals(2, tools.size());
         Map<?, ?> first = (Map<?, ?>) tools.get(0);
@@ -329,7 +276,7 @@ class SystemRoutesHealthTest {
         // 池缺席 → 空表（runtime 无池）。
         Map<String, Object> empty = new SystemRoutes(buildRuntime(
                 settingsWith("", "http://tools-empty", false), null, null),
-                new AuthBackends.HmacHeaderAuth(), providerOf(null)).listTools();
+                new AuthBackends.HmacHeaderAuth()).listTools();
         assertEquals(List.of(), empty.get("tools"));
     }
 
@@ -337,7 +284,7 @@ class SystemRoutesHealthTest {
     void mcpComponentAbsentWhenNotEnabled() throws Exception {
         // #29：MCP 未启用 → 组件缺席（与 memory 可选先例同构）。
         Settings s = settingsWith("", "http://health-mcp-absent", false);
-        Map<String, String> c = components(healthOf(buildRuntime(s, null, null), null));
+        Map<String, String> c = components(healthOf(buildRuntime(s, null, null)));
         assertFalse(c.containsKey("mcp"));
     }
 
@@ -350,7 +297,7 @@ class SystemRoutesHealthTest {
 
         AgentRuntime allUp = withMcpHealth(buildRuntime(s, healthyCp, null),
                 Map.of("fs", true));
-        Map<String, Object> health = healthOf(allUp, null);
+        Map<String, Object> health = healthOf(allUp);
         assertEquals("ok", components(health).get("mcp"));
         assertEquals("ok", health.get("status"));
 
@@ -358,7 +305,7 @@ class SystemRoutesHealthTest {
         mixed.put("alpha", true);
         mixed.put("beta", false);
         AgentRuntime oneDown = withMcpHealth(buildRuntime(s, healthyCp, null), mixed);
-        Map<String, Object> degraded = healthOf(oneDown, null);
+        Map<String, Object> degraded = healthOf(oneDown);
         assertEquals("down:beta", components(degraded).get("mcp"));
         assertEquals("degraded", degraded.get("status"));
     }
@@ -389,16 +336,16 @@ class SystemRoutesHealthTest {
         // REDIS_ENABLED=false（默认装配路径不走 build）→ 组件缺席，与 memory
         // 可选先例同构；status 不因缺席变 degraded。
         AgentRuntime noRedis = buildRuntime(s, healthyCp, null);
-        Map<String, Object> absent = healthOf(noRedis, null);
+        Map<String, Object> absent = healthOf(noRedis);
         assertFalse(components(absent).containsKey("redis"));
         assertEquals("ok", absent.get("status"));
         // 装配了 Redis：ping 通 → ok；ping 挂 → error 且整体 degraded。
         var fake = new io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService();
-        Map<String, Object> ok = healthOf(withRedis(buildRuntime(s, healthyCp, null), fake), null);
+        Map<String, Object> ok = healthOf(withRedis(buildRuntime(s, healthyCp, null), fake));
         assertEquals("ok", components(ok).get("redis"));
         assertEquals("ok", ok.get("status"));
         fake.failPing = true;
-        Map<String, Object> err = healthOf(withRedis(buildRuntime(s, healthyCp, null), fake), null);
+        Map<String, Object> err = healthOf(withRedis(buildRuntime(s, healthyCp, null), fake));
         assertEquals("error", components(err).get("redis"));
         assertEquals("degraded", err.get("status"));
     }

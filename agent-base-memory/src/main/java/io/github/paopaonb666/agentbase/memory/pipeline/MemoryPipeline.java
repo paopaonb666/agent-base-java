@@ -10,8 +10,10 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiConsumer;
 
 import io.github.paopaonb666.agentbase.core.AgentModule;
@@ -43,20 +45,12 @@ public final class MemoryPipeline {
     // ───────────────────────────── Prompt 常量 ─────────────────────────────
 
     public static final String EXTRACTION_PROMPT = """
-            你是记忆抽取器。从下面的对话转写中提取"值得跨会话记住"的信息。
-
-            只提取这些类别：
-            - 用户的身份、背景、长期目标（semantic）
-            - 用户的偏好、习惯、约束（semantic）
-            - 对话中发生的重要事件与结论（episodic）
-            - 用户明确要求记住的规则或工作方式（procedural）
-
-            不要提取：闲聊、寒暄、一次性的临时请求、对话本身的字面内容。
-            没有值得记的就返回空数组。宁缺毋滥，最多 5 条。
-
-            输出纯 JSON 数组（不要 markdown 围栏、不要解释），每条：
-            {"content": "第三人称、自包含的一句话",
-              "kind": "semantic|episodic|procedural", "salience": 0.0到1.0, "tags": ["标签"]}
+            你是记忆抽取器。从转写提取"值得跨会话记住"的信息：
+            用户身份/背景/目标与偏好/习惯/约束（semantic）、重要事件与结论（episodic）、
+            用户要求记住的规则（procedural）。不要闲聊寒暄与字面内容；宁缺毋滥，
+            最多 5 条，没有就返回空数组。输出纯 JSON 数组（不要围栏/解释），每条：
+            {"content": "第三人称自包含一句话", "kind": "semantic|episodic|procedural",
+              "salience": 0.0到1.0, "tags": ["标签"]}
 
             对话转写：
             {transcript}""";
@@ -94,6 +88,31 @@ public final class MemoryPipeline {
             输出纯 JSON（不要 markdown 围栏、不要解释）：
             {"op": "ADD|UPDATE|DELETE|NONE",
               "memory_id": "仅 UPDATE/DELETE 需要", "content": "仅 UPDATE/ADD 的最终内容"}""";
+
+    /**
+     * 批量整合（目录 #74）：≤5 条候选合并为单次 LLM 调用——旧实现逐候选
+     * 一次调用（每轮最多 5 次 LLM + 各自一次检索），prompt 骨架重复 5 份。
+     */
+    public static final String CONSOLIDATION_BATCH_PROMPT = """
+            你是记忆整合器。对下面每条新候选记忆给出整合决策（与既有记忆保持一致：去重、纠错、剔除失效）。
+
+            新候选（带序号）：
+            {candidates}
+
+            各候选的既有相似记忆（id: 内容）：
+            {existing}
+
+            决策规则：
+            - 既有记忆已覆盖候选信息 → NONE（或内容更完整时 UPDATE 该条）
+            - 候选是既有记忆的更新/修正 → UPDATE（给出修正后的完整 content）
+            - 候选与某条既有记忆直接矛盾（信息已失效，如"已换工作"）→ DELETE 该条；
+              只 DELETE 还是"DELETE+ADD"按信息价值判断
+            - 全新的信息 → ADD
+
+            输出纯 JSON 数组（不要 markdown 围栏、不要解释），每条候选恰好一项：
+            [{"index": 0, "op": "ADD|UPDATE|DELETE|NONE",
+               "memory_id": "仅 UPDATE/DELETE 需要", "content": "仅 UPDATE/ADD 的最终内容"},
+             ...]""";
 
     public static final String PROFILE_MERGE_PROMPT = """
             你是用户画像维护器。把新事实合并进既有画像 JSON。
@@ -170,6 +189,9 @@ public final class MemoryPipeline {
 
     /** 一条抽取候选。 */
     public record Candidate(String content, String kind, double salience, List<String> tags) {}
+
+    /** 批量整合的单条结果（候选 + 实际执行的 op）。 */
+    public record ConsolidationResult(Candidate candidate, String op) {}
 
     /** 通配 Map → String 键 Map（Jackson 解析产物；键原样转 String）。 */
     private static Map<String, Object> asStringMap(Map<?, ?> map) {
@@ -345,8 +367,10 @@ public final class MemoryPipeline {
                 // 纯 tool_calls 的 AI 消息（无文本）没有转写价值。
                 lines.add("助手：" + text);
             } else if (message instanceof ToolExecutionResultMessage tool) {
+                // 目录 #84：工具行截 120——工具密集轮次中工具内容挤占
+                // 8000 字符预算、挤掉真实对话。
                 lines.add("工具[" + tool.toolName() + "]："
-                        + CharMetrics.head(text, 300));
+                        + CharMetrics.head(text, 120));
             }
         }
         String transcript = String.join("\n", lines);
@@ -398,11 +422,16 @@ public final class MemoryPipeline {
             }
             double salience;
             try {
-                salience = Math.min(Math.max(Double.parseDouble(
-                        String.valueOf(map.getOrDefault("salience", "0.5"))), 0.0), 1.0);
+                salience = Double.parseDouble(
+                        String.valueOf(map.getOrDefault("salience", "0.5")));
             } catch (NumberFormatException e) {
                 salience = 0.5;
             }
+            // W10：NaN 的 min/max 恒 NaN——落库后该记忆永久缺席召回。
+            if (Double.isNaN(salience)) {
+                salience = 0.5;
+            }
+            salience = Math.min(Math.max(salience, 0.0), 1.0);
             List<String> tags = new ArrayList<>();
             if (map.get("tags") instanceof List<?> rawTags) {
                 for (Object tag : rawTags) {
@@ -496,49 +525,15 @@ public final class MemoryPipeline {
      * 关闭。Java 先行单边增强（Python 侧无此层）。
      */
     public String consolidate(Candidate candidate, String userId, String agentId, String threadId) {
-        if (settings.memory.sensitiveContentFilter) {
-            long started = System.nanoTime();
-            List<String> rules = io.github.paopaonb666.agentbase.memory.textkit.SensitiveContentPolicy
-                    .INSTANCE.violations(candidate.content());
-            if (!rules.isEmpty()) {
-                long durationMs = (System.nanoTime() - started) / 1_000_000;
-                ops.recordOp("consolidate", userId, agentId, threadId,
-                        Map.of("rules", String.join(",", rules), "op", "REJECTED"),
-                        "rejected", "", durationMs);
-                LOG.info("memory: 候选记忆命中敏感内容红线（{}），已拒绝入库", String.join(",", rules));
-                return "REJECTED";
-            }
+        String rejected = sensitiveReject(candidate, userId, agentId, threadId);
+        if (rejected != null) {
+            return rejected;
         }
         List<io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.ScoredMemory> similar =
                 ops.search(userId, agentId, candidate.content(), 3);
-        // 去重硬阈值预筛（#38）：候选与既有记忆最高余弦 > 阈值 → 内容几乎
-        // 相同，直接 NONE 不烧 LLM 裁决；预筛命中落审计（op=consolidate +
-        // detail.prefilter=dedup_skip，写 max_sim 数值不落原文）。降级路径
-        // （任一侧无向量）跳过预筛、照旧进 LLM——行为与旧一致。
-        if (settings.memory.dedupPrefilter && !similar.isEmpty()) {
-            List<Float> candidateVector = ops.embedCandidate(candidate.content());
-            if (candidateVector != null) {
-                double maxSim = -1.0;
-                String matchedId = null;
-                for (var item : similar) {
-                    Double sim = io.github.paopaonb666.agentbase.memory.retrieval.Retrieval
-                            .cosineSimilarity(candidateVector,
-                                    io.github.paopaonb666.agentbase.memory.store.Models
-                                            .decodeEmbedding(item.record().embedding()));
-                    if (sim != null && sim > maxSim) {
-                        maxSim = sim;
-                        matchedId = item.record().memoryId();
-                    }
-                }
-                if (maxSim > settings.memory.dedupSkipCosine) {
-                    ops.recordOp("consolidate", userId, agentId, threadId,
-                            Map.of("op", "NONE", "prefilter", "dedup_skip",
-                                    "max_sim", String.format(java.util.Locale.ROOT, "%.4f", maxSim),
-                                    "matched_memory_id", matchedId == null ? "" : matchedId),
-                            "ok", "", 0);
-                    return "NONE";
-                }
-            }
+        String prefiltered = dedupPrefilter(candidate, similar, userId, agentId, threadId);
+        if (prefiltered != null) {
+            return prefiltered;
         }
         StringBuilder existing = new StringBuilder();
         for (var item : similar) {
@@ -565,7 +560,238 @@ public final class MemoryPipeline {
         if (!(parsed instanceof Map<?, ?> rawParsed)) {
             throw new IllegalArgumentException("整合输出不是 JSON 对象");
         }
-        Map<String, Object> map = asStringMap(rawParsed);
+        return applyDecision(asStringMap(rawParsed), candidate, userId, agentId, threadId);
+    }
+
+    /**
+     * 批量整合（目录 #74）：全部候选合并进单次 LLM 调用。
+     *
+     * <p>每条候选仍各自做一次相似检索（冲突上下文是候选特定的），但裁决
+     * 合并为一次调用——prompt 骨架从 ≤5 份并成 1 份。输出解析失败回退
+     * 逐候选路径（保底，绝不因批量格式问题丢候选）。Java 单边扩展保持：
+     * 敏感内容红线（#48）与去重预筛（#38）在进批量 LLM 前逐候选生效。
+     */
+    public List<ConsolidationResult> consolidateBatch(List<Candidate> candidates,
+                                                      String userId, String agentId,
+                                                      String threadId) {
+        ConsolidationResult[] ordered = new ConsolidationResult[candidates.size()];
+        List<Candidate> pending = new ArrayList<>();
+        List<Integer> pendingIndices = new ArrayList<>();
+        List<List<io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.ScoredMemory>> pendingSimilar =
+                new ArrayList<>();
+        for (int i = 0; i < candidates.size(); i++) {
+            Candidate candidate = candidates.get(i);
+            String rejected = sensitiveReject(candidate, userId, agentId, threadId);
+            if (rejected != null) {
+                ordered[i] = new ConsolidationResult(candidate, rejected);
+                continue;
+            }
+            List<io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.ScoredMemory> similar =
+                    ops.search(userId, agentId, candidate.content(), 3);
+            String prefiltered = dedupPrefilter(candidate, similar, userId, agentId, threadId);
+            if (prefiltered != null) {
+                ordered[i] = new ConsolidationResult(candidate, prefiltered);
+                continue;
+            }
+            pending.add(candidate);
+            pendingIndices.add(i);
+            pendingSimilar.add(similar);
+        }
+        if (pending.isEmpty()) {
+            return List.of(ordered);
+        }
+        StringBuilder candidateBlocks = new StringBuilder();
+        StringBuilder existingBlocks = new StringBuilder();
+        for (int i = 0; i < pending.size(); i++) {
+            Candidate candidate = pending.get(i);
+            if (i > 0) {
+                candidateBlocks.append('\n');
+                existingBlocks.append('\n');
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("content", candidate.content());
+            payload.put("kind", candidate.kind());
+            String json;
+            try {
+                json = io.github.paopaonb666.agentbase.memory.textkit.PyJson.dumps(payload);
+            } catch (Exception e) {
+                json = "{\"content\": \"" + candidate.content() + "\"}";
+            }
+            candidateBlocks.append('[').append(i).append("] ").append(json);
+            existingBlocks.append('[').append(i).append("] ");
+            List<io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.ScoredMemory> similar =
+                    pendingSimilar.get(i);
+            if (similar.isEmpty()) {
+                existingBlocks.append("（无）");
+            } else {
+                for (int j = 0; j < similar.size(); j++) {
+                    if (j > 0) {
+                        existingBlocks.append('\n');
+                    }
+                    existingBlocks.append(similar.get(j).record().memoryId())
+                            .append(": ").append(similar.get(j).record().content());
+                }
+            }
+        }
+        String raw = complete(CONSOLIDATION_BATCH_PROMPT
+                .replace("{candidates}", candidateBlocks.toString())
+                .replace("{existing}", existingBlocks.toString()), decisionFast());
+        Object parsed = null;
+        try {
+            parsed = parseJsonBlock(raw);
+        } catch (Exception ignored) {
+            // 解析失败走下方回退——绝不让候选因批量格式问题丢失
+        }
+        List<?> decisions = null;
+        if (parsed instanceof List<?> list) {
+            decisions = list;
+        } else if (parsed instanceof Map<?, ?> map && map.containsKey("op")
+                && pending.size() == 1) {
+            // 容错：仅单候选时模型可能沿用单对象旧格式——按候选序号 0 处理；
+            // 多候选的裸对象无法确定归属（W5：此前强按 index=0 裁决，其余
+            // 候选静默丢弃），走逐候选回退。
+            Map<String, Object> single = asStringMap(map);
+            single.put("index", 0);
+            decisions = List.of(single);
+        }
+        if (decisions == null || decisions.isEmpty()) {
+            LOG.warn("memory: 批量整合输出不是 JSON 数组，回退逐候选路径");
+            for (int i = 0; i < pending.size(); i++) {
+                Candidate candidate = pending.get(i);
+                String op = consolidate(candidate, userId, agentId, threadId);
+                ordered[pendingIndices.get(i)] = new ConsolidationResult(candidate, op);
+            }
+            return List.of(ordered);
+        }
+        Map<Integer, Map<String, Object>> byIndex = new LinkedHashMap<>();
+        for (Object item : decisions) {
+            if (!(item instanceof Map<?, ?> rawItem)) {
+                continue;
+            }
+            Map<String, Object> map = asStringMap(rawItem);
+            int index;
+            try {
+                index = Integer.parseInt(String.valueOf(map.getOrDefault("index", "-1")).strip());
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (index >= 0 && index < pending.size()) {
+                byIndex.put(index, map);
+            }
+        }
+        for (int i = 0; i < pending.size(); i++) {
+            Candidate candidate = pending.get(i);
+            Map<String, Object> decision = byIndex.getOrDefault(i, Map.of("op", "NONE"));
+            if ("ADD".equalsIgnoreCase(String.valueOf(decision.getOrDefault("op", "")))) {
+                // W6：批内去重——裁决期检索先于全部落库，同轮相近候选互不
+                // 可见；落库前按当前库面重查一次，强相似（≥ 全额门槛）降级 NONE。
+                List<io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.ScoredMemory> similar =
+                        ops.search(userId, agentId, candidate.content(), 1);
+                if (similar != null && !similar.isEmpty()
+                        && similar.get(0).score() >= settings.memory.recallMinScore
+                        && stronglySimilar(candidate.content(),
+                                similar.get(0).record().content())) {
+                    decision = Map.of("op", "NONE");
+                }
+            }
+            String op = applyDecision(decision, candidate, userId, agentId, threadId);
+            ordered[pendingIndices.get(i)] = new ConsolidationResult(candidate, op);
+        }
+        return List.of(ordered);
+    }
+
+    /**
+     * W6 批内去重的「强相似」词面校验：Java 混合分是 RRF 通道排名（单通道
+     * 第一名即贡献 1.0），仅凭总分 ≥ 门槛会把只共享一个二元组的无关记忆
+     * 误判为重复（如场景语料中的「数据库」）。在总分过门后再要求词项重叠
+     * 系数 ≥ 0.5（交集 / 较小集合），既保留同轮近重复候选的降级，又避免
+     * 关键词通道相对排名造成的误杀。
+     */
+    private static boolean stronglySimilar(String candidate, String existing) {
+        if (candidate == null || existing == null) {
+            return false;
+        }
+        String a = candidate.strip();
+        String b = existing.strip();
+        if (a.isEmpty() || b.isEmpty()) {
+            return false;
+        }
+        if (a.equals(b)) {
+            return true;
+        }
+        Set<String> left = new LinkedHashSet<>(
+                io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.tokenize(a));
+        Set<String> right = new LinkedHashSet<>(
+                io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.tokenize(b));
+        if (left.isEmpty() || right.isEmpty()) {
+            return false;
+        }
+        int common = 0;
+        for (String token : left) {
+            if (right.contains(token)) {
+                common++;
+            }
+        }
+        return (double) common / Math.min(left.size(), right.size()) >= 0.5;
+    }
+
+    /** 敏感内容红线（#48）：命中即记 rejected 审计并返回 REJECTED；未命中返回 null。 */
+    private String sensitiveReject(Candidate candidate, String userId, String agentId,
+                                   String threadId) {
+        if (!settings.memory.sensitiveContentFilter) {
+            return null;
+        }
+        long started = System.nanoTime();
+        List<String> rules = io.github.paopaonb666.agentbase.memory.textkit.SensitiveContentPolicy
+                .INSTANCE.violations(candidate.content());
+        if (rules.isEmpty()) {
+            return null;
+        }
+        long durationMs = (System.nanoTime() - started) / 1_000_000;
+        ops.recordOp("consolidate", userId, agentId, threadId,
+                Map.of("rules", String.join(",", rules), "op", "REJECTED"),
+                "rejected", "", durationMs);
+        LOG.info("memory: 候选记忆命中敏感内容红线（{}），已拒绝入库", String.join(",", rules));
+        return "REJECTED";
+    }
+
+    /** 去重硬阈值预筛（#38）：命中返回 NONE 并落审计；未命中/旁路返回 null。 */
+    private String dedupPrefilter(Candidate candidate,
+                                  List<io.github.paopaonb666.agentbase.memory.retrieval.Retrieval.ScoredMemory> similar,
+                                  String userId, String agentId, String threadId) {
+        if (!settings.memory.dedupPrefilter || similar.isEmpty()) {
+            return null;
+        }
+        List<Float> candidateVector = ops.embedCandidate(candidate.content());
+        if (candidateVector == null) {
+            return null;
+        }
+        double maxSim = -1.0;
+        String matchedId = null;
+        for (var item : similar) {
+            Double sim = io.github.paopaonb666.agentbase.memory.retrieval.Retrieval
+                    .cosineSimilarity(candidateVector,
+                            io.github.paopaonb666.agentbase.memory.store.Models
+                                    .decodeEmbedding(item.record().embedding()));
+            if (sim != null && sim > maxSim) {
+                maxSim = sim;
+                matchedId = item.record().memoryId();
+            }
+        }
+        if (maxSim <= settings.memory.dedupSkipCosine) {
+            return null;
+        }
+        ops.recordOp("consolidate", userId, agentId, threadId,
+                Map.of("op", "NONE", "prefilter", "dedup_skip",
+                        "max_sim", String.format(java.util.Locale.ROOT, "%.4f", maxSim),
+                        "matched_memory_id", matchedId == null ? "" : matchedId),
+                "ok", "", 0);
+        return "NONE";
+    }
+
+    /** 把单条整合决策落库（consolidate 与 consolidateBatch 共用）。 */
+    private String applyDecision(Map<String, Object> map, Candidate candidate,
+                                 String userId, String agentId, String threadId) {
         String op = String.valueOf(map.getOrDefault("op", "NONE")).toUpperCase(java.util.Locale.ROOT);
         if (!DECISION_OPS.contains(op)) {
             op = "NONE";
@@ -628,9 +854,9 @@ public final class MemoryPipeline {
         }
         String profileJson;
         try {
-            // json.dumps(profile, ensure_ascii=False, indent=1) 形态（1 空格
-            // 缩进 + ",\n" + ": "），与 Python pipeline.py 的 merge prompt 逐位一致。
-            profileJson = io.github.paopaonb666.agentbase.memory.textkit.PyJson.dumpsIndent(profile, 1);
+            // 目录 #78：json.dumps(profile, ensure_ascii=False, separators=(",", ":"))
+            // 紧凑序列化（此前 indent=1 每轮发完整画像含缩进换行）。
+            profileJson = io.github.paopaonb666.agentbase.memory.textkit.PyJson.dumpsCompact(profile);
         } catch (Exception e) {
             profileJson = "{}";
         }
@@ -664,18 +890,77 @@ public final class MemoryPipeline {
      * （自由文本原样存储、空响应 no-op）逐字节可回退。
      */
     public boolean updateSummary(String userId, String agentId, String threadId, String transcript) {
+        return updateSummary(userId, agentId, threadId, transcript, null);
+    }
+
+    /**
+     * 滚动摘要（目录 #76/#77）：{@code messages} 在位时按 prior 的
+     * {@code covered_message_count} 把转写切到新增段——只摘要增量 + prior，
+     * 不再每轮全量重算；未覆盖消息数 &lt; {@code summary_min_new_messages}
+     * 时直接跳过（避免重复计算的门槛，不是对话轮次上限）。{@code messages}
+     * 缺席（夜间批等调用方）保持旧的全量语义。
+     */
+    public boolean updateSummary(String userId, String agentId, String threadId, String transcript,
+                                 List<ChatMessage> messages) {
         var prior = ops.getSummary(userId, threadId);
+        List<ChatMessage> coveredMsgs = null;
+        if (messages != null) {
+            coveredMsgs = new ArrayList<>();
+            for (ChatMessage message : messages) {
+                if (!io.github.paopaonb666.agentbase.core.context.ContextEngine
+                        .isInjectedSystem(message)) {
+                    coveredMsgs.add(message);
+                }
+            }
+        }
+        int coveredNew = coveredMsgs != null
+                ? coveredMsgs.size()
+                : (prior == null ? 0 : prior.coveredMessageCount());
+        String effectiveTranscript = transcript;
+        String priorText = prior == null ? "（空）" : prior.summary();
+        if (coveredMsgs != null && prior != null) {
+            int priorCovered = prior.coveredMessageCount();
+            if (priorCovered > coveredMsgs.size()) {
+                // W4：口径漂移（回退/重写致基线比当前分支长）——重置基线
+                // 并丢弃旧摘要，全量重摘（钳制只会让增量恒 0、摘要停摆）。
+                priorCovered = 0;
+                priorText = "（空）";
+                effectiveTranscript = renderTranscript(coveredMsgs,
+                        settings.memory.extractionMaxInputChars);
+                if (effectiveTranscript.strip().isEmpty()) {
+                    return false;
+                }
+            } else {
+                if (coveredMsgs.size() - priorCovered < settings.memory.summaryMinNewMessages) {
+                    return false;
+                }
+                int from = priorCovered;
+                effectiveTranscript = renderTranscript(
+                        coveredMsgs.subList(from, coveredMsgs.size()),
+                        settings.memory.extractionMaxInputChars);
+                if (effectiveTranscript.strip().isEmpty()) {
+                    return false;
+                }
+            }
+        } else if (coveredMsgs != null) {
+            // W1：首建摘要——调用方 transcript 是尾部窗口，改为全量转写，
+            // 覆盖数与内容一致。
+            effectiveTranscript = renderTranscript(coveredMsgs,
+                    settings.memory.extractionMaxInputChars);
+            if (effectiveTranscript.strip().isEmpty()) {
+                return false;
+            }
+        }
         String raw = complete(SUMMARY_PROMPT
-                .replace("{prior}", prior == null ? "（空）" : prior.summary())
-                .replace("{transcript}", transcript), bulkFast());
+                .replace("{prior}", priorText)
+                .replace("{transcript}", effectiveTranscript), bulkFast());
         String text = structuredSummaryText(raw);
         if (text.isEmpty()) {
             return false;
         }
-        var priorCount = prior == null ? 0 : prior.coveredMessageCount();
         ops.upsertSummary(new io.github.paopaonb666.agentbase.memory.store.Models.SessionSummary(
                 userId, threadId, CharMetrics.head(text, 1000),
-                agentId, priorCount, io.github.paopaonb666.agentbase.memory.store.Models.now()));
+                agentId, coveredNew, io.github.paopaonb666.agentbase.memory.store.Models.now()));
         return true;
     }
 
@@ -702,6 +987,16 @@ public final class MemoryPipeline {
      */
     public Map<String, Object> captureTurn(String userId, String agentId, String threadId,
                                            String transcript, int humanCount, boolean force) {
+        return captureTurn(userId, agentId, threadId, transcript, humanCount, force, null);
+    }
+
+    /**
+     * 带全量消息的 captureTurn 变体（目录 #76）：{@code messages} 供摘要
+     * 增量切片按 covered 计数切新增段；缺席时摘要保持全量语义。
+     */
+    public Map<String, Object> captureTurn(String userId, String agentId, String threadId,
+                                           String transcript, int humanCount, boolean force,
+                                           List<ChatMessage> messages) {
         Map<String, Object> detail = new LinkedHashMap<>();
         detail.put("candidates", 0);
         Map<String, Object> opsMap = new LinkedHashMap<>();
@@ -751,7 +1046,9 @@ public final class MemoryPipeline {
                     List<String> summary = new ArrayList<>();
                     for (Object item : list) {
                         String text = item instanceof Candidate c
-                                ? c.content() : String.valueOf(item);
+                                ? c.content()
+                                : item instanceof ConsolidationResult r
+                                        ? r.candidate().content() : String.valueOf(item);
                         summary.add(io.github.paopaonb666.agentbase.core.text.CharMetrics
                                 .head(text, 120));
                     }
@@ -765,7 +1062,9 @@ public final class MemoryPipeline {
         }
         Step<Object> step = new Step<>();
 
-        // 1) 抽取 + 逐条整合（合并计为一次 extract 审计 + 各 consolidate）。
+        // 1) 抽取 + 批量整合（合并计为一次 extract 审计 + 一次 consolidate
+        // 审计——目录 #74：候选裁决合并为单次 LLM 调用，解析失败自动回退
+        // 逐候选路径）。
         if (force || settings.memory.captureEnabled) {
             @SuppressWarnings("unchecked")
             List<Candidate> extracted = (List<Candidate>) step.run("extract",
@@ -786,10 +1085,15 @@ public final class MemoryPipeline {
                     }
                 }
                 List<String> accepted = new ArrayList<>();
-                for (Candidate candidate : extracted) {
-                    String op = (String) step.run("consolidate",
-                            () -> consolidate(candidate, userId, agentId, threadId));
-                    if (op != null) {
+                final List<Candidate> toConsolidate = extracted;
+                @SuppressWarnings("unchecked")
+                List<ConsolidationResult> results = (List<ConsolidationResult>) step.run(
+                        "consolidate",
+                        () -> consolidateBatch(toConsolidate, userId, agentId, threadId));
+                if (results != null) {
+                    for (ConsolidationResult result : results) {
+                        Candidate candidate = result.candidate();
+                        String op = result.op();
                         opsMap.put(candidate.content().substring(0,
                                 Math.min(candidate.content().length(), 50)), op);
                         if ("ADD".equals(op) || "UPDATE".equals(op)) {
@@ -809,7 +1113,7 @@ public final class MemoryPipeline {
         if (settings.memory.summaryEnabled
                 && humanCount >= settings.memory.summaryTriggerMessages) {
             Object updated = step.run("summary",
-                    () -> updateSummary(userId, agentId, threadId, transcript));
+                    () -> updateSummary(userId, agentId, threadId, transcript, messages));
             detail.put("summary_updated", Boolean.TRUE.equals(updated));
         }
         return detail;

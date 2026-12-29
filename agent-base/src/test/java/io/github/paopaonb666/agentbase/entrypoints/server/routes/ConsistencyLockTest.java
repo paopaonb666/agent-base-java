@@ -10,10 +10,8 @@ import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
 import io.github.paopaonb666.agentbase.entrypoints.server.WebFilters;
 import io.github.paopaonb666.agentbase.extensions.Observability;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -40,15 +38,6 @@ class ConsistencyLockTest {
     private static final AuthBackends.AuthBackend PASS_THROUGH_AUTH =
             (userId, sig, ts, nonce, settings) ->
                     userId == null || userId.isEmpty() ? "default" : userId;
-
-    private static ObjectProvider<CostGovernor> providerOf(CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override public CostGovernor getObject() { return governor; }
-            @Override public CostGovernor getObject(Object... args) { return governor; }
-            @Override public CostGovernor getIfAvailable() { return governor; }
-            @Override public CostGovernor getIfUnique() { return governor; }
-        };
-    }
 
     private static AgentRuntime runtime(Map<String, AgentModule> modules) throws Exception {
         Constructor<AgentRuntime> ctor = AgentRuntime.class.getDeclaredConstructor(
@@ -81,7 +70,7 @@ class ConsistencyLockTest {
     @Test
     void modulesEndpointReturnsNameDescriptionWithSupervisorAppended() throws Exception {
         AgentRuntime runtime = runtime(Map.of("chat", moduleReturning(Mockito.mock(CompiledGraph.class))));
-        SystemRoutes routes = new SystemRoutes(runtime, new AuthBackends.HmacHeaderAuth(), providerOf(null));
+        SystemRoutes routes = new SystemRoutes(runtime, new AuthBackends.HmacHeaderAuth());
 
         @SuppressWarnings("unchecked")
         Map<String, Object> body = (Map<String, Object>) routes.listModules();
@@ -109,7 +98,7 @@ class ConsistencyLockTest {
         CompiledGraph busy = Mockito.mock(CompiledGraph.class);
         when(busy.isThreadBusy(any())).thenReturn(true);
         AgentRuntime runtime = runtime(Map.of("chat", moduleReturning(busy)));
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
 
         MockHttpServletResponse response = new MockHttpServletResponse();
         HttpError error = org.junit.jupiter.api.Assertions.assertThrows(HttpError.class,

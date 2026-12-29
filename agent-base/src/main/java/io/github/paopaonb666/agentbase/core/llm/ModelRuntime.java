@@ -20,8 +20,8 @@ import java.util.function.Consumer;
  *       实现方在"快档 + 绑定工具"场景可回退非流式（对应
  *       _ToolSafeStreamChatOpenAI：规避 SiliconFlow GLM-4-9B 流式
  *       tool_calls 协议违规——单 delta 直达，行为等价）。</li>
- *   <li><b>usage 钩子</b>：所有调用结束都回调 usageSink（成本计量的
- *       唯一入口，对应 CostMeterHandler.on_llm_end）。</li>
+ *   <li><b>usage 钩子</b>：所有调用结束都回调 usageSink（LLM 用量观测的
+ *       唯一入口，对应 Python LlmUsageMeter.on_llm_end）。</li>
  * </ul>
  */
 public interface ModelRuntime {
@@ -62,11 +62,10 @@ public interface ModelRuntime {
     }
 
     /**
-     * 档位标识（"main" / "fast"，#340）：LLM_TOKEN_FACTOR 对账指标的
-     * 分面之一——estimated_input 观测（llm_tokens_total{kind=
-     * "estimated_input"}）以它与 cost_usage 的 profile 列对齐，校准结论
-     * 按档位分面成立（主力/快档的 provider 分词偏差各自独立）。透明层
-     * 必须委托（与 tokenFactor / contextWindowTokens 同契约），缺省主档。
+     * 档位标识（"main" / "fast"）：LLM 用量观测（llm_tokens_total /
+     * llm_calls_total）与窗口压力（llm_context_pressure）的 profile 分面
+     * 来源，主力/快档的 provider 分词偏差各自独立。透明层必须委托（与
+     * tokenFactor / contextWindowTokens 同契约），缺省主档。
      */
     default String profile() {
         return "main";

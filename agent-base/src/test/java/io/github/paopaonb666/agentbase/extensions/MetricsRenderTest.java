@@ -8,7 +8,6 @@ import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.SystemRoutes;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.ResponseEntity;
 
 import java.util.List;
@@ -143,7 +142,7 @@ class MetricsRenderTest {
     void registerNamesEnablesUnknownToolDriftWarning() {
         // #33：装配期闭集（registerNames，幂等合并）是工具指标基数的主
         // 防线；未注册名照常按原名计数、不抛错（指标层不能成为故障点），
-        // 每名仅 WARN 一次（漂移探测，WARN 断言模式抄 CostMeterTest）。
+        // 每名仅 WARN 一次（漂移探测）。
         String known = uniq("known");
         String unknown = uniq("unknown");
         Metrics.ToolMetrics toolMetrics = new Metrics.ToolMetrics();
@@ -198,7 +197,7 @@ class MetricsRenderTest {
                 "tool_executions_total{tool=\"" + tool + "\",outcome=\"ok\"} 1"));
     }
 
-    /** WARN 计数（CostMeterTest 模式）：按级别与消息片段过滤。 */
+    /** WARN 计数：按级别与消息片段过滤。 */
     private static long warnCount(ListAppender<ILoggingEvent> appender, String contains) {
         return appender.list.stream()
                 .filter(e -> e.getLevel() == Level.WARN)
@@ -220,43 +219,30 @@ class MetricsRenderTest {
     }
 
     @Test
-    void costRendersTokenTotalsAndCostLine() {
-        String model = "gpt-x-" + System.nanoTime();
-        String profile = "main";
-        Metrics.CostMetrics cost = new Metrics.CostMetrics();
-        cost.observeTokens(model, profile, "input", 120);
-        cost.observeTokens(model, profile, "output", 80);
-        cost.observeCost(1.25);
-        String body = cost.renderCostMetrics();
-        assertTrue(body.contains(
-                "llm_tokens_total{model=\"" + model + "\",profile=\"" + profile
-                        + "\",kind=\"input\"} 120"));
-        assertTrue(body.contains(
-                "llm_tokens_total{model=\"" + model + "\",profile=\"" + profile
-                        + "\",kind=\"output\"} 80"));
-        assertTrue(body.contains("llm_cost_cny_total 1.250000"));
-        // llm_cost_cny_total 是进程级累计（不按 model 分解）：锁定行形状。
-        assertTrue(Pattern.compile("llm_cost_cny_total \\d+\\.\\d{6}").matcher(body).find());
+    void llmMetricsRendersTokensAndCallsInSortedOrder() {
+        // 行形状：tokens 按 (profile, direction) 字典序、calls 按 profile
+        // 字典序；direction 标签在前、profile 在后；空 map 渲染 ""。
+        assertEquals("", new Metrics.LlmMetrics().renderLlmMetrics());
+        Metrics.LlmMetrics llm = new Metrics.LlmMetrics();
+        llm.observe("main", 120, 80);
+        llm.observe("fast", 0, 0);
+        llm.observe("main", 0, 0);
+        String body = llm.renderLlmMetrics();
+        assertEquals(
+                "llm_tokens_total{direction=\"input\",profile=\"main\"} 120\n"
+                        + "llm_tokens_total{direction=\"output\",profile=\"main\"} 80\n"
+                        + "llm_calls_total{profile=\"fast\"} 1\n"
+                        + "llm_calls_total{profile=\"main\"} 2\n",
+                body);
     }
 
     @Test
-    void estimatedInputKindRendersAsTokenTotalLine() {
-        // #340 对账位：kind 集合开放（KEY_ORDER 是逐元素字典序排序，非封闭
-        // 枚举）——estimated_input 按既有行形状渲染（与 input/output 同
-        // 模板），是 LangChain4jRuntime 发射的运维对账指标（与 kind="input"
-        // 按 {model, profile} 对照校准 LLM_TOKEN_FACTOR）。
-        String model = "gpt-est-" + System.nanoTime();
-        Metrics.CostMetrics cost = new Metrics.CostMetrics();
-        cost.observeTokens(model, "fast", "estimated_input", 42);
-        cost.observeTokens(model, "fast", "input", 100);
-        String body = cost.renderCostMetrics();
-        assertTrue(body.contains(
-                "llm_tokens_total{model=\"" + model + "\",profile=\"fast\",kind=\"estimated_input\"} 42"));
-        assertTrue(body.contains(
-                "llm_tokens_total{model=\"" + model + "\",profile=\"fast\",kind=\"input\"} 100"));
-        // 字典序：estimated_input 排在 input 之前（e < i）。
-        assertTrue(body.indexOf("kind=\"estimated_input\"") < body.indexOf("kind=\"input\"}"),
-                "KEY_ORDER 逐元素字典序：estimated_input 行在前");
+    void llmMetricsRejectsUnknownProfile() {
+        Metrics.LlmMetrics llm = new Metrics.LlmMetrics();
+        IllegalArgumentException error = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class, () -> llm.observe("turbo", 1, 1));
+        assertTrue(error.getMessage().contains("turbo"), error.getMessage());
+        assertEquals("", llm.renderLlmMetrics(), "非法 profile 不静默建键");
     }
 
     // ── 缓做池 #19：上下文窗口压力仪表（llm_context_pressure） ─────────────
@@ -316,51 +302,25 @@ class MetricsRenderTest {
     }
 
     @Test
-    void metricsEndpointConcatenatesAllFourSections() {
+    void metricsEndpointConcatenatesAllSections() {
         String route = uniq("/v1/concat/");
         Metrics.http().observe("GET", route, 200, 0.01);
         String tool = uniq("t");
         Metrics.tool().observeTool(tool, "ok", 0.01);
         String op = uniq("o");
         Metrics.memory().observe(op, "ok", 0.01);
-        String model = uniq("m");
-        Metrics.cost().observeTokens(model, "main", "input", 7);
+        Metrics.llm().observe("main", 7, 0);
 
-        SystemRoutes routes = new SystemRoutes(null, new AuthBackends.HmacHeaderAuth(), providerOf(null));
+        SystemRoutes routes = new SystemRoutes(null, new AuthBackends.HmacHeaderAuth());
         ResponseEntity<String> response = routes.metrics();
         String body = response.getBody();
         assertTrue(body.contains("http_requests_total{method=\"GET\",route=\"" + route + "\""));
         assertTrue(body.contains("tool_executions_total{tool=\"" + tool + "\""));
         assertTrue(body.contains("memory_operations_total{op=\"" + op + "\""));
-        assertTrue(body.contains("llm_tokens_total{model=\"" + model + "\""));
-        assertTrue(body.contains("llm_cost_cny_total"));
+        assertTrue(body.contains("llm_tokens_total{direction=\"input\",profile=\"main\"}"));
+        assertTrue(body.contains("llm_calls_total{profile=\"main\"}"));
         assertEquals("text/plain;version=0.0.4;charset=utf-8",
                 response.getHeaders().getContentType().toString());
-    }
-
-    private static ObjectProvider<io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor>
-            providerOf(io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getObject() {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getObject(Object... args) {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getIfAvailable() {
-                return governor;
-            }
-
-            @Override
-            public io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor getIfUnique() {
-                return governor;
-            }
-        };
     }
 
     @Test

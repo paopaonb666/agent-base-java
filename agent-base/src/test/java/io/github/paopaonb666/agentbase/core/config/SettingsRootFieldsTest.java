@@ -53,40 +53,26 @@ class SettingsRootFieldsTest {
     }
 
     @Test
-    void staleLlmHealthProbeKeyIsRejectedNotSwallowed() {
-        // #101：旧写法 LLM_HEALTH_PROBE_MODEL 会被 llm_ 前缀抬进 llm 节后
-        // 被 applyLlm 静默丢弃（「照文档配置不生效」）——现在显式拒绝并指路。
-        Settings.SettingsError error = assertThrows(Settings.SettingsError.class,
-                () -> Settings.load(Map.of("LLM_HEALTH_PROBE_MODEL", "false"), null));
-        assertTrue(error.getMessage().contains("HEALTH_PROBE_MODEL"),
-                "拒绝文案要指路正确键：" + error.getMessage());
-        // 小写同拒（lift 内部先归一小写）。
-        assertThrows(Settings.SettingsError.class,
-                () -> Settings.load(Map.of("llm_health_probe_model", "false"), null));
+    void legacyLlmHealthProbeKeyStillRoutesToObservability() {
+        // F2：旧契约键 LLM_HEALTH_PROBE_MODEL 保留生效（精确路由到
+        // observability.health_probe_model），不再被 llm_ 前缀吞掉。
+        Settings upper = Settings.load(Map.of("LLM_HEALTH_PROBE_MODEL", "true"), null);
+        assertTrue(upper.observability.healthProbeModel);
+        Settings lower = Settings.load(Map.of("llm_health_probe_model", "false"), null);
+        assertFalse(lower.observability.healthProbeModel);
     }
 
     @Test
-    void costPricesParseOnceAndNeverSilentlyZero() {
-        // #105：数值串按 Python float() 口径接受（"2" → 2.0，不是静默 0）。
+    void costEnvKeysAreIgnoredLikePythonExtraIgnore() {
+        // 成本治理模块已整体下线（对齐 Python 44c5883）：残留 COST_* env
+        // 由 pydantic extra=ignore 默认忽略，Java 侧同样不报错、不生效。
         Settings s = Settings.load(Map.of(
                 "ENV", "development",
-                "COST_PRICES_JSON", "{\"m\": {\"input_miss\": 2.5, \"input_hit\": \"1\", \"output\": 10}}"),
-                null);
-        assertEquals(Map.of("m", Map.of("input_miss", 2.5, "input_hit", 1.0, "output", 10.0)),
-                s.prices());
-        // 非数值 fail-fast（修复前 asDouble 静默回 0.0——白烧钱不可见）。
-        Settings.SettingsError bad = assertThrows(Settings.SettingsError.class,
-                () -> Settings.load(Map.of(
-                        "ENV", "development",
-                        "COST_PRICES_JSON", "{\"m\": {\"input_miss\": \"abc\"}}"), null));
-        assertTrue(bad.getMessage().contains("input_miss"), bad.getMessage());
-        // 结构错误照旧拒绝。
-        assertThrows(Settings.SettingsError.class,
-                () -> Settings.load(Map.of(
-                        "ENV", "development",
-                        "COST_PRICES_JSON", "[{\"m\": 1}]"), null));
-        // 未配置 → 空表。
-        assertEquals(Map.of(), Settings.load(Map.of("ENV", "development"), null).prices());
+                "COST_ENABLED", "true",
+                "COST_DAILY_CNY", "10",
+                "COST_ACTION", "block",
+                "COST_PRICES_JSON", "{\"m\": {\"input_miss\": 2.5}}"), null);
+        assertEquals("development", s.env);
     }
 
     @Test

@@ -117,6 +117,7 @@ public final class ExecuteNode {
                     "子任务 " + (cursor + 1) + "/" + tasks.size() + " 执行中");
 
             List<ChatMessage> inputs = subtaskInput(state, task, tasks, cursor, ctx);
+            int producedBudget = ContextEngine.resolveInputBudget(ctx.settings(), ctx.llm());
             List<ChatMessage> produced = new ArrayList<>();
             boolean exhausted = true;
             String summary = "";
@@ -125,9 +126,15 @@ public final class ExecuteNode {
             int loopThreshold = ctx.settings().agentToolLoopThreshold;
             String loopBrokenTool = null;
             for (int round = 0; round < subtaskToolRounds; round++) {
-                List<ChatMessage> callInput = new ArrayList<>(inputs.size() + produced.size());
+                // produced 单独过上下文引擎（目录 #31）：预算修剪 + 旧工具
+                // 结果折叠（#32 在 buildModelInput 内）——inputs 是精选输入
+                // （恒定前缀 + 原始 human + 变量贴尾），不与 produced 混跑
+                // 全量装配。
+                List<ChatMessage> trimmedProduced = ContextEngine.buildModelInput(
+                        produced, producedBudget, ctx.llm().tokenFactor());
+                List<ChatMessage> callInput = new ArrayList<>(inputs.size() + trimmedProduced.size());
                 callInput.addAll(inputs);
-                callInput.addAll(produced);
+                callInput.addAll(trimmedProduced);
                 AiMessage finalMessage =
                         ctx.llm().stream(callInput, specs.isEmpty() ? null : specs, nodeCtx::emitDelta);
                 if (finalMessage == null) {
@@ -329,15 +336,15 @@ public final class ExecuteNode {
     }
 
     /**
-     * 子任务输入组装：EXECUTE_SYSTEM（总目标 + 已完成结果 + 当前子任务）
-     * + 注入去重与预算修剪后的历史（对应 Python {@code _subtask_input}，
-     * 提示词文案逐字见 {@link PlannerPrompts#execute}）。条目 13：拼装收口
-     * {@link PromptComposer#assemble}（planner.execute 层，逐字节等价）。
+     * 子任务输入组装（目录 #3/#31/#54）：恒定纪律前缀 + 原始 human 消息
+     * 对象（多模态不丢）+ 变量贴尾（总目标/已完成结果/当前子任务）。
      *
-     * <p>预算推导（条目 15 / R2-F1）：execute 提示运行期才存在（含 goal 与
-     * 已完成子任务文本），SYSTEM 域扣减随节点执行走
-     * {@link ContextEngine#budgetAfterSystem}——窗口生效时提示计入预算挤占
-     * 历史体，window=0 与旧口径逐字节一致。
+     * <p>旧子任务的完整 transcript 不再进模型输入——它们只以 done 摘要
+     * 呈现（REPLAN 样式），checkpointer 全量历史仍是 recall 语义载体不动。
+     * SystemMessage 跨子任务逐字节稳定（前缀缓存地基）。goal 恒取最后一条
+     * human 消息（目录 #29：取 messages[-1] 会在第一个子任务后变成工具
+     * 输出，目标错位）。条目 13：拼装收口 {@link PromptComposer#assemble}
+     * （planner.execute 层，逐字节等价）。
      */
     private static List<ChatMessage> subtaskInput(GraphState state, Map<String, Object> task,
                                                   List<Map<String, Object>> tasks, int cursor,
@@ -356,15 +363,24 @@ public final class ExecuteNode {
             }
         }
         List<ChatMessage> messages = PlannerState.messages(state);
-        String goal = messages.isEmpty() ? "（未知）" : ContextEngine.contentText(messages.get(messages.size() - 1));
-        String prompt = PlannerPrompts.execute(
+        String goal = PlannerState.lastHumanText(messages);
+        if (goal.isEmpty()) {
+            goal = "（未知）";
+        }
+        List<ChatMessage> rest = new ArrayList<>();
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof dev.langchain4j.data.message.UserMessage lastHuman) {
+                rest.add(lastHuman);
+                break;
+            }
+        }
+        rest.add(dev.langchain4j.data.message.UserMessage.from(PlannerPrompts.executeTask(
                 goal, done.isEmpty() ? "（无）" : done.toString(),
-                PlannerState.str(task, PlannerState.GOAL));
-        int maxTokens = ContextEngine.budgetAfterSystem(ctx.settings(), ctx.llm(), prompt);
+                PlannerState.str(task, PlannerState.GOAL))));
         // 条目 13：execute 提示收口 planner.execute 层（逐字节等价：SystemMessage
         // 仍在最前；层 id/版本/token 只进日志）。graph 名字面量传入——避免
         // ExecuteNode → PlannerModule 反向依赖。
-        return PromptComposer.assemble(PromptComposer.Layer.plannerExecute(prompt), "planner",
-                ContextEngine.buildModelInput(messages, maxTokens, ctx.llm().tokenFactor()));
+        return PromptComposer.assemble(
+                PromptComposer.Layer.plannerExecute(PlannerPrompts.EXECUTE_SYSTEM), "planner", rest);
     }
 }

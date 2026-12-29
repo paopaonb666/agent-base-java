@@ -12,12 +12,8 @@ import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.ErrorCode;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostBudgetExceededException;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -49,31 +45,6 @@ class AgentsRoutesTest {
     private static final AuthBackends.AuthBackend PASS_THROUGH_AUTH =
             (userId, sig, ts, nonce, settings) ->
                     userId == null || userId.isEmpty() ? "default" : userId;
-
-    private static ObjectProvider<CostGovernor> providerOf(CostGovernor governor) {
-        return new ObjectProvider<>() {
-            @Override
-            public CostGovernor getObject() {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getObject(Object... args) {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getIfAvailable() {
-                return governor;
-            }
-
-            @Override
-            public CostGovernor getIfUnique() {
-                return governor;
-            }
-        };
-    }
-
     /** 反射构造 AgentRuntime（包私有构造器，测试专用）。 */
     private static AgentRuntime buildRuntime(Map<String, AgentModule> modules,
                                              Object checkpointer,
@@ -170,7 +141,7 @@ class AgentsRoutesTest {
     }
 
     private static AgentsRoutes route(AgentRuntime runtime) {
-        return new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(null));
+        return new AgentsRoutes(runtime, PASS_THROUGH_AUTH);
     }
 
     private static AgentsRoutes.InvokeRequest invokeBody(String message, String threadId,
@@ -217,8 +188,6 @@ class AgentsRoutesTest {
         AgentsRoutes routes = route(runtime);
 
         for (AgentsRoutes.InvokeRequest bad : List.of(
-                invokeBody(null, null, null, null, null),          // message 缺失
-                invokeBody("", null, null, null, null),            // message 空
                 invokeBody("hi", "bad id!", null, null, null),     // thread_id 非法字符
                 invokeBody("hi", null, List.of("a", "b", "c", "d", "e", "f"), null, null), // >5
                 invokeBody("hi", null, null, "research", null),    // mode 非法
@@ -237,6 +206,27 @@ class AgentsRoutesTest {
         for (String profile : io.github.paopaonb666.agentbase.core.llm.LlmFactory.PROFILES) {
             assertTrue(profileError.getMessage().contains(profile), profileError.getMessage());
         }
+    }
+
+    @Test
+    void invokeEmptyMessageGives400UnlessRegenerate() throws Exception {
+        // 对齐 Python：message 允许空串（regenerate 重发树上既有 human 原文），
+        // 非 regenerate 的空消息在路由后以 400 拒绝（不是 422 校验错误）。
+        AgentRuntime runtime = buildRuntime(Map.of("chat", stubModule("chat")),
+                new InMemoryCheckpointer(), null, null, null, null, null);
+        AgentsRoutes routes = route(runtime);
+        for (AgentsRoutes.InvokeRequest empty : List.of(
+                invokeBody(null, null, null, null, null),
+                invokeBody("", null, null, null, null),
+                invokeBody("   ", null, null, null, null))) {
+            HttpError error = httpErrorOf(() -> invoke(routes, "chat", empty, "u1"));
+            assertEquals(400, error.status(), error.getMessage());
+            assertEquals("消息不能为空", error.getMessage());
+        }
+        // regenerate 空消息放行（树缺席时按空路由文本走 chat 图）。
+        assertNotNull(invoke(routes, "chat",
+                new AgentsRoutes.InvokeRequest("", "regen-empty", null, "chat", null, false, null, true),
+                "u1"));
     }
 
     @Test
@@ -615,7 +605,8 @@ class AgentsRoutesTest {
                         null, null, true, 0, "扫描件无文本层", "", new byte[0]));
         List<String> blocks = AgentsRoutes.attachmentBlocks(infos);
         assertEquals(3, blocks.size());
-        assertTrue(blocks.get(0).contains("（注：以上内容因长度已截断，完整内容请用 knowledge_search 检索）"));
+        assertTrue(blocks.get(0).contains("[注意：正文已截断至 5 字符，原始共 5000 字符]"));
+        assertTrue(blocks.get(0).contains("knowledge_search"));
         assertFalse(blocks.get(1).contains("knowledge_search"));
         // 空提取走警告分支，不注入截断提示
         assertTrue(blocks.get(2).contains("扫描件无文本层"));
@@ -644,20 +635,6 @@ class AgentsRoutesTest {
         assertEquals(400, error.status());
         // 排序后 f1 在前（请求顺序是 f2,f1）。
         assertEquals("附件不存在或无权访问：f1，f2；请重新上传", error.getMessage());
-    }
-
-    @Test
-    void budgetExceededGives429BeforeStreamOpens() throws Exception {
-        CostGovernor exhausted = Mockito.mock(CostGovernor.class);
-        Mockito.doThrow(new CostBudgetExceededException("日预算已用尽"))
-                .when(exhausted).check();
-        AgentRuntime runtime = buildRuntime(Map.of("chat", stubModule("chat")),
-                null, null, null, null, null, null);
-        AgentsRoutes routes = new AgentsRoutes(runtime, PASS_THROUGH_AUTH, providerOf(exhausted));
-        HttpError error = httpErrorOf(() ->
-                invoke(routes, "chat", invokeBody("hi", null, null, null, null), "u1"));
-        assertEquals(429, error.status());
-        assertTrue(error.getMessage().contains("预算"));
     }
 
     // ── 线程端点：列表 / 属主掩蔽 / 审计 / 删除级联 ───────────────────────
@@ -1206,7 +1183,7 @@ class AgentsRoutesTest {
                 "MEMORY_ENABLED", "false"));
         AgentRuntime prodRuntime = buildRuntime(production, Map.of("chat", stubModule("chat")),
                 new InMemoryCheckpointer(), null, null, null, null, null);
-        AgentsRoutes prodRoutes = new AgentsRoutes(prodRuntime, PASS_THROUGH_AUTH, providerOf(null));
+        AgentsRoutes prodRoutes = new AgentsRoutes(prodRuntime, PASS_THROUGH_AUTH);
 
         HttpError history = httpErrorOf(() ->
                 prodRoutes.threadHistory("chat", "t1", "u1", null, null, null));
@@ -1225,8 +1202,7 @@ class AgentsRoutesTest {
         devRuntime.checkpointer().put("chat:t1",
                 new io.github.paopaonb666.agentbase.core.graph.GraphState(
                         List.of(dev.langchain4j.data.message.UserMessage.from("本地")), Map.of()));
-        Map<String, Object> out = new AgentsRoutes(devRuntime, PASS_THROUGH_AUTH,
-                providerOf(null)).listThreads("chat", 50, 0, "u1", null, null, null);
+        Map<String, Object> out = new AgentsRoutes(devRuntime, PASS_THROUGH_AUTH).listThreads("chat", 50, 0, "u1", null, null, null);
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> threads = (List<Map<String, Object>>) out.get("threads");
         assertEquals(1, threads.size());
@@ -1310,5 +1286,86 @@ class AgentsRoutesTest {
         RunRegistry.recordLastRun("planner:t-done", "u1", "run-done", "done");
         Map<String, Object> out2 = routes.threadPlan("planner", "t-done", "u1", null, null, null);
         assertEquals(Boolean.FALSE, out2.get("pending_approval"), "非暂停线程不误报");
+    }
+
+    @Test
+    void memoryInjectionOrderIsFrozenSummaryRecallHuman() throws Exception {
+        List<io.github.paopaonb666.agentbase.core.graph.GraphState> states =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        AgentModule capturing = new AgentModule() {
+            @Override public String name() { return "chat"; }
+            @Override public String description() { return "capture memory injection order"; }
+            @Override public CompiledGraph buildGraph(ModuleContext ctx) {
+                return GraphBuilder.singleNode("chat", (state, nodeCtx) -> {
+                    states.add(state);
+                    latch.countDown();
+                    return Map.of();
+                }, ctx.checkpointer());
+            }
+            @Override public List<io.github.paopaonb666.agentbase.core.tools.AgentTool> getTools() {
+                return List.of();
+            }
+        };
+        Object memory = Proxy.newProxyInstance(
+                AgentModule.MemoryServicePort.class.getClassLoader(),
+                new Class<?>[]{AgentModule.MemoryServicePort.class},
+                (proxy, method, args) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        return method.invoke(proxy, args);
+                    }
+                    return switch (method.getName()) {
+                        case "composeContext" -> "【长期记忆上下文·固定】冻结段";
+                        case "summaryContext" -> "【长期记忆·会话摘要】摘要段";
+                        case "recallContext" -> "【长期记忆上下文】召回段";
+                        case "captureReady" -> false;
+                        default -> defaultValue(method.getReturnType());
+                    };
+                });
+        AgentRuntime runtime = buildRuntime(Map.of("chat", capturing),
+                new InMemoryCheckpointer(), null, null, memory, null, null);
+        AgentsRoutes routes = route(runtime);
+        assertNotNull(invoke(routes, "chat", invokeBody("你好", "t-mem", null, null, null), "u1"));
+        assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS), "图节点应执行");
+        List<io.github.paopaonb666.agentbase.core.graph.GraphState> snapshot = List.copyOf(states);
+        assertFalse(snapshot.isEmpty());
+        List<io.github.paopaonb666.agentbase.core.graph.GraphState> last = snapshot;
+        var messages = last.get(last.size() - 1).messages();
+        assertEquals(4, messages.size(), "注入顺序：frozen → summary → recall → human");
+        assertEquals("【长期记忆上下文·固定】冻结段",
+                ((dev.langchain4j.data.message.SystemMessage) messages.get(0)).text());
+        assertEquals("【长期记忆·会话摘要】摘要段",
+                ((dev.langchain4j.data.message.SystemMessage) messages.get(1)).text());
+        assertEquals("【长期记忆上下文】召回段",
+                ((dev.langchain4j.data.message.SystemMessage) messages.get(2)).text());
+        assertEquals("你好",
+                ((dev.langchain4j.data.message.UserMessage) messages.get(3)).singleText());
+    }
+
+    @Test
+    void treeWriteFailureRollsBackFreshThreadIndex() throws Exception {
+        // C7：本次新插的索引行在树写失败时回滚（刷新型认领不回滚）。
+        var backing = new io.github.paopaonb666.agentbase.core.storage.MemoryCoreStore();
+        Object index = Proxy.newProxyInstance(
+                io.github.paopaonb666.agentbase.core.storage.CoreStore.class.getClassLoader(),
+                new Class<?>[]{io.github.paopaonb666.agentbase.core.storage.CoreStore.class},
+                (proxy, method, args) -> {
+                    if ("listNodes".equals(method.getName())) {
+                        throw new io.github.paopaonb666.agentbase.core.storage.tree.TreeNodes.TreeError(
+                                "模拟树写失败");
+                    }
+                    try {
+                        return method.invoke(backing, args);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        AgentRuntime runtime = buildRuntime(Map.of("chat", stubModule("chat")),
+                new InMemoryCheckpointer(), index, null, null, null, null);
+        AgentsRoutes routes = route(runtime);
+        HttpError error = httpErrorOf(() ->
+                invoke(routes, "chat", invokeBody("hi", "c7", null, null, null), "u1"));
+        assertEquals(400, error.status());
+        assertNull(backing.getThreadIndex("chat:c7"), "树写失败应回滚本次新插索引行");
     }
 }

@@ -112,6 +112,24 @@ public final class SseStreams {
     private SseStreams() {}
 
     /**
+     * 完成态空转流（continue 端点非 miner 图用）：只发首帧 ping 与 done，
+     * 不执行图、不调用模型——对应 Python 已完成线程 astream(None) 的空转语义。
+     */
+    public static SseEmitter openDoneOnly(String userThreadId, Events.RunTermination termination) {
+        SseEmitter emitter = new SseEmitter(0L);
+        try {
+            Events.PingEvent ping = new Events.PingEvent();
+            emitter.send(SseEmitter.event().name(Events.typeOf(ping)).data(Events.dataJson(ping)));
+            Events.DoneEvent done = new Events.DoneEvent(userThreadId, termination);
+            emitter.send(SseEmitter.event().name(Events.typeOf(done)).data(Events.dataJson(done)));
+            emitter.complete();
+        } catch (Exception e) {
+            emitter.completeWithError(e);
+        }
+        return emitter;
+    }
+
+    /**
      * 打开一次对话轮的 SSE 流（对应 _event_stream 的 StreamingResponse）。
      *
      * @param graph         已编译图
@@ -303,6 +321,14 @@ public final class SseStreams {
             // 图层之后的失败（引用解析/入队等）：归 INTERNAL_ERROR（#9）。
             LOG.error("sse: stream failed", exc);
             Thread.interrupted(); // 同上：终态投递前清过期中断标志
+            putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
+                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, bus, channel);
+            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, bus, channel);
+        } catch (Throwable exc) {
+            // S2：工具/图抛 Error（如 sys.exit 语义）不得穿透杀死生产者线程
+            // ——仍发 error + done 帧收口，消费者不会永久阻塞。
+            LOG.error("sse: stream failed (fatal)", exc);
+            Thread.interrupted();
             putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
                     ErrorCode.INTERNAL_ERROR.wire()), cancelled, bus, channel);
             putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, bus, channel);

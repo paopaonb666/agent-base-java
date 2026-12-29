@@ -45,6 +45,15 @@ final class LettuceRedisService implements RedisService {
             end
             """;
 
+    /** 续租锁（compare-and-expire）：token 匹配才刷新 TTL。 */
+    private static final String RENEW_LOCK_LUA = """
+            if redis.call('get', KEYS[1]) == ARGV[1] then
+                return redis.call('expire', KEYS[1], ARGV[2])
+            else
+                return 0
+            end
+            """;
+
     /** 抢锁重试间隔毫秒（对齐 Python _LOCK_RETRY_INTERVAL_SECONDS=0.05）。 */
     private static final long LOCK_RETRY_MILLIS = 50;
 
@@ -248,6 +257,13 @@ final class LettuceRedisService implements RedisService {
                 return null;
             }
         }
+    }
+
+    @Override
+    public boolean renewLock(String key, String token, long ttlSeconds) {
+        Long result = sync.eval(RENEW_LOCK_LUA, ScriptOutputType.INTEGER,
+                new String[]{k(key)}, token, String.valueOf(ttlSeconds));
+        return result != null && result == 1;
     }
 
     @Override

@@ -170,6 +170,30 @@ class MemoryStoreBackendTest {
         deleteForThreadKeepsMemories(store);
         deleteMemory(store);
         deleteMemoriesForThreadPurgesOnlyThatThread(store);
+        retentionDeletesOldOpsAndVersions(store);
+    }
+
+    // ── 保留期清理：deleteOldOps / deleteOldVersions ──────────────────
+
+    private static void retentionDeletesOldOpsAndVersions(MemoryStore store) {
+        store.recordOp(new Models.MemoryOp("old-op", "extract", "u-ret", "chat", "",
+                Map.of(), "ok", "", 1, 100.0));
+        store.recordOp(new Models.MemoryOp("new-op", "extract", "u-ret", "chat", "",
+                Map.of(), "ok", "", 1, 500.0));
+        assertEquals(1, store.deleteOldOps(300.0));
+        List<String> opIds = store.listOps("u-ret", 100).stream()
+                .map(Models.MemoryOp::opId).toList();
+        assertEquals(List.of("new-op"), opIds);
+        assertEquals(0, store.deleteOldOps(0.0));
+
+        store.recordVersion(new Models.MemoryVersion("old-v", "m-ret", "u-ret", "create",
+                "旧", "", "active", 100.0));
+        store.recordVersion(new Models.MemoryVersion("new-v", "m-ret", "u-ret", "update",
+                "新", "旧", "active", 500.0));
+        assertEquals(1, store.deleteOldVersions(300.0));
+        assertEquals(List.of("new-v"), store.listVersions("m-ret", 10).stream()
+                .map(Models.MemoryVersion::versionId).toList());
+        assertEquals(0, store.deleteOldVersions(0.0));
     }
 
     // ── memories：upsert/get 往返 + 写入边界校验 ─────────────────────
@@ -534,5 +558,21 @@ class MemoryStoreBackendTest {
 
         // 重复清理幂等（0 行）。
         assertEquals(0, store.deleteMemoriesForThread("chat:dz"));
+    }
+
+    @Test
+    void inMemoryListUsesMemoryIdDescTiebreak() {
+        // R4-5：updated_at 并列时按 memory_id DESC 确定性排序（与 SQL 同口径）。
+        try (InMemoryMemoryStore store = new InMemoryMemoryStore()) {
+            double ts = 1_700_000_000.0;
+            for (String id : List.of("m1", "m2", "m3")) {
+                store.upsertMemory(new Models.MemoryRecord(id, USER, "chat", "semantic",
+                        "内容-" + id, List.of(), null, null, 0.5, "active", "", List.of(),
+                        ts, ts, null, 0));
+            }
+            List<String> ids = store.listMemories(USER, "chat", false, null, null, 10, false)
+                    .stream().map(Models.MemoryRecord::memoryId).toList();
+            assertEquals(List.of("m3", "m2", "m1"), ids);
+        }
     }
 }

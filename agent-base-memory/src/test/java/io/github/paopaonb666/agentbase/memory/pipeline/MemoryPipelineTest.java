@@ -90,17 +90,19 @@ class MemoryPipelineTest {
         final Map<String, Map<String, Object>> opDetails = new LinkedHashMap<>();
         Map<String, Object> profileToReturn = null;
         Models.SessionSummary summaryToReturn = null;
+        Models.SessionSummary lastSummary = null;
         boolean updateResult = true;
         boolean deleteResult = true;
         // #38 预筛测试注入口（默认值 = 旧行为：空结果、无候选向量）。
         List<Retrieval.ScoredMemory> searchResults = List.of();
+        java.util.function.Function<String, List<Retrieval.ScoredMemory>> searchHandler = null;
         List<Float> candidateVector = null;
 
         @Override
         public List<Retrieval.ScoredMemory> search(String userId, String agentId,
                                                    String query, Integer topK) {
             calls.add("search");
-            return searchResults;
+            return searchHandler == null ? searchResults : searchHandler.apply(query);
         }
 
         @Override
@@ -145,6 +147,7 @@ class MemoryPipelineTest {
 
         @Override
         public void upsertSummary(Models.SessionSummary summary) {
+            lastSummary = summary;
             calls.add("upsertSummary:" + summary.summary());
         }
 
@@ -158,9 +161,13 @@ class MemoryPipelineTest {
     }
 
     private static Retrieval.ScoredMemory scored(String memoryId, String content) {
+        return scored(memoryId, content, 0.9);
+    }
+
+    private static Retrieval.ScoredMemory scored(String memoryId, String content, double score) {
         return new Retrieval.ScoredMemory(
                 new Models.MemoryRecord(memoryId, "u1", "chat", "semantic", content),
-                0.9, Map.of());
+                score, Map.of());
     }
 
     // ── parseJsonBlock 容错 ──────────────────────────────────────────────
@@ -197,8 +204,8 @@ class MemoryPipelineTest {
         assertEquals(3, lines.size());
         assertEquals("用户：你好", lines.get(0));
         assertEquals("助手：你好！", lines.get(1));
-        // 工具行截 300 字符。
-        assertEquals("工具[web_search]：" + "t".repeat(300), lines.get(2));
+        // 工具行截 120 字符（目录 #84）。
+        assertEquals("工具[web_search]：" + "t".repeat(120), lines.get(2));
     }
 
     @Test
@@ -214,16 +221,16 @@ class MemoryPipelineTest {
     @Test
     void renderTranscriptCountsCodePointsNotUtf16Units() {
         // #138：emoji（代理对）按 1 个码点计，截断不劈半——代理对恰好
-        // 骑在 300 码点边界上时，UTF-16 substring 会留下半个代理对。
+        // 骑在 120 码点边界上时，UTF-16 substring 会留下半个代理对。
         String emoji = "😀";
-        String body = "a".repeat(299) + emoji + "b".repeat(10);
+        String body = "a".repeat(119) + emoji + "b".repeat(10);
         String transcript = MemoryPipeline.renderTranscript(List.of(
                 ToolExecutionResultMessage.from("c1", "web_search", body)),
                 10_000);
         String line = List.of(transcript.split("\n")).get(0);
         String prefix = "工具[web_search]：";
-        assertEquals(300, line.codePointCount(0, line.length()) - prefix.length());
-        assertTrue(line.endsWith(emoji), "第 300 个码点是完整 emoji，UTF-16 截断会劈半");
+        assertEquals(120, line.codePointCount(0, line.length()) - prefix.length());
+        assertTrue(line.endsWith(emoji), "第 120 个码点是完整 emoji，UTF-16 截断会劈半");
         // 尾部保码点：budget 4 → 保留最后 4 个码点（UTF-16 截断会只留 2 前 + emoji）。
         String tail = MemoryPipeline.renderTranscript(List.of(
                 UserMessage.from("前".repeat(300) + emoji)),
@@ -232,8 +239,8 @@ class MemoryPipelineTest {
     }
 
     @Test
-    void renderTranscriptTruncatesSpillSummaryToolLinesAt300CodePoints() {
-        // 条目 6：外置摘要块输入——摘要块约 1300 字符，超过 300 码点截断线，
+    void renderTranscriptTruncatesSpillSummaryToolLinesAt120CodePoints() {
+        // 条目 6：外置摘要块输入——摘要块约 1300 字符，超过 120 码点截断线，
         // 首屏被截住正是期望行为（抽取转写不携带全文，摘要块给记忆管线的
         // 信息量与普通工具行同量级；全文本体在附件存储，不进转写）。
         String summary = io.github.paopaonb666.agentbase.core.context.ContextEngine
@@ -247,9 +254,9 @@ class MemoryPipelineTest {
                 10_000);
         List<String> lines = List.of(transcript.split("\n"));
         assertEquals(2, lines.size());
-        // 工具行按 300 码点截断（前缀与首屏头部保留，其余不进转写）。
-        assertEquals("工具[web_search]：" + summary.substring(0, 300), lines.get(1));
-        assertEquals(300, lines.get(1).codePointCount(0, lines.get(1).length())
+        // 工具行按 120 码点截断（前缀与首屏头部保留，其余不进转写）。
+        assertEquals("工具[web_search]：" + summary.substring(0, 120), lines.get(1));
+        assertEquals(120, lines.get(1).codePointCount(0, lines.get(1).length())
                 - "工具[web_search]：".length());
     }
 
@@ -683,7 +690,8 @@ class MemoryPipelineTest {
         // 画像/摘要=布尔，全部包一层 {"result": …}。
         assertEquals(Map.of("result", List.of("用户在杭州")),
                 ops.opDetails.get("extract|ok"));
-        assertEquals(Map.of("result", "ADD"), ops.opDetails.get("consolidate|ok"));
+        assertEquals(Map.of("result", List.of("用户在杭州")),
+                ops.opDetails.get("consolidate|ok"), "批量整合审计 detail=候选摘要列表");
         assertEquals(Map.of("result", Boolean.TRUE), ops.opDetails.get("profile|ok"));
         assertEquals(Map.of("result", Boolean.TRUE), ops.opDetails.get("summary|ok"));
     }
@@ -914,5 +922,241 @@ class MemoryPipelineTest {
                 "candidates 记抽取原表条数（自检结果走 self_check 审计）");
         assertEquals(1, main2.prompts.size(), "被剔除候选不进整合 LLM");
         assertEquals(Map.of("用户在杭州", "ADD"), detail2.get("ops"));
+    }
+
+    // ── W1.3 记忆后台增量化（#74/#76/#77/#78/#83/#84） ────────────────────
+
+    @Test
+    void consolidateBatchUsesSingleLlmCallAndIndexedDecisions() {
+        ScriptedMain main = new ScriptedMain();
+        main.responses.add("""
+                [{"index": 0, "op": "ADD", "content": "用户在杭州"},
+                 {"index": 1, "op": "NONE"}]""");
+        RecordingOps ops = new RecordingOps();
+        MemoryPipeline pipeline = pipelineWith(main, new ScriptedFast(), ops);
+        List<MemoryPipeline.Candidate> candidates = List.of(
+                new MemoryPipeline.Candidate("用户在杭州", "semantic", 0.8, List.of()),
+                new MemoryPipeline.Candidate("重复信息", "semantic", 0.5, List.of()));
+
+        List<MemoryPipeline.ConsolidationResult> results =
+                pipeline.consolidateBatch(candidates, "u1", "chat", "t");
+
+        assertEquals(1, main.prompts.size(), "≤5 候选合并单次 LLM 调用");
+        assertTrue(main.prompts.get(0).contains("[0]"), main.prompts.get(0));
+        assertTrue(main.prompts.get(0).contains("[1]"), main.prompts.get(0));
+        assertEquals(List.of("ADD", "NONE"),
+                results.stream().map(MemoryPipeline.ConsolidationResult::op).toList());
+        assertTrue(ops.calls.contains("addMemory:用户在杭州|semantic|[]"));
+    }
+
+    @Test
+    void consolidateBatchFallsBackToPerCandidateOnInvalidOutput() {
+        ScriptedMain main = new ScriptedMain();
+        main.responses.add("完全不是 JSON"); // 批量解析失败
+        main.responses.add("{\"op\": \"ADD\", \"content\": \"甲\"}");
+        main.responses.add("{\"op\": \"NONE\"}");
+        RecordingOps ops = new RecordingOps();
+        MemoryPipeline pipeline = pipelineWith(main, new ScriptedFast(), ops);
+        List<MemoryPipeline.Candidate> candidates = List.of(
+                new MemoryPipeline.Candidate("甲", "semantic", 0.5, List.of()),
+                new MemoryPipeline.Candidate("乙", "semantic", 0.5, List.of()));
+
+        List<MemoryPipeline.ConsolidationResult> results =
+                pipeline.consolidateBatch(candidates, "u1", "chat", "t");
+
+        assertEquals(3, main.prompts.size(), "批量 1 次 + 逐候选回退 2 次");
+        assertEquals(List.of("ADD", "NONE"),
+                results.stream().map(MemoryPipeline.ConsolidationResult::op).toList());
+    }
+
+    @Test
+    void consolidateBatchToleratesSingleObjectForOneCandidate() {
+        ScriptedMain main = new ScriptedMain();
+        main.responses.add("{\"op\": \"ADD\", \"content\": \"单候选\"}");
+        RecordingOps ops = new RecordingOps();
+        MemoryPipeline pipeline = pipelineWith(main, new ScriptedFast(), ops);
+        List<MemoryPipeline.ConsolidationResult> results = pipeline.consolidateBatch(
+                List.of(new MemoryPipeline.Candidate("单候选", "semantic", 0.5, List.of())),
+                "u1", "chat", "t");
+        assertEquals(1, results.size());
+        assertEquals("ADD", results.get(0).op());
+        assertEquals(1, main.prompts.size());
+    }
+
+    @Test
+    void updateSummarySlicesNewMessagesAndWritesCoveredCount() {
+        ScriptedFast fast = new ScriptedFast();
+        fast.responses.add("{\"task_state\": \"新摘要\"}");
+        RecordingOps ops = new RecordingOps();
+        ops.summaryToReturn = new Models.SessionSummary("u1", "t", "旧摘要", "chat", 2, 1.0);
+        MemoryPipeline pipeline = pipelineWith(new ScriptedMain(), fast, ops);
+        List<ChatMessage> messages = List.of(
+                UserMessage.from("旧一"), AiMessage.from("旧答"),
+                SystemMessage.from(io.github.paopaonb666.agentbase.core.context.ContextEngine
+                        .MEMORY_CONTEXT_PREFIX + "注入块"),
+                UserMessage.from("新一"), AiMessage.from("新答一"),
+                UserMessage.from("新二"), AiMessage.from("新答二"),
+                UserMessage.from("新三"), AiMessage.from("新答三"));
+
+        assertTrue(pipeline.updateSummary("u1", "chat", "t", "全量转写", messages));
+        String prompt = fast.prompts.get(0);
+        assertFalse(prompt.contains("旧一"), "只发新增段：" + prompt);
+        assertTrue(prompt.contains("新一"), prompt);
+        assertTrue(prompt.contains("新答三"), prompt);
+        assertEquals(8, ops.lastSummary.coveredMessageCount(),
+                "covered 写回过滤注入块后的全量消息数（修复前恒回抄旧值）");
+    }
+
+    @Test
+    void updateSummarySkipsBelowMinNewMessages() {
+        ScriptedFast fast = new ScriptedFast();
+        RecordingOps ops = new RecordingOps();
+        ops.summaryToReturn = new Models.SessionSummary("u1", "t", "旧摘要", "chat", 5, 1.0);
+        MemoryPipeline pipeline = pipelineWith(new ScriptedMain(), fast, ops);
+        List<ChatMessage> messages = List.of(
+                UserMessage.from("一"), UserMessage.from("二"), UserMessage.from("三"),
+                UserMessage.from("四"), UserMessage.from("五"),
+                UserMessage.from("六"), UserMessage.from("七"));
+
+        assertFalse(pipeline.updateSummary("u1", "chat", "t", "全量转写", messages),
+                "未覆盖消息 2 < 默认门槛 4 → 跳过更新");
+        assertTrue(fast.prompts.isEmpty(), "门槛跳过零 LLM 调用");
+        assertTrue(ops.calls.stream().noneMatch(c -> c.startsWith("upsertSummary")));
+    }
+
+    @Test
+    void mergeProfileUsesCompactJson() {
+        ScriptedFast fast = new ScriptedFast();
+        fast.responses.add("{\"基本信息\": [\"工程师\"]}");
+        RecordingOps ops = new RecordingOps();
+        Map<String, Object> prior = new LinkedHashMap<>();
+        prior.put("基本信息", List.of("工程师"));
+        prior.put("偏好", List.of());
+        ops.profileToReturn = prior;
+        MemoryPipeline pipeline = pipelineWith(new ScriptedMain(), fast, ops);
+
+        assertTrue(pipeline.mergeProfile("u1", List.of("新事实")));
+        String prompt = fast.prompts.get(0);
+        assertTrue(prompt.contains("{\"基本信息\":[\"工程师\"],\"偏好\":[]}"), prompt);
+        assertFalse(prompt.contains("\n  "), "紧凑序列化无缩进换行");
+    }
+
+    @Test
+    void extractionPromptIsCompressed() {
+        assertTrue(MemoryPipeline.EXTRACTION_PROMPT.contains("从转写提取"));
+        assertFalse(MemoryPipeline.EXTRACTION_PROMPT.contains("只提取这些类别"));
+        assertTrue(MemoryPipeline.EXTRACTION_PROMPT.length() < 300,
+                "压缩后 prompt 长度：" + MemoryPipeline.EXTRACTION_PROMPT.length());
+    }
+
+    // ── W1.4 缺陷猎捕回归（W1/W4/W5/W6/W10） ─────────────────────────────
+
+    @Test
+    void extractCandidatesTreatsNaNZeroSalienceAsDefault() {
+        // W10：NaN 的 min/max 恒 NaN——落库后该记忆永久缺席召回。
+        ScriptedFast fast = new ScriptedFast();
+        fast.responses.add("[{\"content\": \"NaN 显著度\", \"salience\": \"NaN\"}]");
+        MemoryPipeline pipeline = pipelineWith(new ScriptedMain(), fast, new RecordingOps());
+        List<MemoryPipeline.Candidate> candidates = pipeline.extractCandidates("t");
+        assertEquals(1, candidates.size());
+        assertEquals(0.5, candidates.get(0).salience(), 1e-9);
+    }
+
+    @Test
+    void updateSummaryFirstBuildTranscribesFullHistory() {
+        // W1：无 prior 首建摘要——调用方 transcript 是尾部窗口，必须全量转写。
+        ScriptedFast fast = new ScriptedFast();
+        fast.responses.add("{\"task_state\": \"新摘要\"}");
+        RecordingOps ops = new RecordingOps();
+        MemoryPipeline pipeline = pipelineWith(new ScriptedMain(), fast, ops);
+        List<ChatMessage> messages = new ArrayList<>();
+        for (int i = 0; i < 30; i++) {
+            messages.add(UserMessage.from("消息" + i + "关于话题" + i));
+        }
+        assertTrue(pipeline.updateSummary("u1", "chat", "t", "（调用方只给了尾部窗口）", messages));
+        String prompt = fast.prompts.get(0);
+        assertTrue(prompt.contains("消息0"), "首建摘要丢了中段消息：" + prompt);
+        assertTrue(prompt.contains("消息29"), prompt);
+        assertEquals(30, ops.lastSummary.coveredMessageCount());
+    }
+
+    @Test
+    void updateSummaryRebaselinesAfterRewind() {
+        // W4：covered(12) > 当前长度(7) → 重置基线全量重摘，丢弃过时摘要。
+        ScriptedFast fast = new ScriptedFast();
+        fast.responses.add("{\"task_state\": \"重摘摘要\"}");
+        RecordingOps ops = new RecordingOps();
+        ops.summaryToReturn = new Models.SessionSummary("u1", "t", "旧摘要", "chat", 12, 1.0);
+        MemoryPipeline pipeline = pipelineWith(new ScriptedMain(), fast, ops);
+        List<ChatMessage> messages = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            messages.add(UserMessage.from("新消息" + i));
+        }
+        assertTrue(pipeline.updateSummary("u1", "chat", "t", "", messages));
+        String prompt = fast.prompts.get(0);
+        assertTrue(prompt.contains("（空）"), "漂移后应丢弃旧摘要：" + prompt);
+        assertFalse(prompt.contains("旧摘要"), prompt);
+        assertTrue(prompt.contains("新消息0"), prompt);
+        assertEquals(7, ops.lastSummary.coveredMessageCount());
+    }
+
+    @Test
+    void consolidateBatchMultiCandidateSingleObjectFallsBack() {
+        // W5：多候选 + 单对象旧格式必须走逐候选回退，不得静默丢候选。
+        ScriptedMain main = new ScriptedMain();
+        main.responses.add("{\"op\": \"ADD\", \"content\": \"单对象\"}");
+        main.responses.add("{\"op\": \"ADD\", \"content\": \"甲\"}");
+        main.responses.add("{\"op\": \"NONE\"}");
+        RecordingOps ops = new RecordingOps();
+        MemoryPipeline pipeline = pipelineWith(main, new ScriptedFast(), ops);
+        List<MemoryPipeline.ConsolidationResult> results = pipeline.consolidateBatch(
+                List.of(new MemoryPipeline.Candidate("甲", "semantic", 0.5, List.of()),
+                        new MemoryPipeline.Candidate("乙", "semantic", 0.5, List.of())),
+                "u1", "chat", "t");
+        assertEquals(3, main.prompts.size(), "批量 1 次 + 逐候选回退 2 次");
+        assertEquals(List.of("ADD", "NONE"),
+                results.stream().map(MemoryPipeline.ConsolidationResult::op).toList());
+    }
+
+    @Test
+    void consolidateBatchDedupsSimilarAddAgainstFreshStore() {
+        // W6：ADD 落库前按当前库面重查——相近候选不再双双入库。
+        ScriptedMain main = new ScriptedMain();
+        main.responses.add("[{\"index\": 0, \"op\": \"ADD\"}, {\"index\": 1, \"op\": \"ADD\"}]");
+        RecordingOps ops = new RecordingOps();
+        ops.searchHandler = query -> query.equals("用户正在开发一个记忆系统")
+                ? List.of(scored("m1", "用户在开发记忆系统")) : List.of();
+        MemoryPipeline pipeline = pipelineWith(main, new ScriptedFast(), ops);
+        List<MemoryPipeline.ConsolidationResult> results = pipeline.consolidateBatch(
+                List.of(new MemoryPipeline.Candidate("用户在开发记忆系统", "semantic", 0.5, List.of()),
+                        new MemoryPipeline.Candidate("用户正在开发一个记忆系统", "semantic", 0.5, List.of())),
+                "u1", "chat", "t");
+        assertEquals(List.of("ADD", "NONE"),
+                results.stream().map(MemoryPipeline.ConsolidationResult::op).toList());
+        assertEquals(1, ops.calls.stream().filter(c -> c.startsWith("addMemory:")).count());
+    }
+
+    @Test
+    void consolidateBatchDoesNotDedupUnrelatedKeywordOverlap() {
+        // W6 词面校验：仅共享一个二元组的无关记忆不得被 RRF 相对排名误杀。
+        ScriptedMain main = new ScriptedMain();
+        main.responses.add("[{\"index\": 0, \"op\": \"ADD\"}, {\"index\": 1, \"op\": \"ADD\"}]");
+        RecordingOps ops = new RecordingOps();
+        ops.searchHandler = query -> query.equals("数据库备份每天凌晨三点全量执行并上传对象存储")
+                ? List.of(scored("m1",
+                        "生产数据库是 PostgreSQL 16，运行在 Ubuntu 22.04 服务器", 0.57))
+                : List.of();
+        MemoryPipeline pipeline = pipelineWith(main, new ScriptedFast(), ops);
+        List<MemoryPipeline.ConsolidationResult> results = pipeline.consolidateBatch(
+                List.of(new MemoryPipeline.Candidate(
+                                "生产数据库是 PostgreSQL 16，运行在 Ubuntu 22.04 服务器",
+                                "semantic", 0.8, List.of()),
+                        new MemoryPipeline.Candidate(
+                                "数据库备份每天凌晨三点全量执行并上传对象存储",
+                                "semantic", 0.7, List.of())),
+                "u1", "chat", "t");
+        assertEquals(List.of("ADD", "ADD"),
+                results.stream().map(MemoryPipeline.ConsolidationResult::op).toList());
+        assertEquals(2, ops.calls.stream().filter(c -> c.startsWith("addMemory:")).count());
     }
 }

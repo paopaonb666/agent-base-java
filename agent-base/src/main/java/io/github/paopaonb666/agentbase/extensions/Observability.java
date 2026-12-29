@@ -87,7 +87,7 @@ public final class Observability {
      * user/thread（同为 MDC 键）随任务带进工具线程。恢复语义与 wrap 一致：
      * 进线程前套用捕获快照（无快照则清空），finally 恢复线程原有 MDC。
      */
-    public static Callable<String> wrapCallable(Callable<String> body) {
+    public static <T> Callable<T> wrapCallable(Callable<T> body) {
         Map<String, String> context = MDC.getCopyOfContextMap();
         return () -> {
             Map<String, String> previous = MDC.getCopyOfContextMap();

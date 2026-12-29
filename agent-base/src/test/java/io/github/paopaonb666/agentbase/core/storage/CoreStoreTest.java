@@ -6,6 +6,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -15,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -238,5 +242,29 @@ class CoreStoreTest {
         task.put("id", id);
         task.put("goal", goal);
         return task;
+    }
+
+    @Test
+    void sqliteClaimThreadIndexThrowsWhenRowDisappears() throws Exception {
+        // T3：INSERT 与 SELECT 之间行被并发删除——重试一次仍空则抛错，
+        // 绝不返回调用方 entry 冒充权威行（属主校验被穿透）。
+        Path db = tempDir.resolve("claim-vanish.db");
+        try (SqliteCoreStore store = new SqliteCoreStore(db.toString())) {
+            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TRIGGER vanish AFTER INSERT ON thread_index BEGIN "
+                        + "DELETE FROM thread_index WHERE thread_id = NEW.thread_id; END");
+            }
+            assertThrows(IllegalStateException.class, () -> store.claimThreadIndex(
+                    ThreadIndexRecord.create("chat:vanish", "alice", "chat", "t")));
+        }
+    }
+
+    @Test
+    void mysqlDdlUsesMicrosecondUpdatedAt() {
+        // R4-7：MySQL 时间戳微秒精度（同秒并列排序稳定）。
+        assertTrue(CoreStoreDdl.MYSQL_THREAD_INDEX.contains("`updated_at` TIMESTAMP(6)"));
+        assertTrue(CoreStoreDdl.MYSQL_PLAN_SNAPSHOTS.contains("`updated_at` TIMESTAMP(6)"));
+        assertTrue(CoreStoreDdl.MYSQL_TREE_POINTERS.contains("`updated_at` TIMESTAMP(6)"));
     }
 }

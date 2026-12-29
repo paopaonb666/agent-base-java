@@ -2,6 +2,7 @@ package io.github.paopaonb666.agentbase.modules.planner;
 
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
+import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
@@ -29,6 +30,7 @@ import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStores;
 import io.github.paopaonb666.agentbase.modules.planner.graph.ExecuteNode;
 import io.github.paopaonb666.agentbase.modules.planner.graph.PlannerGraphs;
+import io.github.paopaonb666.agentbase.modules.planner.graph.PlannerPrompts;
 import io.github.paopaonb666.agentbase.modules.planner.graph.PlannerState;
 import org.junit.jupiter.api.Test;
 
@@ -212,12 +214,13 @@ class PlannerGraphTest {
                 .startsWith("你是任务规划器"));
     }
 
-    /** 2/4. 空输出 → 空输出门改判 failed → replan → 成功（replans=1）。 */
+    /** 2/4. 空输出 → 原地重试一次仍空 → 门改判 failed → replan → 成功（replans=1）。 */
     @Test
     void emptyOutputGateTriggersReplan() {
         ScriptedModel model = new ScriptedModel(
                 AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}]"),
-                AiMessage.from(""), // execute 停止但 summary 为空 → 门改判 failed
+                AiMessage.from(""), // execute 停止但 summary 为空 → #47 原地重试
+                AiMessage.from(""), // 重试仍空 → 门改判 failed
                 AiMessage.from("[{\"id\": 1, \"goal\": \"重做 A\"}]"),
                 AiMessage.from("这次有产出"),
                 AiMessage.from("最终答复"));
@@ -243,8 +246,12 @@ class PlannerGraphTest {
         assertEquals("created", statuses.get(0));
         assertEquals("done", statuses.get(statuses.size() - 1));
         RecordingPlanStore.Save firstCheck = planStore.saves.get(1);
-        assertEquals("failed", firstCheck.tasks().get(0).get(PlannerState.STATUS));
-        assertEquals("输出为空", firstCheck.tasks().get(0).get(PlannerState.SUMMARY));
+        assertEquals("pending", firstCheck.tasks().get(0).get(PlannerState.STATUS),
+                "#47：首次空输出 revert 回 pending 原地重试");
+        assertEquals("", firstCheck.tasks().get(0).get(PlannerState.SUMMARY));
+        RecordingPlanStore.Save secondCheck = planStore.saves.get(2);
+        assertEquals("failed", secondCheck.tasks().get(0).get(PlannerState.STATUS));
+        assertEquals("输出为空", secondCheck.tasks().get(0).get(PlannerState.SUMMARY));
     }
 
     /** 3. replan 预算耗尽：仍走完 → best-effort synthesize（如实汇报失败）。 */
@@ -252,11 +259,14 @@ class PlannerGraphTest {
     void replanBudgetExhaustedSynthesizesBestEffort() {
         ScriptedModel model = new ScriptedModel(
                 AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}]"),
-                AiMessage.from(""), // execute：空输出 → failed
+                AiMessage.from(""), // execute：空输出 → #47 原地重试
+                AiMessage.from(""), // 重试仍空 → failed
                 AiMessage.from("不是 JSON"), // replan 1：解析失败 → failed 目标兜底单任务
-                AiMessage.from(""), // execute：又空输出 → failed
+                AiMessage.from(""), // execute：又空输出 → 重试
+                AiMessage.from(""), // 重试仍空 → failed
                 AiMessage.from("还不是 JSON"), // replan 2（预算最后一次）
-                AiMessage.from(""), // execute：仍空输出 → failed
+                AiMessage.from(""), // execute：仍空输出 → 重试
+                AiMessage.from(""), // 重试仍空 → failed
                 AiMessage.from("如实汇报：没有完成任何子任务")); // replans=2 == max → synthesize
         CompiledGraph graph = PlannerGraphs.buildPlannerGraph(
                 ctx(model, new InMemoryCheckpointer(), null));
@@ -281,7 +291,8 @@ class PlannerGraphTest {
     void minSummaryCharsGate() {
         ScriptedModel model = new ScriptedModel(
                 AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}]"),
-                AiMessage.from("太短"),
+                AiMessage.from("太短"), // #47 原地重试
+                AiMessage.from("太短"), // 重试仍过短 → failed
                 AiMessage.from("[{\"id\": 1, \"goal\": \"重做 A\"}]"),
                 AiMessage.from("这次是一段足够长的产出摘要"),
                 AiMessage.from("最终答复"));
@@ -296,10 +307,13 @@ class PlannerGraphTest {
                 event -> { /* 事件旁路：本测试只看落库快照 */ });
 
         assertEquals(1, result.getOrDefault(PlannerState.REPLANS, -1));
-        // 首次 check 的快照：过短输出被改判 failed，摘要说明门槛。
+        // 首次 check 快照：过短输出 revert 回 pending 原地重试；重试仍过短
+        // 才改判 failed，摘要说明门槛。
         RecordingPlanStore.Save firstCheck = planStore.saves.get(1);
-        assertEquals("failed", firstCheck.tasks().get(0).get(PlannerState.STATUS));
-        assertEquals("输出不足 10 字", firstCheck.tasks().get(0).get(PlannerState.SUMMARY));
+        assertEquals("pending", firstCheck.tasks().get(0).get(PlannerState.STATUS));
+        RecordingPlanStore.Save secondCheck = planStore.saves.get(2);
+        assertEquals("failed", secondCheck.tasks().get(0).get(PlannerState.STATUS));
+        assertEquals("输出不足 10 字", secondCheck.tasks().get(0).get(PlannerState.SUMMARY));
     }
 
     /** #259：done 占位后重拆产出超限 → replanned detail 标注 dropped_tasks，截断行为不动。 */
@@ -308,7 +322,8 @@ class PlannerGraphTest {
         ScriptedModel model = new ScriptedModel(
                 AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}, {\"id\": 2, \"goal\": \"B\"}]"),
                 AiMessage.from("A 的结果"),
-                AiMessage.from(""), // execute B：空输出 → 门改判 failed
+                AiMessage.from(""), // execute B：空输出 → #47 原地重试
+                AiMessage.from(""), // 重试仍空 → 门改判 failed
                 AiMessage.from("[{\"id\": 1, \"goal\": \"重做 A\"}, {\"id\": 2, \"goal\": \"重做 B\"}]"),
                 AiMessage.from("重做的结果"),
                 AiMessage.from("最终答复"));
@@ -338,6 +353,7 @@ class PlannerGraphTest {
     void unparseablePlanFallsBackToSingleTask() {
         ScriptedModel model = new ScriptedModel(
                 AiMessage.from("我觉得应该分两步：先查再写（不是 JSON）"),
+                AiMessage.from("还是不是 JSON"),
                 AiMessage.from("兜底执行的结果"),
                 AiMessage.from("综合完成"));
         CompiledGraph graph = PlannerGraphs.buildPlannerGraph(
@@ -598,7 +614,8 @@ class PlannerGraphTest {
     void staleApprovalDoesNotSkipReplanPause() {
         ScriptedModel model = new ScriptedModel(
                 AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}]"),  // 首轮 plan → 暂停
-                AiMessage.from(""),                                   // 批准后 execute：空输出门 → failed
+                AiMessage.from(""),                                   // 批准后 execute：空输出 → #47 重试
+                AiMessage.from(""),                                   // 重试仍空 → 门改判 failed
                 AiMessage.from("[{\"id\": 1, \"goal\": \"修订 A\"}]"), // replan 产出修订版
                 AiMessage.from("修订结果"),                            // 二次批准后 execute
                 AiMessage.from("最终答复"));
@@ -700,5 +717,179 @@ class PlannerGraphTest {
         CompiledGraph.RunOutcome resumed = graph.streamWithTermination(
                 new GraphState(), new RunConfig(threadId, "u1", 25, "execute"), null);
         assertEquals(Events.RunTermination.DONE, resumed.termination());
+    }
+
+    // ── W1.3 planner 重发经济（#3/#31/#4/#29/#54/#55/#50） ────────────────
+
+    @Test
+    void executeInputUsesConstantPrefixOriginalHumanAndTailVariables() {
+        ScriptedModel model = new ScriptedModel(
+                AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}, {\"id\": 2, \"goal\": \"B\"}]"),
+                AiMessage.from("A 的结果"),
+                AiMessage.from("B 的结果"),
+                AiMessage.from("最终答复"));
+        CompiledGraph graph = PlannerGraphs.buildPlannerGraph(
+                ctx(model, new InMemoryCheckpointer(), new RecordingPlanStore()));
+        graph.stream(new GraphState(List.of(UserMessage.from("做 A 和 B")), Map.of()),
+                new RunConfig("planner:t-input", "u1", 25), e -> { });
+
+        // received: [plan invoke, execute A, execute B, synth]
+        List<ChatMessage> execA = model.received.get(1);
+        assertEquals(3, execA.size(), "execute 输入三件套");
+        assertEquals(PlannerPrompts.EXECUTE_SYSTEM, ((SystemMessage) execA.get(0)).text());
+        assertEquals(UserMessage.from("做 A 和 B"), execA.get(1), "原始 human 对象保留");
+        String briefA = ((UserMessage) execA.get(2)).singleText();
+        assertTrue(briefA.contains("总目标：做 A 和 B"), briefA);
+        assertTrue(briefA.contains("当前子任务：A"), briefA);
+
+        List<ChatMessage> execB = model.received.get(2);
+        assertEquals(3, execB.size());
+        assertEquals(PlannerPrompts.EXECUTE_SYSTEM, ((SystemMessage) execB.get(0)).text());
+        assertEquals(UserMessage.from("做 A 和 B"), execB.get(1));
+        String briefB = ((UserMessage) execB.get(2)).singleText();
+        assertTrue(briefB.contains("总目标：做 A 和 B"), "#29 goal 取最后 human：" + briefB);
+        assertTrue(briefB.contains("已完成子任务及其结果：\n#1 A：A 的结果"), briefB);
+        assertTrue(briefB.contains("当前子任务：B"), briefB);
+        assertFalse(execB.stream().anyMatch(m -> m instanceof AiMessage ai
+                        && "A 的结果".equals(ai.text())),
+                "旧子任务完整 transcript 不进模型输入");
+
+        List<ChatMessage> synth = model.received.get(3);
+        assertEquals(2, synth.size(), "synth 只发恒定段 + 变量段");
+        assertEquals(PlannerPrompts.SYNTH_SYSTEM, ((SystemMessage) synth.get(0)).text());
+        String synthTask = ((UserMessage) synth.get(1)).singleText();
+        assertTrue(synthTask.contains("子任务清单：\n#1 [done] A：A 的结果\n#2 [done] B：B 的结果"),
+                synthTask);
+        assertTrue(synthTask.contains("用户原始目标：做 A 和 B"), synthTask);
+    }
+
+    @Test
+    void planGoalTruncatedTo2000Chars() {
+        String longGoal = "x".repeat(2500);
+        ScriptedModel model = new ScriptedModel(
+                AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}]"),
+                AiMessage.from("A 的结果"),
+                AiMessage.from("最终答复"));
+        CompiledGraph graph = PlannerGraphs.buildPlannerGraph(
+                ctx(model, new InMemoryCheckpointer(), new RecordingPlanStore()));
+        graph.stream(new GraphState(List.of(UserMessage.from(longGoal)), Map.of()),
+                new RunConfig("planner:t-long", "u1", 25), e -> { });
+
+        String planPrompt = ((UserMessage) model.received.get(0).get(0)).singleText();
+        assertTrue(planPrompt.endsWith("请求：" + "x".repeat(2000)),
+                "目录 #50：goal 截 2000 字符");
+        assertFalse(planPrompt.contains("x".repeat(2001)));
+    }
+
+    @Test
+    void executeProducedIsTrimmedByContextEngine() throws Exception {
+        AgentTool probe = new AgentTool() {
+            @Override public String name() { return "probe"; }
+            @Override public String description() { return "produced 修剪测试桩"; }
+            @Override public ToolSpecification specification() {
+                return ToolSpecification.builder().name(name()).description(description())
+                        .parameters(JsonObjectSchema.builder().build()).build();
+            }
+            @Override public String call(String argsJson, ToolContext ctx) {
+                return argsJson + "z".repeat(1000);
+            }
+        };
+        ToolPool pool = ToolPool.build(List.of(probe), List.of(), 30.0, Map.of(), null);
+        ScriptedModel model = new ScriptedModel(
+                aiWithCall("c1", "probe", "{\"n\":1}"),
+                aiWithCall("c2", "probe", "{\"n\":2}"),
+                AiMessage.from("最终产出"));
+        Settings settings = new Settings();
+        settings.memory.contextMaxTokens = 50;
+        settings.toolkit.toolResultSpillThreshold = 0;
+        AgentModule.ModuleContext ctx = new AgentModule.ModuleContext(
+                settings, model, new InMemoryCheckpointer(), List.of(probe), null, null, pool);
+        GraphBuilder.Node execute = ExecuteNode.make(ctx);
+        GraphState seed = new GraphState(List.of(UserMessage.from("做 A")),
+                Map.of(PlannerState.TASKS,
+                        List.of(Map.of(PlannerState.ID, 1, PlannerState.GOAL, "A"))));
+        NodeContext nodeCtx = new NodeContext() {
+            private final RunConfig config = new RunConfig("planner:t-trim", "u1", 25);
+            @Override public RunConfig config() { return config; }
+            @Override public void emit(Object event) { }
+            @Override public String callTool(String name, String argsJson) {
+                return pool.call(name, argsJson, config, this);
+            }
+            @Override public ToolPool tools() { return pool; }
+            @Override public boolean cancelled() { return false; }
+        };
+        ContextEngine.setTokenCounter(
+                io.github.paopaonb666.agentbase.core.text.EstimatingTokenCounter.INSTANCE);
+        try {
+            execute.apply(seed, nodeCtx);
+        } finally {
+            ContextEngine.setTokenCounter(null);
+        }
+        // 第 3 轮输入 = inputs(3) + 修剪后的 produced（只留最近工具轮）。
+        List<ChatMessage> round3 = model.received.get(2);
+        assertEquals(5, round3.size(), "produced 经 buildModelInput 修剪后只剩最近工具轮");
+        assertFalse(round3.stream().anyMatch(m -> m instanceof ToolExecutionResultMessage t
+                        && t.text().contains("{\"n\":1}")),
+                "旧工具结果被预算修剪");
+        assertTrue(round3.stream().anyMatch(m -> m instanceof ToolExecutionResultMessage t
+                        && t.text().contains("{\"n\":2}")),
+                "最近工具结果保留");
+    }
+
+    @Test
+    void replanKeepsPendingTasksAndFeedsThemToPrompt() {
+        // P03/P11：pending 目标进 replan 输入且并入计划（此前双重丢弃）。
+        ScriptedModel model = new ScriptedModel(
+                AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}, {\"id\": 2, \"goal\": \"B\"}, {\"id\": 3, \"goal\": \"C\"}]"),
+                AiMessage.from(""), // execute A：空输出 → 原地重试
+                AiMessage.from(""), // 重试仍空 → 门改判 failed
+                AiMessage.from("[{\"id\": 1, \"goal\": \"D\"}]"), // replan
+                AiMessage.from("D 的结果"),
+                AiMessage.from("B 的结果"),
+                AiMessage.from("C 的结果"),
+                AiMessage.from("最终答复"));
+        Settings settings = new Settings();
+        settings.planner.maxSubtasks = 3;
+        CompiledGraph graph = PlannerGraphs.buildPlannerGraph(new AgentModule.ModuleContext(
+                settings, model, new InMemoryCheckpointer(), List.of(), null, null));
+        List<Object> events = new ArrayList<>();
+        GraphState result = graph.stream(
+                new GraphState(List.of(UserMessage.from("做 A B C")), Map.of()),
+                new RunConfig("planner:t1", "u1", 25),
+                events::add);
+
+        List<Map<String, Object>> tasks = result.getOrDefault(PlannerState.TASKS, List.of());
+        assertEquals(List.of("D", "B", "C"),
+                tasks.stream().map(t -> PlannerState.str(t, PlannerState.GOAL)).toList(),
+                "done + 新任务 + pending 合并");
+        boolean promptHasPending = model.received.stream()
+                .flatMap(List::stream)
+                .filter(m -> m instanceof UserMessage)
+                .map(m -> ((UserMessage) m).singleText())
+                .anyMatch(text -> text.contains("尚未开始") && text.contains("#2 B")
+                        && text.contains("#3 C"));
+        assertTrue(promptHasPending, "replan 提示应包含 pending 目标");
+    }
+
+    @Test
+    void planParseFailureRetriesWithFeedbackBeforeFallback() {
+        // P09：首次解析失败带错误反馈重试一次，第二次成功则用重试结果。
+        ScriptedModel model = new ScriptedModel(
+                AiMessage.from("不是 JSON"),
+                AiMessage.from("[{\"id\": 1, \"goal\": \"A\"}]"),
+                AiMessage.from("A 的结果"),
+                AiMessage.from("最终答复"));
+        CompiledGraph graph = PlannerGraphs.buildPlannerGraph(
+                ctx(model, new InMemoryCheckpointer(), null));
+        GraphState result = graph.stream(
+                new GraphState(List.of(UserMessage.from("做 A")), Map.of()),
+                new RunConfig("planner:t1", "u1", 25),
+                event -> { });
+        List<Map<String, Object>> tasks = result.getOrDefault(PlannerState.TASKS, List.of());
+        assertEquals(1, tasks.size());
+        assertEquals("A", tasks.get(0).get(PlannerState.GOAL));
+        String retryPrompt = ((UserMessage) model.received.get(1).get(0)).singleText();
+        assertTrue(retryPrompt.contains("你上次的输出无法解析为 JSON 数组"), retryPrompt);
+        assertTrue(retryPrompt.contains("不是 JSON"), retryPrompt);
     }
 }

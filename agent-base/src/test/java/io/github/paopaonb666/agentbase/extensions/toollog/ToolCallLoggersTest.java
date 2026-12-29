@@ -210,4 +210,45 @@ class ToolCallLoggersTest {
             reopened.close();
         }
     }
+
+    // ── 保留期清理：deleteOlderThan（WP2 条目 19） ────────────────────
+
+    @Test
+    void memoryDeleteOlderThanRemovesOnlyExpiredRecords() {
+        ToolCallLoggers.MemoryToolCallRecorder recorder =
+                new ToolCallLoggers.MemoryToolCallRecorder();
+        ToolCallRecord old = new ToolCallRecord("old", "web_search", "ok", "{}", "r", "",
+                1, "t-del", "chat", "req-old", 100_000L);
+        ToolCallRecord fresh = new ToolCallRecord("new", "web_search", "ok", "{}", "r", "",
+                1, "t-del", "chat", "req-new", 200_000L);
+        recorder.record(old);
+        recorder.record(fresh);
+        assertEquals(1, recorder.deleteOlderThan(150.0));
+        assertEquals(List.of("new"), callIds(recorder.listForThread("t-del", 10)));
+        assertEquals(0, recorder.deleteOlderThan(50.0));
+    }
+
+    @Test
+    void sqliteDeleteOlderThanRemovesOnlyExpiredRecords() throws InterruptedException {
+        ToolCallLoggers.SqliteToolCallRecorder recorder = sqliteRecorder("delete.db");
+        try {
+            recorder.record(new ToolCallRecord("old", "web_search", "ok", "{}", "r", "",
+                    1, "t-del", "chat", "req-old", 100_000L));
+            recorder.record(new ToolCallRecord("new", "web_search", "ok", "{}", "r", "",
+                    1, "t-del", "chat", "req-new",
+                    System.currentTimeMillis()));
+            awaitRows(recorder, "t-del", 2);
+        } finally {
+            recorder.close();
+        }
+        ToolCallLoggers.SqliteToolCallRecorder reopened = sqliteRecorder("delete.db");
+        try {
+            double cutoff = System.currentTimeMillis() / 1000.0 - 86400.0;
+            assertEquals(1, reopened.deleteOlderThan(cutoff));
+            assertEquals(List.of("new"), callIds(reopened.listForThread("t-del", 10)));
+            assertEquals(0, reopened.deleteOlderThan(0.0));
+        } finally {
+            reopened.close();
+        }
+    }
 }

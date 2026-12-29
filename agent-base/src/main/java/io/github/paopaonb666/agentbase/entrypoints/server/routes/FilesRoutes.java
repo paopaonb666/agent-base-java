@@ -9,6 +9,7 @@ import java.util.UUID;
 
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.config.Settings;
+import io.github.paopaonb666.agentbase.core.text.CharMetrics;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.Background;
 import io.github.paopaonb666.agentbase.entrypoints.server.ErrorCode;
@@ -69,13 +70,24 @@ public class FilesRoutes {
 
     /** 取附件并校验属主；404 掩蔽（filestore 缺席由调用方先判）。 */
     private UploadedFileInfo ownedFile(String fileId, String userId) {
+        return ownedFile(fileId, userId, false);
+    }
+
+    /**
+     * R4-10：{@code allowUnowned} 仅撤销端点开启——遗留无主行（user_id=''）
+     * 的声明语义是"允许任意已验身份用户撤销"；读面（preview/chunks/raw）
+     * 不再放行，避免任意用户读他人线程遗留正文与原始字节。
+     */
+    private UploadedFileInfo ownedFile(String fileId, String userId, boolean allowUnowned) {
         UploadedFileStore fileStore = runtime.fileStore();
         if (fileStore == null) {
             throw new HttpError(503, ErrorCode.STORAGE_UNAVAILABLE, "附件存储未启用（存储后端不可用）");
         }
         List<UploadedFileInfo> infos = fileStore.getMany(List.of(fileId));
         UploadedFileInfo info = infos.isEmpty() ? null : infos.get(0);
-        if (info == null || !(info.userId().isEmpty() || info.userId().equals(userId))) {
+        boolean owned = info != null
+                && (info.userId().equals(userId) || (allowUnowned && info.userId().isEmpty()));
+        if (!owned) {
             // 404 而非 403：不向第三方泄露文件 id 的存在性。
             throw new HttpError(404, ErrorCode.NOT_FOUND, "文件不存在：" + fileId);
         }
@@ -143,7 +155,9 @@ public class FilesRoutes {
         if (data.length == 0) {
             throw new HttpError(400, ErrorCode.BAD_REQUEST, "上传文件为空");
         }
-        String filename = file.getOriginalFilename() == null ? "" : file.getOriginalFilename();
+        // S8：文件名 255 上限（MySQL strict mode 对超长 filename 直接 500）。
+        String filename = CharMetrics.head(
+                file.getOriginalFilename() == null ? "" : file.getOriginalFilename(), 255);
         String suffix = filename.contains(".")
                 ? filename.substring(filename.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT)
                 : "";
@@ -200,7 +214,7 @@ public class FilesRoutes {
         // 处理逻辑之前解析——未签名请求一律 401，不给存在性探测留口子）。
         String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
         requireModule(module);
-        ownedFile(fileId, userId); // 属主校验（不存在/非属主即 404）
+        ownedFile(fileId, userId, true); // 属主校验（无主遗留行仅撤销端点放行）
         UploadedFileStore fileStore = runtime.fileStore();
         boolean deleted = fileStore.deleteFile(fileId);
         var memory = runtime.memory();

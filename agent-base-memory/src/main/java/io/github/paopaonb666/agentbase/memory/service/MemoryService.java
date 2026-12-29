@@ -201,6 +201,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     private final Object captureRetryStartLock = new Object();
     /** 重试单守护线程；volatile 供 close() 中断与判空。 */
     private volatile Thread captureRetryWorker;
+    /** 重试队列非空信号：worker 空队列时等待，入队即唤醒（避免忙轮询）。 */
+    private final Object captureRetrySignal = new Object();
     /** 关闭标志：置位后不再入队/重放（关闭期不再打 LLM），剩余任务由 close 排空计数。 */
     private volatile boolean stopped = false;
 
@@ -494,7 +496,22 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
                                                      Integer topK, boolean applySalienceExempt,
                                                      List<String> candidateStatuses) {
         long started = System.nanoTime();
-        boolean hasEmbedding = embedder.dims() != null;
+        // W2：运行时健康判定——门槛放宽看本轮是否真拿到 query embedding
+        // （embedder 非 Null 但端点故障返回 null 时向量分量缺失）。预取一次
+        // 并下传 recallMemories，避免双重 embed。
+        List<Float> queryEmbedding = null;
+        if (embedder != null && embedder.dims() != null) {
+            try {
+                List<List<Float>> vectors = embedder.embed(
+                        List.of(query == null || query.isEmpty() ? " " : query));
+                if (vectors != null && !vectors.isEmpty()) {
+                    queryEmbedding = vectors.get(0);
+                }
+            } catch (Exception e) {
+                queryEmbedding = null;
+            }
+        }
+        boolean hasEmbedding = queryEmbedding != null;
         double minScore = settings.memory.recallMinScore;
         if (!hasEmbedding && minScore > 0) {
             // 降级关键词路径：混合分缺向量主力分量（权重 0.4），硬门槛会误杀
@@ -503,7 +520,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         }
         List<Retrieval.ScoredMemory> results = Retrieval.recallMemories(store, embedder, userId,
                 agentId, query, topK != null ? topK : settings.memory.recallTopK, minScore, settings,
-                vectorIndex, applySalienceExempt, candidateStatuses);
+                vectorIndex, applySalienceExempt, candidateStatuses, queryEmbedding);
         // 降级观测（#195）：embedding 缺席的检索打 degraded（纯 BM25 路径
         // 与正常混合召回在监控上可区分），而不是一律 ok。
         Metrics.memory().observe("search", hasEmbedding ? "ok" : "degraded",
@@ -555,10 +572,20 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         try {
             List<io.github.paopaonb666.agentbase.memory.textkit.TextKit.ChunkSpan> parts =
                     TextKit.chunkText(text, settings.memory.docChunkChars, settings.memory.docChunkOverlap);
-            // 幂等：同一 file_id 重复摄取先清旧分块。
-            store.deleteChunksForFile(fileId);
+            // W8：运行时故障先于删旧——非 Null embedder 返回 null 时中止并
+            // 保留旧分块（NullEmbedding 的 null 是合法无向量形态，照常落库）。
             List<List<Float>> vectors = embedder.embed(parts.stream()
                     .map(TextKit.ChunkSpan::text).toList());
+            if (vectors == null && embedder.dims() != null) {
+                long durationMs = (System.nanoTime() - started) / 1_000_000;
+                Metrics.memory().observe("ingest", "degraded", durationMs / 1000.0);
+                recordOp("ingest", userId, agentId, threadId, Map.of("file_id", fileId),
+                        "error", "embedder unavailable (vectors=None); old chunks preserved",
+                        durationMs);
+                return 0;
+            }
+            // 幂等：同一 file_id 重复摄取先清旧分块。
+            store.deleteChunksForFile(fileId);
             List<DocChunk> chunks = new ArrayList<>(parts.size());
             for (int i = 0; i < parts.size(); i++) {
                 var span = parts.get(i);
@@ -774,6 +801,16 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
                 return null;
             }
         };
+    }
+
+    @Override
+    public Map<String, Object> purgeAudit(double cutoffEpochSeconds) {
+        int ops = store.deleteOldOps(cutoffEpochSeconds);
+        int versions = store.deleteOldVersions(cutoffEpochSeconds);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("memory_ops", ops);
+        out.put("memory_versions", versions);
+        return out;
     }
 
     @Override
@@ -1074,7 +1111,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         Map<String, Object> detail;
         boolean captureFailed = false;
         try {
-            detail = pipeline.captureTurn(userId, agentId, threadId, transcript, humanCount, force);
+            detail = pipeline.captureTurn(userId, agentId, threadId, transcript, humanCount, force,
+                    messages);
         } catch (Exception e) {
             // 管线内部已逐步失败安全；这里兜底防任何漏网异常干扰调用方。
             LOG.error("memory: capture_turn 意外失败", e);
@@ -1087,7 +1125,8 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             // #182：解锁后再入队——重试线程的 tryLock 不与本轮持锁窗口相撞。
             // 队列有界、入队失败只 WARN（可观测不阻塞）；本轮丢失由下一轮
             // 全量快照 capture 天然覆盖，无需持久化死信。
-            enqueueCaptureRetry(userId, agentId, threadId, transcript, humanCount, force, 1);
+            enqueueCaptureRetry(userId, agentId, threadId, transcript, humanCount, force, 1,
+                    messages);
         }
         return detail;
     }
@@ -1116,11 +1155,12 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     /** 重试任务载荷：已渲染转写快照（不重渲染）+ 定位元组 + 失败计数
      * （attempt = 已失败次数，含首次实时失败；初值 1 = 实时轮失败后入队）。 */
     private record CaptureTask(String userId, String agentId, String threadId,
-                               String transcript, int humanCount, boolean force, int attempt) {
+                               String transcript, int humanCount, boolean force, int attempt,
+                               List<ChatMessage> messages) {
 
         CaptureTask withAttempt(int nextAttempt) {
             return new CaptureTask(userId, agentId, threadId, transcript,
-                    humanCount, force, nextAttempt);
+                    humanCount, force, nextAttempt, messages);
         }
     }
 
@@ -1132,14 +1172,25 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
      */
     void enqueueCaptureRetry(String userId, String agentId, String threadId,
                              String transcript, int humanCount, boolean force, int attempt) {
+        enqueueCaptureRetry(userId, agentId, threadId, transcript, humanCount, force, attempt, null);
+    }
+
+    /** 带全量消息快照的重试入队变体（目录 #76：重放时摘要仍可增量切片）。 */
+    void enqueueCaptureRetry(String userId, String agentId, String threadId,
+                             String transcript, int humanCount, boolean force, int attempt,
+                             List<ChatMessage> messages) {
         if (stopped) {
             return; // 已关闭：不再接收（close 之后的 captureTurn 不属于正常流程）
         }
+        List<ChatMessage> snapshot = messages == null ? null : new ArrayList<>(messages);
         if (!captureRetries.offer(new CaptureTask(userId, agentId, threadId,
-                transcript, humanCount, force, attempt))) {
+                transcript, humanCount, force, attempt, snapshot))) {
             LOG.warn("memory: capture 重试队列已满（{}），丢弃本轮失败转写（user='{}'）",
                     CAPTURE_RETRY_QUEUE_CAPACITY, userId);
             return;
+        }
+        synchronized (captureRetrySignal) {
+            captureRetrySignal.notifyAll();
         }
         synchronized (captureRetryStartLock) {
             if (captureRetryWorker == null) {
@@ -1164,31 +1215,40 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
      */
     private void drainCaptureRetries() {
         while (!stopped) {
-            CaptureTask task;
-            try {
-                task = captureRetries.poll(500, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                break; // close() 中断：退出（剩余任务由 close 排空计数 WARN）
-            }
+            CaptureTask task = captureRetries.peek();
             if (task == null) {
+                synchronized (captureRetrySignal) {
+                    if (captureRetries.isEmpty() && !stopped) {
+                        try {
+                            captureRetrySignal.wait(500);
+                        } catch (InterruptedException e) {
+                            break; // close() 中断：退出（剩余任务由 close 排空计数 WARN）
+                        }
+                    }
+                }
                 continue;
             }
             if (stopped) {
-                // close 竞态：任务已出队但服务在关闭——不执行（关闭期不打 LLM）。
-                LOG.warn("memory: 关闭时丢弃 1 条已出队待重试 capture 任务（user='{}'）",
+                // close 竞态：服务在关闭——不执行（关闭期不打 LLM）。
+                LOG.warn("memory: 关闭时丢弃 1 条待重试 capture 任务（user='{}'）",
                         task.userId());
                 break;
             }
             CaptureLockSession session = acquireCaptureLock(task.userId(), true);
             if (session.notAcquired()) {
                 // BUSY（实时轮持锁让路）或 SKIPPED（分布式锁等待超时）：
-                // 回队尾下轮再试，短退避防空转。
-                requeueCapture(task);
+                // 任务留在队首下轮再试，短退避防空转（不摘队再回队，避免
+                // 观测面在摘队窗口短暂看到空队列）。
                 sleepQuietly(CAPTURE_RETRY_BACKOFF_MS);
                 continue;
             }
+            CaptureTask claimed = captureRetries.poll();
+            if (claimed == null) {
+                session.release();
+                continue;
+            }
             try {
-                replayCapture(task);
+                replayCapture(claimed);
             } finally {
                 session.release();
             }
@@ -1201,7 +1261,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         long started = System.nanoTime();
         try {
             pipeline.captureTurn(task.userId(), task.agentId(), task.threadId(),
-                    task.transcript(), task.humanCount(), task.force());
+                    task.transcript(), task.humanCount(), task.force(), task.messages());
         } catch (Exception e) {
             long durationMs = (System.nanoTime() - started) / 1_000_000;
             String errorText = e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -1267,9 +1327,10 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     }
 
     @Override
-    public String composeContext(String userId, String agentId, String threadId, String query) {
-        // 线程级冻结注入段（画像+记忆块+摘要快照）：同线程返回逐字节相同的
-        // 缓存内容（供应商前缀缓存的地基）；逐轮变化的召回走 recallContext。
+    public String composeContext(String userId, String agentId, String threadId) {
+        // 线程级冻结注入段（画像+记忆块）：同线程返回逐字节相同的缓存内容
+        // （供应商前缀缓存的地基）；会话摘要走 summaryContext，逐轮变化的
+        // 召回走 recallContext。目录 #102：query 参数已删。
         return composeFrozen(userId, agentId, threadId);
     }
 
@@ -1302,11 +1363,9 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             List<MemoryBlock> globalBlocks = store.listBlocks(userId, "*");
             List<MemoryBlock> agentBlocks = store.listBlocks(userId, agentId);
             Map<String, Object> profile = settings.memory.profileEnabled ? getProfile(userId) : null;
-            SessionSummary summaryRecord = store.getSummary(userId, threadId);
             List<MemoryBlock> blocks = new ArrayList<>(globalBlocks);
             blocks.addAll(agentBlocks);
             frozen = MemoryContext.composeFrozenContext(profile, blocks,
-                    summaryRecord != null ? summaryRecord.summary() : null,
                     injectionMaxChars()); // 条目 15 INJECTION 域：token 上限折算字符口径
         } catch (Exception e) {
             LOG.warn("memory: 冻结注入段组装失败（本轮不注入）", e);
@@ -1334,6 +1393,21 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     private void IteratorRemoveFirst() {
         List<String> eldest = snapshots.keySet().iterator().next();
         snapshots.remove(eldest);
+    }
+
+    @Override
+    public String summaryContext(String userId, String agentId, String threadId) {
+        // 目录 #19：会话摘要从冻结段挪出的独立贴尾块——不进快照缓存（摘要
+        // 每 ~12 条消息推进一次，缓存会让它停在旧节点）；失败降级为不注入。
+        try {
+            SessionSummary summaryRecord = store.getSummary(userId, threadId);
+            return MemoryContext.composeSummaryContext(
+                    summaryRecord != null ? summaryRecord.summary() : null,
+                    injectionMaxChars());
+        } catch (Exception e) {
+            LOG.warn("memory: 会话摘要块组装失败（本轮不注入）", e);
+            return null;
+        }
     }
 
     @Override

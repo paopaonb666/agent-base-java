@@ -199,13 +199,11 @@ public final class AgentRuntime {
         if (!settings.llmFast.isConfigured()) {
             return null;
         }
-        // 快档视图的计量独立挂（对应 Python build_llm(profile="fast") 在
-        // cost.enabled 时同样挂 CostMeterHandler(profile="fast")）——图执行
-        // 走视图自己的 runtime，不会经过主 sink。
+        // 快档视图的计量独立挂（对应 Python build_llm(profile="fast") 同样挂
+        // LlmUsageMeter(profile="fast")）——图执行走视图自己的 runtime，不会
+        // 经过主 sink。
         ModelRuntime fastLlm = LlmFactory.buildLlm(settings, "fast",
-                settings.cost.enabled
-                        ? io.github.paopaonb666.agentbase.core.llm.UsageSinks.costMeterSink("fast")
-                        : ModelRuntime.noopUsageSink());
+                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("fast"));
         AgentRuntime view = new AgentRuntime(settings, fastLlm, modules, tools, checkpointer,
                 toolRecorder, fileStore, memory, threadIndex, planStore, null, compaction, redis);
         profileViews.put(profile, view);
@@ -364,13 +362,10 @@ public final class AgentRuntime {
         // 共享池，与模块/工具库/记忆工具同规。
         io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcp =
                 io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.load(resolved);
-        // usage 采集（T4.1）：cost.enabled 时挂成本计量 sink，未启用时完全不
-        // 挂（对应 Python build_llm 的条件挂载——否则 pending 队列没有
-        // flusher 消费、metrics 也会泄漏 Python 不会输出的指标）。
+        // usage 采集（#89）：无条件挂 LLM 用量观测 sink（只记不限，对应
+        // Python build_llm 恒挂 LlmUsageMeter）。
         ModelRuntime llm = LlmFactory.buildLlm(resolved, "main",
-                resolved.cost.enabled
-                        ? io.github.paopaonb666.agentbase.core.llm.UsageSinks.costMeterSink("main")
-                        : ModelRuntime.noopUsageSink());
+                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"));
         // 主路径弹性包（#1/#10/#73/#75/#71/#72）：并发信号量 + 指数退避重试 +
         // 滑窗重试预算 + LLM_FALLBACKS 备用模型链 + 逐链元素熔断器（主力
         // open 时链自动跳备用模型），图执行节点经 ModuleContext.llm() 透明
@@ -379,9 +374,7 @@ public final class AgentRuntime {
         java.util.List<ModelRuntime> chain = new java.util.ArrayList<>();
         chain.add(breakered(llm, resolved));
         for (ModelRuntime fallback : LlmFactory.buildFallbacks(resolved,
-                resolved.cost.enabled
-                        ? io.github.paopaonb666.agentbase.core.llm.UsageSinks.costMeterSink("main")
-                        : ModelRuntime.noopUsageSink())) {
+                io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"))) {
             chain.add(breakered(fallback, resolved));
         }
         llm = new io.github.paopaonb666.agentbase.core.llm.ResilientModelRuntime(
@@ -432,7 +425,7 @@ public final class AgentRuntime {
                             + "index; refusing to start (fail-safe). Fix the storage and "
                             + "restart, or run ENV=development for local debugging.");
         }
-        // 快档侧（成本治理）：非 all_main 时为形成管线装配限流回退包装
+        // 快档侧：非 all_main 时为形成管线装配限流回退包装
         // （抽取/画像/摘要走它，整合裁决按 profile 决定）。LLM_FAST_* 未
         // 配置时 buildLlm("fast") 回落主力配置的工具安全形态（#128，对齐
         // Python build_llm 恒返回客户端的语义）——分流能力不缺位。
@@ -441,9 +434,7 @@ public final class AgentRuntime {
                 && !"all_main".equals(resolved.memory.pipelineProfile)) {
             fastLlm = new ResilientLlm(
                     LlmFactory.buildLlm(resolved, "fast",
-                            resolved.cost.enabled
-                                    ? io.github.paopaonb666.agentbase.core.llm.UsageSinks.costMeterSink("fast")
-                                    : ModelRuntime.noopUsageSink()),
+                            io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("fast")),
                     llm,
                     resolved.llmFast.concurrency);
         }

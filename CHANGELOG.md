@@ -19,8 +19,8 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   短名单 min-max 归一 + spread 信息门）、高显著度召回豁免（#181）、
   去重余弦预筛（#38）、关键词/向量下推（#326/#327/#324）。
 - LLM 弹性：回落链（#71）、自研熔断器（#72）、流式 idle 看门狗、
-  per-model 窗口（#4）、token 修正系数与 estimated_input 对账指标
-  （#340/L88）、上下文窗口压力仪表（#19）。
+  per-model 窗口（#4）、token 修正系数（#340/L88）、上下文窗口压力仪表
+  （#19）。
 - 治理与护栏：per-user 限流（#78）、全局 run 并发闸门（#79）、
   SSE 可选超时（L82）、工具循环检测（#5）、工具结果外置 + 分页回读
   （#6/#23）、不可信结果标记（#84）、四域上下文预算（#15）、
@@ -31,8 +31,106 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
 
 ### Changed
 
-- 质量基线：全量测试 1000 全绿（793 基座 + 207 记忆包）；JaCoCo 行覆盖门 0.78
-  （双 bundle 实测 0.7859 / 0.7915）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
+- 成本治理模块整体下线（对齐 Python `44c5883`）：删除 `extensions/costmeter`
+  （CostGovernor / CostMeter / CostLedger / RedisCostCounters）、`COST_*` 配置节
+  与 `cost_usage` 表、invoke 的 429 `budget_blocked` 预算门、`/health` 的 `cost`
+  组件、`/metrics` 的 `llm_cost_cny_total` 与 `estimated_input` 指标；残留
+  `COST_*` env 按 Python `extra=ignore` 语义静默忽略。新增纯观测计数器
+  `LlmMetrics`：`llm_tokens_total{profile,direction}` 与
+  `llm_calls_total{profile}`（profile 封闭枚举 main/fast，direction 封闭枚举
+  input/output，非法 profile 抛 `IllegalArgumentException`），`build_llm` /
+  fallback 链 / 快档视图无条件挂载 `UsageSinks.llmMetricsSink`（只记不限）。
+- ADR-014 miner 数据挖掘管线（对齐 Python `44c5883` / `69b9a83` / `9ce76d4`）：
+  新增 `modules/miner/`（`MinerModule` + 五阶段图 `scope → discover → extract →
+  merge → report`，入口 `route` 节点按 `stage`/`__continue__` 路由支持断点续跑）；
+  `MINER_*` 配置节（`max_candidates=40` / `seed_query_count=6` /
+  `extract_concurrency=4` / `fetch_max_chars=20000` / `fetch_tool_name=web_fetch` /
+  `artifact_dir=./artifacts/miner` / `thin_extract_retry=true`）；结构化输出经
+  JSON Schema 提示 + 平衡括号解析（`MinerStructured`）；抽取有界并发、同 URL
+  抓取共享、锚定窗口、垃圾文本防护、薄记录补源、候选级旁路落表与收割；
+  merge NFKC 去重 + `[冲突]` 披露 + 组内最低置信度；report 写 CSV（utf-8-sig）/
+  JSON / Markdown 产物，空产出不写产物不标 `finished`；`POST
+  /v1/agents/{module}/threads/{thread_id}/continue` 断点续跑端点（未知线程 404、
+  忙线程 409、完成态空转零模型调用）；`TASK_ROUTING_*` 配置节与
+  `core/TaskRouting` 规则判定，`mode=auto` 优先级 miner > planner > chat，
+  `mode=chat` 显式绕过，miner 缺席静默降级；regenerate 空 message 回溯树上
+  human 原文路由（账本 C5/C6），附件 id 去重（C8）且 regenerate 忽略新附件（C9）；
+  invoke 空消息由 422 改为 400「消息不能为空」（对齐 Python，regenerate 放行）。
+  同步新增 `SCHEDULER_*` / `RETENTION_*` 配置节（调度器实现见 W1.5 条目）。
+- W1.3 token 效率目录（对齐 Python `1c027d0` / `615df7b` / `c5e3a82` / `266ea41` /
+  `7adc9ca` / `bf89d5f` / `7c566ad`）：
+  - 上下文引擎：`buildModelInput` 修剪边界轮对齐（#18）+ 工具边界向后扩界纳入配对
+    `AIMessage(tool_calls)`；旧 `ToolMessage` 超出最近 2 轮折叠为占位副本（#32）；
+    非末尾悬挂 `ai(tool_calls)` 剥除（parity-05）；`countMessageTokens` 计入
+    `tool_calls` JSON（#20），tool 消息走 ASCII 0.3 系数（#21，仅字符估算器生效）；
+    `EstimatingTokenCounter` 覆盖 CJK 七区段（C2）；新增 `MEMORY_SUMMARY_PREFIX` 与
+    摘要贴尾块（#19，注入顺序 `[frozen, summary, recall, attachment, human]`）；
+    `MemoryPort.composeContext` 删除死参数 `query`（#102）。
+  - planner：execute 输入改为 `[恒定纪律前缀, 原始 human 对象, 变量贴尾]`（#3/#31/#54），
+    `produced` 单独过 `buildModelInput`；synth 只发 `[SYNTH_SYSTEM, 子任务清单+原始 goal]`
+    （#4/#55）；goal 恒取最后一条 human（#29）；check 空输出/过短原地重试一次（#47）；
+    plan goal 截 2000 字符（#50）。
+  - 记忆后台：`consolidateBatch` ≤5 候选单次 LLM 调用 + 序号 JSON 解析 + 单对象容错 +
+    解析失败逐候选回退（#74，保留敏感红线/去重预筛扩展）；滚动摘要按
+    `covered_message_count` 增量切片并写回新覆盖数（#76），新增
+    `MEMORY_SUMMARY_MIN_NEW_MESSAGES` 门槛（#77）；画像合并紧凑 JSON（#78）；
+    `EXTRACTION_PROMPT` 压缩（#83）；转写工具行截 120（#84）。
+  - 装配与工具：writer 显式 `tools=[]`（#51）；`CHAT_ECHO_TOOL=true` 显式开启 echo
+    样板工具（#13）；附件头只留文件名+格式（#15）；`web_search` docstring 压缩（#11）；
+    `formatWebContext` 单条摘要截 240 + 总预算 4000 且去除 engine 标签（#30/#34）。
+  - 质量基线：全量测试 1066 全绿（851 基座 + 215 记忆包）；JaCoCo 行覆盖门 0.78
+    （双 bundle 实测 0.8189 / 0.8187）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
+- W1.4 缺陷猎捕修复（对齐 Python `1052c65` / `9855f62` / `fb24336` / `b0a036e` / `9ce76d4`）：
+  - 配置：旧键 `LLM_HEALTH_PROBE_MODEL` 精确路由到 `observability.health_probe_model`（F2）；
+    `requireFloat` 拒绝 inf/nan（F4）；`CHECKPOINTER_SQLITE_PATH` 空串拒绝（F5）；
+    `AGENT_MODULES` 非空且去重（F6）；点号键 `memory.enabled` 归位（F7）；宿主裸 `ENV`
+    剔除（F8）；非 deepseek provider 必须显式 `LLM_BASE_URL`（F9）；dotenv/env 空串按未设置
+    过滤（F10）；新增 `LLM_REQUEST_TIMEOUT_SECONDS`（默认 300，`LLM_MAIN_TIMEOUT` 兼容别名，X5）。
+  - 数值与树：cosine 按各自 max|xi| 重缩放（1052c65）；`restoreSubtree` 目标不存在 404 +
+    删除态祖先连带恢复（T2）；`claimThreadIndex` 并发消失重试后抛错（T3）；树锁后台续租
+    （默认 TTL/3，锁易主停止、瞬时异常继续，T4/R3-3）；树写失败回滚本次新插索引行（C7）。
+  - LLM/工具：确定性 4xx 不重试（X4，`LlmErrors`）；OpenAI SDK 内部重试归零（X2）；
+    失败调用仍计 usage 次数（X6）；`PauseForApprovalException` 透传（X1）；`callAll`
+    失败取消并发兄弟并透传暂停（R3-1）。
+  - 记忆：首建摘要全量转写（W1）；embedder 运行时故障按降级门槛（W2）；kind 过滤 3×limit
+    超取（W3）；摘要基线漂移重置（W4）；多候选单对象回退（W5）；批内 ADD 落库前强相似
+    去重（W6，Java 侧追加词面重叠校验避免 RRF 相对排名误杀）；重摄取 embed 失败保留旧分块
+    （W8）；单字中文查询子串加分（W9）；NaN salience 归 0.5（W10）；画像 id 超长 md5 折叠
+    （R4-3）；列表排序 `memory_id DESC` 并列（R4-5）；MySQL 时间戳微秒精度（R4-7）。
+  - 文件/路由/工具：`bindThread` 不覆写他人线程（S5）；SQLite 还原 `created_at`（S7）；
+    上传文件名 255 上限（S8）；无主遗留附件仅撤销端点放行（R4-10）；MySQL filestore 补
+    `thread_id` 索引（R4-2b）；附件截断提示带字符数（P05）；planner replan 保留 pending
+    （P03/P11）、首次解析失败带反馈重试（P09）；单字查询相关性回退（P10）；`//`/`%` 除零
+    可读错误（P12）；`formatWebContext` 条目粒度截断 + 省略标记（P13）；SSE 生产者兜底
+    `Throwable`（S2）；CLI `--thread-id` 启动前校验（R2-06）。
+  - N/A 登记：X3/X8/X10/P02（Java 无 tool_routing / verification / ToolResilience）、
+    R2-10（无 python_repl）、W7（Java rerank 为本地 embedding 短名单）、R2-07（无 pydantic
+    ValidationError，由 SettingsError/ThreadIdError exit 2 覆盖）。
+- W1.5 事件触发器与保留期清理（对齐 Python ADR-007 / perf B2 / WP2 条目 19）：
+  - 调度器：新增 `extensions/scheduler/`（`Scheduler` / `SchedulerJob` / `SchedulerError` /
+    `JobRunners` / `SchedulerJobs` / `SchedulerHolder`）；`SCHEDULER_ENABLED` +
+    `SCHEDULER_JOBS_JSON` 声明解析（`every_seconds` / `daily_at`，非法声明启动快速失败）；
+    每任务独立 daemon 线程循环 + 连续失败指数退避（30s 起、封顶 1h）+ per-job
+    `ReentrantLock` 互斥 + `trigger` 异步执行；`/health` 新增 `scheduler` 组件（未启用缺席，
+    未运行或连续失败为 degraded）；`POST /v1/triggers/{job_name}`（鉴权先行、job 名
+    `^[a-z][a-z0-9_]*$` 且 ≤64 → 422、调度器未启用 503、未知名 404、成功
+    `{"triggered","status":"scheduled"}`）；`ServerConfiguration` 装配并启停调度器。
+  - 内置任务：`noop`、`memory_nightly_capture`（thread_index 枚举 + checkpointer 快照 +
+    `captureTurn(force=true)`，单线程失败隔离）、`miner_batch`（miner 模块缺席让位、
+    完成态跳过、单目标失败隔离、目标哈希派生线程 id）、`thread_retention`（两道闸
+    `RETENTION_ENABLED` / `RETENTION_DRY_RUN`、批量最久未活跃优先、删除前复核、树锁争用
+    跳过、单条失败保留索引行）、`audit_retention`（`RETENTION_AUDIT_ENABLED` /
+    `RETENTION_AUDIT_DAYS`，工具审计与记忆审计独立失败）；Redis 全局锁
+    `lock:nightly_capture` / `lock:miner_batch` / `lock:thread_retention` /
+    `lock:audit_retention`（抢不到让位，持锁期间 TTL/3 心跳续租）。
+  - 存储与收口：新增 `core/ThreadDataPurger`（树写锁内删除 checkpointer 含 supervisor
+    派生键、附件、树节点/指针、计划快照、记忆级联，索引行最后删）；`CoreStore.listIdleThreads`
+    （SQL 按 `updated_at` 升序 + limit，内存后端空表）；`ToolCallRecord.createdAtMillis` +
+    `ToolCallRecorder.deleteOlderThan`（memory 按创建时刻、sqlite 独立连接按 UTC
+    `created_at`、mysql 短连接）；`MemoryStore.deleteOldOps` / `deleteOldVersions` 与
+    `MemoryService.purgeAudit`。
+  - 质量基线：全量测试 1169 全绿（940 基座 + 229 记忆包）；JaCoCo 双 bundle 行覆盖门通过
+    （`All coverage checks have been met.`）。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）
 

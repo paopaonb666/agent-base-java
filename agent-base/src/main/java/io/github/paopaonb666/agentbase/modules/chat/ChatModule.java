@@ -48,9 +48,22 @@ public final class ChatModule implements AgentModule {
         return ChatGraphs.buildChatGraph(ctx);
     }
 
-    /** #24：默认装配为空——echo 样板工具不再进共享工具池。 */
+    /**
+     * 样板 echo 工具（目录 #13）不进生产默认池：它随所有模块所有轮绑定，
+     * 76+208 字符的 docstring+schema 与任务无关时也逐轮白付。按
+     * {@code CHAT_ECHO_TOOL=true} 显式开启（演示/回归需要端到端
+     * "贡献 → 池 → ToolNode" 往返时）。
+     */
     @Override
     public List<AgentTool> getTools() {
+        String raw = System.getenv("CHAT_ECHO_TOOL");
+        if (raw == null) {
+            raw = System.getProperty("CHAT_ECHO_TOOL");
+        }
+        String value = raw == null ? "" : raw.strip().toLowerCase(java.util.Locale.ROOT);
+        if (value.equals("1") || value.equals("true") || value.equals("yes")) {
+            return List.of(new EchoTool());
+        }
         return List.of();
     }
 

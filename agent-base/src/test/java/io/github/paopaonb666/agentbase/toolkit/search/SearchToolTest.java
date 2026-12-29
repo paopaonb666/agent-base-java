@@ -246,8 +246,8 @@ class SearchToolTest {
         // 逐字对齐 Python format_web_context 的拼接结果；尾行引用约定为
         // Java 侧扩展（#254/#338，Python 差异登记在案）。
         String expected = "以下是从互联网搜索到的相关信息：\n"
-                + "\n[1] Alpha\n    URL: https://example.com/a\n    摘要: alpha content (来源: tavily)"
-                + "\n\n[2] Beta\n    URL: https://example.com/b\n    摘要: beta content (来源: tavily)\n"
+                + "\n[1] Alpha\n    URL: https://example.com/a\n    摘要: alpha content"
+                + "\n\n[2] Beta\n    URL: https://example.com/b\n    摘要: beta content\n"
                 + "\n（回答引用以上来源时，请用 [n] 标注对应序号）";
         assertEquals(expected, SearchPipeline.formatWebContext(results));
         assertEquals("", SearchPipeline.formatWebContext(List.of()));
@@ -348,7 +348,7 @@ class SearchToolTest {
         String out = callTool(tool(), "{\"query\": \"拉康 精神分析\"}");
         assertTrue(out.startsWith("以下是从互联网搜索到的相关信息："));
         assertTrue(out.contains("[1] "));
-        assertTrue(out.contains("(来源: tavily)"));
+        assertFalse(out.contains("(来源: tavily)"), "目录 #34：engine 标签去除");
     }
 
     /** 录制事件的事件通道替身（#277：step/sources 发射断言用）。 */
@@ -791,5 +791,32 @@ class SearchToolTest {
         } catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Test
+    void singleCharQueryStillScoresRelevance() {
+        // P10：单字中文查询 bigram 切空——回退单字词项，相关性不再恒 0。
+        SearchResult hit = new SearchResult("茶文化", "https://example.com/tea",
+                "关于茶的历史与冲泡", 1, "tavily");
+        SearchResult miss = new SearchResult("无关", "https://example.com/x",
+                "完全无关的内容", 2, "tavily");
+        assertTrue(SearchPipeline.scoreRelevance(hit, "茶") > 0.0);
+        assertEquals(0.0, SearchPipeline.scoreRelevance(miss, "茶"), 1e-12);
+    }
+
+    @Test
+    void formatWebContextOmitsOverflowEntriesWithMarker() {
+        // P13：条目粒度截断——超预算条目整条省略并标注剩余条数，总预算含尾行。
+        java.util.List<SearchResult> results = new java.util.ArrayList<>();
+        for (int i = 1; i <= 20; i++) {
+            results.add(new SearchResult("标题" + i, "https://example.com/" + i,
+                    "摘".repeat(500), i, "tavily"));
+        }
+        String out = SearchPipeline.formatWebContext(results);
+        assertTrue(io.github.paopaonb666.agentbase.core.text.CharMetrics.len(out) <= 4000,
+                "总预算 4000 码点");
+        assertTrue(out.contains("…（后续 "), out);
+        assertTrue(out.contains("条已省略）"), out);
+        assertTrue(out.endsWith("（回答引用以上来源时，请用 [n] 标注对应序号）"), out);
     }
 }

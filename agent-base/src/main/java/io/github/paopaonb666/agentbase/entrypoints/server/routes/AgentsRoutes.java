@@ -23,6 +23,7 @@ import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
+import io.github.paopaonb666.agentbase.core.TaskRouting;
 import io.github.paopaonb666.agentbase.core.ThreadId;
 import io.github.paopaonb666.agentbase.core.text.CharMetrics;
 import io.github.paopaonb666.agentbase.core.context.ContextEngine;
@@ -45,9 +46,9 @@ import io.github.paopaonb666.agentbase.entrypoints.server.MessageSerializers;
 import io.github.paopaonb666.agentbase.entrypoints.server.RateLimiters;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunGate;
 import io.github.paopaonb666.agentbase.entrypoints.server.SseStreams;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostBudgetExceededException;
-import io.github.paopaonb666.agentbase.extensions.costmeter.CostGovernor;
+import io.github.paopaonb666.agentbase.extensions.events.Events;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo;
+import io.github.paopaonb666.agentbase.modules.miner.graph.MinerState;
 import io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore;
 
 /**
@@ -80,18 +81,14 @@ public class AgentsRoutes {
 
     private final AgentRuntime runtime;
     private final AuthBackends.AuthBackend auth;
-    private final CostGovernor governor;
     /** #78 per-user 令牌桶（invoke 入口 enforcement；0 = 不限）。 */
     private final RateLimiters.PerUserRateLimiter rateLimiter;
     /** #79 全局 run 并发闸门（0 = 不限）。 */
     private final RunGate runGate;
 
-    public AgentsRoutes(AgentRuntime runtime, AuthBackends.AuthBackend auth,
-                        org.springframework.beans.factory.ObjectProvider<CostGovernor> governorProvider) {
+    public AgentsRoutes(AgentRuntime runtime, AuthBackends.AuthBackend auth) {
         this.runtime = runtime;
         this.auth = auth;
-        // COST_ENABLED=false 时 governor bean 缺席（null）——可选注入。
-        this.governor = governorProvider.getIfAvailable();
         // #78 per-user 限流：0 = 不限（本机开发），production 由
         // ensureProductionReady 强制显式配置。
         this.rateLimiter = new RateLimiters.PerUserRateLimiter(runtime.settings().rateLimitPerMinute);
@@ -193,11 +190,13 @@ public class AgentsRoutes {
                              @RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
                              @RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
                              @RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
-        // 请求体校验（422 优先，对齐 FastAPI 校验层）。长度按码点计数
-        // （Pydantic max_length 语义），代理对内容与 Python 侧同界。
-        if (body.message() == null || body.message().isEmpty()
-                || CharMetrics.len(body.message()) > 100_000) {
-            throw new HttpError(422, ErrorCode.VALIDATION, "message 必须是 1..100000 字符");
+        // 请求体校验（422 优先，对齐 FastAPI 校验层）。message 允许空串
+        // （regenerate 模式重发树上既有 human 原文，前端发空串——真实
+        // E2E 踩过 422）；非 regenerate 的空消息在路由后以 400 拒绝。
+        // 长度按码点计数（Pydantic max_length 语义），代理对内容与 Python 同界。
+        String rawMessage = body.message() == null ? "" : body.message();
+        if (CharMetrics.len(rawMessage) > 100_000) {
+            throw new HttpError(422, ErrorCode.VALIDATION, "message 最多 100000 字符");
         }
         if (body.threadId() != null && (body.threadId().length() > 128
                 // (?U)：Python re 的 \w 是 unicode 语义（中文 thread id 合法），
@@ -216,19 +215,28 @@ public class AgentsRoutes {
         if (!LlmFactory.PROFILES.contains(profile)) {
             throw new HttpError(422, ErrorCode.VALIDATION, "profile 必须是 " + String.join("|", LlmFactory.PROFILES));
         }
-        // 预算熔断（T4.2）：在建流之前检查——429 优先于半截 SSE。
-        if (governor != null) {
-            try {
-                governor.check();
-            } catch (CostBudgetExceededException exc) {
-                throw new HttpError(429, ErrorCode.BUDGET_BLOCKED, String.valueOf(exc.getMessage()));
-            }
+        boolean regenerate = body.regenerateFlag();
+        // 附件去重（账本 C8）：getMany 按请求序逐 id 取出，重复 id 会重复
+        // 注入；regenerate 同口径忽略请求携带的 attachments（账本 C9）。
+        List<String> effectiveAttachments = regenerate
+                ? List.of()
+                : dedupeAttachments(body.attachments());
+        // 路由文本：regenerate 且 message 为空时回溯树上既有 human 原文
+        // （账本 C5/C6）——否则重发挖掘轮会掉回 chat 图。
+        String routingText = rawMessage;
+        if (regenerate && routingText.strip().isEmpty()) {
+            routingText = regenerateRoutingText(module, body);
         }
-        // 难度分流（M9）：mode 只决定调哪张图——thread 前缀、记忆 agent_id、
-        // 属主、附件绑定、形成钩子全部维持请求模块不变（决策 5）。
+        // 难度分流（M9）+ 长任务路由（ADR-014 决策 9）：mode 只决定调哪张
+        // 图——thread 前缀、记忆 agent_id、属主、附件绑定、形成钩子全部
+        // 维持请求模块不变（决策 5）。优先级（auto）：挖掘意图 > 长消息
+        // 启发 plan > 普通对话；mode="chat" 显式绕过一切分流。
+        boolean useMining = "auto".equals(mode)
+                && runtime.modules().containsKey("miner")
+                && TaskRouting.isLongTask(routingText, runtime.settings());
         boolean usePlan = "plan".equals(mode)
-                || ("auto".equals(mode) && (CharMetrics.len(body.message()) > 200
-                        || (body.attachments() != null && !body.attachments().isEmpty())));
+                || ("auto".equals(mode) && !useMining
+                        && (CharMetrics.len(routingText) > 200 || !effectiveAttachments.isEmpty()));
         if (usePlan && !runtime.modules().containsKey("planner")) {
             if ("plan".equals(mode)) {
                 throw new HttpError(503, ErrorCode.MODULE_UNAVAILABLE, "planner 模块未启用（AGENT_MODULES 不含 planner）");
@@ -241,7 +249,11 @@ public class AgentsRoutes {
         if (view == null) {
             throw new HttpError(400, ErrorCode.BAD_REQUEST, "LLM_FAST_* 未配置：profile=\"fast\" 不可用（配置快速档或使用默认档）");
         }
-        CompiledGraph graph = graphOr404(view, usePlan ? "planner" : module);
+        String graphModule = useMining ? "miner" : usePlan ? "planner" : module;
+        CompiledGraph graph = graphOr404(view, graphModule);
+        if (rawMessage.strip().isEmpty() && !regenerate) {
+            throw new HttpError(400, ErrorCode.BAD_REQUEST, "消息不能为空");
+        }
         String userThreadId = body.threadId() != null && !body.threadId().isEmpty()
                 ? body.threadId()
                 : io.github.paopaonb666.agentbase.extensions.Observability.newRequestId();
@@ -302,12 +314,13 @@ public class AgentsRoutes {
         // cursor 直接续跑（plan 节点检测到已注入 tasks 即跳过重拆）。
         Map<String, Object> planSeed = planContinuationSeed(runtime, body, usePlan, fullThreadId);
         List<ChatMessage> messagesInput = new ArrayList<>();
-        // 记忆上下文注入（M6d + T2.1）：冻结段在前，召回段紧随其后；任何
-        // 一段失败都静默降级。
+        // 记忆上下文注入（M6d + T2.1 + 目录 #19）：冻结段 → 摘要段 → 召回段
+        // 顺序注入；任何一段失败都静默降级。
         var memory = runtime.memory();
         if (memory != null) {
-            String contextBlock = memory.composeContext(userId, module, fullThreadId, body.message());
-            String recallBlock = memory.recallContext(userId, body.message());
+            String contextBlock = memory.composeContext(userId, module, fullThreadId);
+            String summaryBlock = memory.summaryContext(userId, module, fullThreadId);
+            String recallBlock = memory.recallContext(userId, rawMessage);
             // 条目 13（PromptComposer）：注入层只在日志侧标注层 id/版本——
             // composeContext/recallContext 返回值与下方 SystemMessage 消息
             // 构造逐字节不动（冻结段快照缓存语义不受影响）。graph 字段=发起
@@ -319,7 +332,7 @@ public class AgentsRoutes {
                 PromptComposer.logLayer(PromptComposer.Layer.memoryRecall(recallBlock), module);
             }
             // Arrays.asList 允许 null 元素：记忆缺席（null）= 该段静默降级。
-            for (String block : java.util.Arrays.asList(contextBlock, recallBlock)) {
+            for (String block : java.util.Arrays.asList(contextBlock, summaryBlock, recallBlock)) {
                 if (block != null && !block.isEmpty()) {
                     messagesInput.add(SystemMessage.from(block));
                 }
@@ -330,14 +343,14 @@ public class AgentsRoutes {
         // 不残留 file↔thread 绑定行。
         Map<String, Object> attachExtra = new LinkedHashMap<>();
         List<Map<String, Object>> attachmentsMeta = List.of();
-        if (body.attachments() != null && !body.attachments().isEmpty()) {
+        if (!effectiveAttachments.isEmpty()) {
             UploadedFileStore fileStore = runtime.fileStore();
             if (fileStore == null) {
                 throw new HttpError(503, ErrorCode.STORAGE_UNAVAILABLE, "附件存储未启用（存储后端不可用）");
             }
-            List<UploadedFileInfo> attachmentInfos = fileStore.getMany(body.attachments());
+            List<UploadedFileInfo> attachmentInfos = fileStore.getMany(effectiveAttachments);
             List<String> missingOrUnauthorized = new ArrayList<>();
-            for (String fileId : body.attachments()) {
+            for (String fileId : effectiveAttachments) {
                 boolean exists = attachmentInfos.stream().anyMatch(i -> i.fileId().equals(fileId));
                 boolean owned = attachmentInfos.stream()
                         .anyMatch(i -> i.fileId().equals(fileId)
@@ -377,7 +390,7 @@ public class AgentsRoutes {
                 meta.put("format", img.format());
                 imageMeta.add(meta);
             }
-            UserMessage human = Attachments.humanMessage(body.message(), imageMeta);
+            UserMessage human = Attachments.humanMessage(rawMessage, imageMeta);
             messagesInput.add(human);
             // 附件元数据落到图状态 extras（历史回放由 human 消息承载）。
             List<Map<String, Object>> attachmentsMetaCopy = new ArrayList<>();
@@ -389,13 +402,22 @@ public class AgentsRoutes {
             // 树形态（ADR-013）下同时进 human 节点的 attachments_json（历史链路）。
             attachmentsMeta = attachmentsMetaCopy;
             attachExtra.put("attachments", Map.of(String.valueOf(messagesInput.size() - 1), attachmentsMeta));
-        } else {
-            messagesInput.add(UserMessage.from(body.message()));
+        } else if (!regenerate) {
+            // regenerate 不追加新 human（重发树上既有节点原文，由树准备
+            // 重建后追加；空 message 也不构造空 UserMessage——langchain4j
+            // 拒绝空白文本）。
+            messagesInput.add(UserMessage.from(rawMessage));
         }
         // 种子键统一收口：附件 extras（attachments 表）与 planner 延续种子。
         Map<String, Object> inputExtra = new LinkedHashMap<>();
         inputExtra.putAll(attachExtra);
         inputExtra.putAll(planSeed);
+        // miner 续跑标记复位：正常 invoke 必须从 scope 起跑（上一次
+        // /continue 若在 route 节点后中断，checkpoint 里可能残留
+        // __continue__=true——不复位会按旧 stage 续跑而不是开新挖掘）。
+        if ("miner".equals(graphModule)) {
+            inputExtra.put(MinerState.CONTINUE_RUN, false);
+        }
         // ── 会话消息树（ADR-013）：树准备作为 Supplier 交给 startStream，
         // 在并发闸门通过之后执行——闸门 429 的请求不认领/不落树（
         // runGateRejectionDoesNotClaimThreadIndex 语义保持），而认领又必须
@@ -424,7 +446,67 @@ public class AgentsRoutes {
             };
         };
         return startStream(graph, messagesInput, inputExtra, config, userThreadId, userId, module,
-                response, body.attachments() == null ? null : body.attachments(), treeHooks);
+                response, effectiveAttachments.isEmpty() ? null : effectiveAttachments, treeHooks);
+    }
+
+    /** 附件 id 去重（保序，账本 C8）：重复 id 只注入一次。 */
+    private static List<String> dedupeAttachments(List<String> attachments) {
+        if (attachments == null || attachments.isEmpty()) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<String> unique = new java.util.LinkedHashSet<>();
+        for (String id : attachments) {
+            if (id != null) {
+                unique.add(id);
+            }
+        }
+        return new ArrayList<>(unique);
+    }
+
+    /**
+     * regenerate 的路由原文（账本 C5/C6）：显式 parent_node_id 优先（须是
+     * human 节点），缺省沿指针取叶再向上找最近 human；多模态节点的 content
+     * 是 JSON dump，必须经 {@link TreeNodes#nodeText} 提取文本段——直接把
+     * JSON 串喂给路由正则会扫到 base64 blob。任何异常静默降级为空串。
+     */
+    private String regenerateRoutingText(String module, InvokeRequest body) {
+        var store = runtime.threadIndex();
+        if (store == null) {
+            return "";
+        }
+        try {
+            String full = new ThreadId(module, body.threadId() == null ? "" : body.threadId())
+                    .toString();
+            List<MessageNodeRecord> nodes = store.listNodes(full, false);
+            MessageNodeRecord target = null;
+            if (body.parentNodeId() != null && !body.parentNodeId().isEmpty()) {
+                for (MessageNodeRecord node : nodes) {
+                    if (node.nodeId().equals(body.parentNodeId())
+                            && "human".equals(node.role())) {
+                        target = node;
+                        break;
+                    }
+                }
+            } else if (!nodes.isEmpty()) {
+                String pointer = store.getCurrentNode(full);
+                MessageNodeRecord leaf = null;
+                if (pointer != null) {
+                    for (MessageNodeRecord node : nodes) {
+                        if (node.nodeId().equals(pointer) && node.deletedAt() == null) {
+                            leaf = node;
+                            break;
+                        }
+                    }
+                }
+                if (leaf == null) {
+                    leaf = nodes.get(nodes.size() - 1);
+                }
+                target = "human".equals(leaf.role()) ? leaf : nearestHumanAbove(nodes, leaf);
+            }
+            return target == null ? "" : TreeNodes.nodeText(target);
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /**
@@ -451,14 +533,18 @@ public class AgentsRoutes {
         // 原子认领（S1）：缺席则按本用户插入；属主不符 404 掩蔽。标题语义
         // 对齐 Python（title=body.message 前 60；regenerate 时空串仅命中
         // 索引行已删的边界场景，正常 regenerate 走认领的刷新路径）。
-        String title = regenerate || body.message() == null ? userThreadId
-                : body.message().substring(0, Math.min(60, body.message().length()));
+        String rawMessage = body.message() == null ? "" : body.message();
+        String title = regenerate || rawMessage.isEmpty() ? userThreadId
+                : rawMessage.substring(0, Math.min(60, rawMessage.length()));
+        boolean preexisting = treeStore.getThreadIndex(fullThreadId) != null;
         var claimed = treeStore.claimThreadIndex(
                 io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord.create(
                         fullThreadId, userId, module, title));
         if (!claimed.userId().equals(userId)) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
         }
+        // C7：本次新插的索引行在树写失败时回滚（刷新型认领不回滚）。
+        boolean claimedFresh = !preexisting;
         // 树写用请求模块图（消息面与线程命名空间一致；mode=plan 的轮也挂
         // 在请求模块名下——决策 5）。
         CompiledGraph messageGraph = runtime.graph(module);
@@ -516,8 +602,7 @@ public class AgentsRoutes {
             }
             if (regenerate) {
                 // 重新生成：不追加 human 节点——本轮输入从既有 human 节点
-                // 重建（移除原构造的 human，放重建消息保持尾部位置）。
-                messagesInput.remove(messagesInput.size() - 1);
+                // 重建（invoke 未构造占位 human，直接追加重建消息保持尾部位置）。
                 messagesInput.add((ChatMessage) TreeNodes.toChatMessage(parentNode));
                 treeStore.setCurrentNode(fullThreadId, parentNode.nodeId());
                 return parentNode.nodeId();
@@ -548,9 +633,28 @@ public class AgentsRoutes {
                     path.subList(0, path.size() - 1));
             return humanNode.nodeId();
         } catch (TreeService.TreeBusyError e) {
+            rollbackFreshClaim(treeStore, claimedFresh, fullThreadId);
             throw new HttpError(503, ErrorCode.THREAD_BUSY, e.getMessage());
         } catch (TreeNodes.TreeError e) {
+            rollbackFreshClaim(treeStore, claimedFresh, fullThreadId);
             throw new HttpError(400, ErrorCode.BAD_REQUEST, e.getMessage());
+        } catch (RuntimeException e) {
+            rollbackFreshClaim(treeStore, claimedFresh, fullThreadId);
+            throw e;
+        }
+    }
+
+    /** C7：树写失败时回滚本次新插的索引行（失败静默，下次认领自愈）。 */
+    private static void rollbackFreshClaim(
+            io.github.paopaonb666.agentbase.core.storage.CoreStore treeStore,
+            boolean claimedFresh, String fullThreadId) {
+        if (!claimedFresh) {
+            return;
+        }
+        try {
+            treeStore.deleteThreadIndex(fullThreadId);
+        } catch (RuntimeException ignored) {
+            // 回滚自身失败静默——索引行可在下次认领时被刷新自愈。
         }
     }
 
@@ -1261,6 +1365,71 @@ public class AgentsRoutes {
                 threadId, userId, module, response, null, resumeTreeHooks);
     }
 
+    // ── POST /{module}/threads/{thread_id}/continue：断点续跑（ADR-014）──
+
+    /**
+     * 断点续跑（ADR-014）：不追加任何输入，从最后 checkpoint 继续。
+     *
+     * <p>面向 miner 这类长任务管线：流中断 / 进程重启后按状态里的 stage
+     * 路由到未完成阶段重放；miner 的 extract 节点幂等（旁路快照收割跳过
+     * 已 done 候选），续跑不重复消耗。与 resume（审批门）的分工：resume
+     * 要求 pending interrupt，409 拒绝普通续跑；continue 恰好相反——线程
+     * 必须有已落盘的状态，但没有「待决策」语义要求。已自然跑完的线程
+     * continue 是空转，直接 done，无害。
+     *
+     * <p>Java 侧差异：图运行时没有 pending super-step 概念，只有 miner 图
+     * 带 stage 路由节点支持真正续跑；其他模块的 continue 为完成态空转
+     * （done-only 流，不重放未完成节点、不重复调用模型）。
+     */
+    @org.springframework.web.bind.annotation.PostMapping("/{module}/threads/{thread_id}/continue")
+    public SseEmitter continueThread(@PathVariable("module") String module,
+                                     @PathVariable("thread_id") String threadId,
+                                     jakarta.servlet.http.HttpServletResponse response,
+                                     @RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+                                     @RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+                                     @RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+                                     @RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
+        validateThreadId(threadId);
+        if (!knownModule(module)) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "unknown module '" + module + "'");
+        }
+        threadOwnerOr404(module, threadId, userId);
+        CompiledGraph graph = graphOr404(module);
+        String fullThreadId = new ThreadId(module, threadId).toString();
+        RunConfig config = new RunConfig(fullThreadId, userId,
+                runtime.settings().agentRecursionLimit);
+        GraphState snapshot = graph.getState(config);
+        if (snapshot == null || (snapshot.messages().isEmpty() && snapshot.extra().isEmpty())) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "该线程没有可续跑的状态");
+        }
+        if (graph.isThreadBusy(fullThreadId)) {
+            response.setHeader("Retry-After", "5");
+            throw new HttpError(409, ErrorCode.THREAD_BUSY, "线程忙：该 thread 已有进行中的对话（" + threadId
+                    + "），请等待当前轮完成或稍后重试");
+        }
+        if (!"miner".equals(module)) {
+            // 非 miner 图：Java 图运行时无 pending super-step，完成态空转。
+            return SseStreams.openDoneOnly(threadId, Events.RunTermination.DONE);
+        }
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put(MinerState.CONTINUE_RUN, true);
+        final CompiledGraph execGraph = graph;
+        final java.util.function.Supplier<Runnable> continueTreeHooks =
+                runtime.threadIndex() == null ? null : () -> () -> {
+                    try (TreeService.Lock ignored =
+                             TreeService.writeLock(runtime.redis(), fullThreadId)) {
+                        GraphState tail = execGraph.getState(config);
+                        TreeService.appendTurnTail(runtime.threadIndex(), fullThreadId,
+                                tail == null ? List.of() : tail.messages(), null);
+                    } catch (RuntimeException e) {
+                        // 自弃（含锁等待超时）：下轮物化自愈。
+                    }
+                };
+        return startStream(graph, List.of(), extra, config, threadId, userId, module,
+                response, null, continueTreeHooks);
+    }
+
     // ── POST /{module}/threads/{thread_id}/approvals/{call_id}：审批决定 ─
 
     /**
@@ -1669,12 +1838,16 @@ public class AgentsRoutes {
                 continue;
             }
             if (!info.extractedText().strip().isEmpty()) {
-                String pages = info.pages() != null ? info.pages() + " 页，" : "";
+                // 头部只留文件名与格式（目录 #15）：页数/字符数对模型价值
+                // 极低，逐文件 ~15 字符的注入成本白付。
                 String truncatedNote = info.truncated()
-                        ? "\n\n（注：以上内容因长度已截断，完整内容请用 knowledge_search 检索）"
+                        && info.textLen() > CharMetrics.len(info.extractedText())
+                        ? "\n[注意：正文已截断至 " + CharMetrics.len(info.extractedText())
+                                + " 字符，原始共 " + info.textLen()
+                                + " 字符]（完整内容请用 knowledge_search 检索）"
                         : "";
-                blocks.add("[附件文件：" + info.filename() + "（" + info.format() + "，" + pages
-                        + info.textLen() + " 字符）]\n" + info.extractedText() + truncatedNote);
+                blocks.add("[附件文件：" + info.filename() + "（" + info.format() + "）]\n"
+                        + info.extractedText() + truncatedNote);
             } else {
                 String note = info.warning() == null || info.warning().isEmpty()
                         ? "无法提取文本" : info.warning();

@@ -602,7 +602,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
                 "SELECT " + MEMORY_COLUMNS + " FROM memories WHERE status = 'active'"
                         + " AND memory_id NOT LIKE 'profile:%'"
                         + " AND (embedding IS NULL OR embedding_dim IS NULL OR embedding_dim != ?)"
-                        + " ORDER BY updated_at DESC LIMIT ?",
+                        + " ORDER BY updated_at DESC, memory_id DESC LIMIT ?",
                 dims, Math.max(1, limit));
         List<Models.MemoryRecord> out = new ArrayList<>();
         for (Object[] row : rows) {
@@ -847,6 +847,11 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         return out;
     }
 
+    @Override
+    public int deleteOldOps(double cutoffEpochSeconds) {
+        return execute("DELETE FROM memory_ops WHERE created_at < ?", toSqlTs(cutoffEpochSeconds));
+    }
+
     // ── 版本史：memory_versions ──────────────────────────────────────
 
     @Override
@@ -875,6 +880,12 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
             out.add(versionFromRow(row));
         }
         return out;
+    }
+
+    @Override
+    public int deleteOldVersions(double cutoffEpochSeconds) {
+        return execute("DELETE FROM memory_versions WHERE created_at < ?",
+                toSqlTs(cutoffEpochSeconds));
     }
 
     @Override

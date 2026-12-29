@@ -70,23 +70,15 @@ public final class WebSearchTool implements AgentTool {
 
             原查询：{query}""";
 
-    /** 给模型看的说明书（逐字复制 Python 版 docstring）。 */
+    /** 给模型看的说明书（逐字复制 Python 版 docstring；目录 #11/#39 压缩）。 */
     private static final String DESCRIPTION = """
-            搜索互联网获取最新信息。当需要了解实时新闻、当前事件、
-            最新数据或不确定的事实时调用此工具。
-
-            Query 生成规范：
-            1. 专有名词保护 —— 人名、地名、术语必须保持完整，禁止拆成单字。
-               错误示例："拉的理论"（"拉康"被拆分）
-               正确示例："拉康 精神分析 理论"
-            2. 多关键词组合 —— 用空格分隔多个关键词，提高搜索精度。
-               错误示例："拉康"（太宽泛）
-               正确示例："拉康 精神分析 镜像阶段"
-            3. 保留原文语言 —— 中文问题用中文 query，英文术语保留英文。
+            搜索互联网获取最新信息（实时新闻/当前事件/不确定的事实）。
+            query 规范细则见 few-shot 示例（#11/#39：docstring 绑定期间每请求
+            每轮重发，示例细则单通道保留在 few-shot 种子库）。
 
             Args:
-                query: 搜索关键词或问题，尽量精简准确。
-                max_results: 返回结果条数上限（1-20，默认 8）。
+                query: 搜索关键词（专有名词保持完整、空格组合关键词、原文语言）。
+                max_results: 结果条数上限（1-20，默认 8）。
             """.stripTrailing();
 
     private final FallbackSearchManager manager;
@@ -192,8 +184,9 @@ public final class WebSearchTool implements AgentTool {
                 .name(NAME)
                 .description(DESCRIPTION)
                 .parameters(JsonObjectSchema.builder()
-                        .addStringProperty("query", "搜索关键词或问题，尽量精简准确。")
-                        .addIntegerProperty("max_results", "返回结果条数上限（1-20，默认 8）。")
+                        .addStringProperty("query",
+                                "搜索关键词（专有名词保持完整、空格组合关键词、原文语言）。")
+                        .addIntegerProperty("max_results", "结果条数上限（1-20，默认 8）。")
                         .required("query")
                         .build())
                 .build();

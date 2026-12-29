@@ -121,6 +121,12 @@ public interface RedisService extends AutoCloseable {
     String acquireLock(String key, long ttlSeconds, double acquireTimeoutSeconds);
 
     /**
+     * 续租锁（compare-and-expire）：token 匹配才刷新 TTL；锁已易主返回
+     * false（调用方据此感知接手并停手）。对齐 Python {@code renew_lock}。
+     */
+    boolean renewLock(String key, String token, long ttlSeconds);
+
+    /**
      * 释放锁（compare-and-delete）；token 不匹配（锁已易主/TTL 过期后被
      * 他人抢到）不删除——防止误删他人锁。
      */

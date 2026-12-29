@@ -93,7 +93,7 @@ class GlobalExceptionHandlerTest {
     @Test
     void errorCodeWireValuesCoverTheClosedSet() {
         // 封闭枚举的 wire 值锁定（前端按字面量匹配）。
-        for (String wire : List.of("rate_limited", "budget_blocked", "run_gate_saturated",
+        for (String wire : List.of("rate_limited", "run_gate_saturated",
                 "thread_busy", "unauthorized", "not_found", "validation", "bad_request",
                 "module_unavailable", "storage_unavailable", "tool_timeout",
                 "context_overflow", "llm_unavailable", "recursion_limit", "internal_error")) {

@@ -47,8 +47,8 @@ public final class LlmFactory {
      * @param settings 已校验的配置（provider 拼写等已由 Settings 校验）
      * @param profile  {@code "main"} 或 {@code "fast"}；其他值抛
      *                 {@link IllegalArgumentException}（对应 Python ValueError）
-     * @param usageSink usage 回调 {@code (model, usage)}（对应 Python 在
-     *                  cost.enabled 时挂的 CostMeterHandler；null 视为 no-op）
+     * @param usageSink usage 回调 {@code (model, usage)}（对应 Python 恒挂的
+     *                  LlmUsageMeter；null 视为 no-op）
      * @return ModelRuntime（恒非 null）。{@code profile="fast"} 且
      *         {@code LLM_FAST_*} 未配置（base_url 与 model 任一为空）时
      *         用主力配置构建——对齐 Python {@code build_llm(profile="fast")
@@ -111,9 +111,9 @@ public final class LlmFactory {
         }
 
         try {
-            // 读超时：主档走 LLM_MAIN_TIMEOUT（#1，默认对齐 Python openai
-            // SDK 的 600s）——不设的话 langchain4j 默认 60s，长生成/长停顿
-            // 的流会在 Java 侧被提前掐断。快档无独立配置，沿用 600s。
+            // 读超时：主档走 LLM_REQUEST_TIMEOUT_SECONDS（X5 默认 300s；
+            // 旧键 LLM_MAIN_TIMEOUT 兼容）——不设的话 langchain4j 默认 60s，
+            // 长生成/长停顿的流会在 Java 侧被提前掐断。快档无独立配置，沿用 600s。
             java.time.Duration timeout = "main".equals(profile)
                     ? java.time.Duration.ofMillis((long) (settings.llm.mainTimeoutSeconds * 1000))
                     : java.time.Duration.ofSeconds(600);
@@ -150,6 +150,8 @@ public final class LlmFactory {
                 .apiKey(apiKey)
                 .modelName(model)
                 .timeout(timeout)
+                // X2：SDK 内部重试与包装层叠加会把 429 放大 9 倍——重试只留一层。
+                .maxRetries(0)
                 .build();
         OpenAiStreamingChatModel streaming = OpenAiStreamingChatModel.builder()
                 .baseUrl(baseUrl)

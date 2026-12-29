@@ -206,18 +206,26 @@ public final class Retrieval {
         if (a.size() != b.size() || a.isEmpty()) {
             return null;
         }
+        // 数值稳定（1052c65）：先按各自 max|xi| 重缩放再算 dot/范数——
+        // 亚法线量级 x*x 下溢误判零向量、1e308 量级 dot/范数溢出 inf/inf=nan。
+        double scaleA = 0.0;
+        double scaleB = 0.0;
+        for (int i = 0; i < a.size(); i++) {
+            scaleA = Math.max(scaleA, Math.abs(a.get(i)));
+            scaleB = Math.max(scaleB, Math.abs(b.get(i)));
+        }
+        if (scaleA == 0.0 || scaleB == 0.0) {
+            return null;
+        }
         double dot = 0.0;
         double normA = 0.0;
         double normB = 0.0;
         for (int i = 0; i < a.size(); i++) {
-            double x = a.get(i);
-            double y = b.get(i);
+            double x = a.get(i) / scaleA;
+            double y = b.get(i) / scaleB;
             dot += x * y;
             normA += x * x;
             normB += y * y;
-        }
-        if (normA <= 0.0 || normB <= 0.0) {
-            return null;
         }
         return dot / Math.sqrt(normA * normB);
     }
@@ -393,7 +401,39 @@ public final class Retrieval {
                                              double now, double halfLifeDays, Weights weights,
                                              int[] accessCounts) {
         Weights w = weights == null ? Weights.DEFAULT : weights;
-        double[] bm25Raw = BM25_CACHE.scores(texts, tokenize(query));
+        List<String> queryTokens = tokenize(query);
+        double[] bm25Raw = BM25_CACHE.scores(texts, queryTokens);
+        // W9：单字中文查询与 doc 二元组 token 零交集——BM25 恒 0 时按原文
+        // 子串命中给有界加分（0.5/字）；doc 侧不发单字 token（防噪音误配）。
+        List<String> singles = new ArrayList<>();
+        for (String token : queryTokens) {
+            if (token.codePointCount(0, token.length()) == 1
+                    && token.charAt(0) >= '\u4e00' && token.charAt(0) <= '\u9fff'
+                    && !singles.contains(token)) {
+                singles.add(token);
+            }
+        }
+        if (!singles.isEmpty()) {
+            boolean allZero = true;
+            for (double raw : bm25Raw) {
+                if (raw != 0.0) {
+                    allZero = false;
+                    break;
+                }
+            }
+            if (allZero) {
+                for (int i = 0; i < bm25Raw.length; i++) {
+                    String text = texts.get(i);
+                    double bonus = 0.0;
+                    for (String single : singles) {
+                        if (text.contains(single)) {
+                            bonus += 0.5;
+                        }
+                    }
+                    bm25Raw[i] += bonus;
+                }
+            }
+        }
         int[] keywordRanks = channelRanks(bm25Raw);
         // 向量通道第一遍：可 Comparable 候选的余弦（未向量化/维度失配/不可
         // 比 = NaN）；排名只认正向证据（sim>0，负向/零=有键无贡献，与旧
@@ -747,6 +787,21 @@ public final class Retrieval {
                                                     Settings config, VectorIndexPort vectorIndex,
                                                     boolean applySalienceExempt,
                                                     List<String> candidateStatuses) {
+        return recallMemories(store, embedder, userId, agentId, query, topK, minScore, config,
+                vectorIndex, applySalienceExempt, candidateStatuses, null);
+    }
+
+    /**
+     * 全参 + 预取查询向量（W2）：调用方已 embed 时直接复用，避免双重
+     * embed；{@code queryEmbedding == null} 时照旧在内部 embed。
+     */
+    public static List<ScoredMemory> recallMemories(MemoryStore store, EmbeddingClient embedder,
+                                                    String userId, String agentId, String query,
+                                                    Integer topK, double minScore,
+                                                    Settings config, VectorIndexPort vectorIndex,
+                                                    boolean applySalienceExempt,
+                                                    List<String> candidateStatuses,
+                                                    List<Float> precomputedEmbedding) {
         // 容量契约（H2）：候选集上限与 store 的列表上限一致。达到上限说明
         // 用户记忆量已超出当前"全量拉取 + 内存打分"实现的设计容量——更早
         // 的记忆本轮永远召不回，必须显式告警而不是静默截断。
@@ -778,8 +833,8 @@ public final class Retrieval {
         if (records.isEmpty()) {
             return List.of();
         }
-        List<Float> queryEmbedding = null;
-        if (embedder != null) {
+        List<Float> queryEmbedding = precomputedEmbedding;
+        if (queryEmbedding == null && embedder != null) {
             List<List<Float>> vectors = embedder.embed(List.of(query));
             if (vectors != null && !vectors.isEmpty()) {
                 queryEmbedding = vectors.get(0);

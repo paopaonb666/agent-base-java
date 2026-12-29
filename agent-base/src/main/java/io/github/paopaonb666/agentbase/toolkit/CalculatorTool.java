@@ -467,7 +467,8 @@ public final class CalculatorTool implements AgentTool {
     private static Object floordiv(Object a, Object b) {
         if (a instanceof BigInteger x && b instanceof BigInteger y) {
             if (y.signum() == 0) {
-                throw new ArithmeticException("integer division or modulo by zero");
+                // P12：整除/取模除零同口径可读错误（模型自愈输入）。
+                throw new IllegalArgumentException("除数为零（整除/取模）");
             }
             // BigInteger 没有向下取整除法，用余数符号校正实现 floor 语义。
             BigInteger rem = x.remainder(y);
@@ -478,7 +479,7 @@ public final class CalculatorTool implements AgentTool {
         }
         double d1 = dbl(b);
         if (d1 == 0.0) {
-            throw new ArithmeticException("float floor division by zero");
+            throw new IllegalArgumentException("除数为零（整除/取模）");
         }
         return Math.floor(dbl(a) / d1);
     }
@@ -486,7 +487,8 @@ public final class CalculatorTool implements AgentTool {
     private static Object mod(Object a, Object b) {
         if (a instanceof BigInteger x && b instanceof BigInteger y) {
             if (y.signum() == 0) {
-                throw new ArithmeticException("integer division or modulo by zero");
+                // P12：整除/取模除零同口径可读错误（模型自愈输入）。
+                throw new IllegalArgumentException("除数为零（整除/取模）");
             }
             // Python 的 % 结果符号随除数（与 Java 原生 % 不同）。
             BigInteger r = x.remainder(y);
@@ -497,7 +499,7 @@ public final class CalculatorTool implements AgentTool {
         }
         double d1 = dbl(b);
         if (d1 == 0.0) {
-            throw new ArithmeticException("float modulo");
+            throw new IllegalArgumentException("除数为零（整除/取模）");
         }
         double d0 = dbl(a);
         // CPython float % = C fmod（Java 的 % 同为截断余数、结果精确），

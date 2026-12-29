@@ -109,14 +109,15 @@ public final class UploadedFileStores {
               warning VARCHAR(500) NOT NULL DEFAULT '',
               extracted_text LONGTEXT,
               content LONGBLOB,
-              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              INDEX idx_uf_thread (thread_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """;
 
-    /** SELECT 列清单（sqlite 形态，13 列，不含 created_at——对齐 Python 侧）。 */
+    /** SELECT 列清单（sqlite 形态，14 列，含 created_at——S7 还原上传时间）。 */
     private static final String SQLITE_SELECT_COLUMNS =
             "file_id, thread_id, module, user_id, filename, format, pages, paragraphs,"
-                    + " truncated, text_len, warning, extracted_text, content";
+                    + " truncated, text_len, warning, extracted_text, content, created_at";
 
     /** SELECT 列清单（MySQL 形态，14 列，含 created_at——对齐 Python 侧）。 */
     private static final String MYSQL_SELECT_COLUMNS =
@@ -233,10 +234,15 @@ public final class UploadedFileStores {
         public synchronized void bindThread(List<String> fileIds, String threadId) {
             for (String fid : fileIds) {
                 UploadedFileInfo info = files.get(fid);
-                if (info != null) {
-                    // record 不可变：生成替换副本（对应 dataclasses.replace）。
-                    files.put(fid, info.withThreadId(threadId));
+                if (info == null) {
+                    continue;
                 }
+                // S5：已被其他线程绑定的不覆写（防跨线程级联删除）。
+                if (!info.threadId().isEmpty() && !info.threadId().equals(threadId)) {
+                    continue;
+                }
+                // record 不可变：生成替换副本（对应 dataclasses.replace）。
+                files.put(fid, info.withThreadId(threadId));
             }
         }
 
@@ -436,11 +442,13 @@ public final class UploadedFileStores {
             }
             String placeholders = String.join(",", Collections.nCopies(fileIds.size(), "?"));
             try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE uploaded_files SET thread_id = ? WHERE file_id IN (" + placeholders + ")")) {
+                    "UPDATE uploaded_files SET thread_id = ? WHERE file_id IN (" + placeholders + ")"
+                            + " AND (thread_id = '' OR thread_id = ?)")) {
                 ps.setString(1, threadId);
                 for (int i = 0; i < fileIds.size(); i++) {
                     ps.setString(i + 2, fileIds.get(i));
                 }
+                ps.setString(fileIds.size() + 2, threadId);
                 ps.executeUpdate();
             } catch (SQLException e) {
                 throw new IllegalStateException("filestore: sqlite bind_thread failed: " + e.getMessage(), e);
@@ -556,9 +564,19 @@ public final class UploadedFileStores {
             }
         }
 
-        /** 行 → record（列序即 SELECT 列序；created_at 未查询，缺省为当前时间，对齐 Python）。 */
+        /** 行 → record（列序即 SELECT 列序；created_at 从行内还原，S7）。 */
         private static UploadedFileInfo toInfo(ResultSet rs) throws SQLException {
             byte[] content = rs.getBytes(13);
+            double createdAt = nowSeconds();
+            String rawCreatedAt = rs.getString(14);
+            if (rawCreatedAt != null) {
+                try {
+                    createdAt = LocalDateTime.parse(rawCreatedAt, SECONDS_FORMAT)
+                            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() / 1000.0;
+                } catch (RuntimeException ignored) {
+                    // 畸形时间戳按当前时间兜底（对齐 Python suppress(ValueError, OSError)）。
+                }
+            }
             return new UploadedFileInfo(
                     rs.getString(1),
                     rs.getString(2),
@@ -572,7 +590,8 @@ public final class UploadedFileStores {
                     rs.getInt(10),
                     rs.getString(11),
                     textOrEmpty(rs.getString(12)),
-                    content == null ? new byte[0] : content);
+                    content == null ? new byte[0] : content,
+                    createdAt);
         }
 
         @Override
@@ -662,11 +681,12 @@ public final class UploadedFileStores {
             try (Connection conn = connect();
                  PreparedStatement ps = conn.prepareStatement(
                          "UPDATE uploaded_files SET thread_id = ? WHERE file_id IN ("
-                                 + placeholders + ")")) {
+                                 + placeholders + ") AND (thread_id = '' OR thread_id = ?)")) {
                 ps.setString(1, threadId);
                 for (int i = 0; i < fileIds.size(); i++) {
                     ps.setString(i + 2, fileIds.get(i));
                 }
+                ps.setString(fileIds.size() + 2, threadId);
                 ps.executeUpdate();
             } catch (SQLException e) {
                 throw new IllegalStateException("filestore: mysql bind_thread failed: " + e.getMessage(), e);

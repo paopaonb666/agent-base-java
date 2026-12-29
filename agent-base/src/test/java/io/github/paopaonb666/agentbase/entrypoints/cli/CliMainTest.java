@@ -122,4 +122,13 @@ class CliMainTest {
                     "未知参数桶不应捕获 --server：" + bootFailure);
         }
     }
+
+    @Test
+    void invalidThreadIdExitsTwoBeforeBoot() {
+        // R2-06：--thread-id 含分隔符会造出 HTTP 不可达线程——启动前校验。
+        String[] r = runCaptured("--module", "chat", "--message", "hi",
+                "--thread-id", "bad:id");
+        assertEquals("2", r[0]);
+        assertTrue(r[2].contains("分隔符"), r[2]);
+    }
 }

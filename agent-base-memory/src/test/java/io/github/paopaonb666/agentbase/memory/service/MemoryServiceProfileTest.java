@@ -99,4 +99,17 @@ class MemoryServiceProfileTest {
             assertTrue(store.listOps("u3", 50).isEmpty(), "健康路径完全不写审计");
         }
     }
+
+    @Test
+    void profileMemoryIdFoldsLongUserId() {
+        // R4-3：memories.memory_id 是 VARCHAR(40)，8+64 超长在 MySQL strict
+        // mode 下画像读写 500——超 24 码点经 md5 前 20 hex 折叠。
+        assertEquals("profile:u1", Models.profileMemoryId("u1"));
+        String longUser = "u".repeat(64);
+        String folded = Models.profileMemoryId(longUser);
+        assertTrue(folded.startsWith("profile:"), folded);
+        assertTrue(folded.length() <= 40, "折叠后长度应 <= 40：" + folded.length());
+        assertEquals(folded, Models.profileMemoryId(longUser), "确定性");
+        assertFalse(folded.equals(Models.profileMemoryId("u".repeat(63))), "不同用户不碰撞");
+    }
 }

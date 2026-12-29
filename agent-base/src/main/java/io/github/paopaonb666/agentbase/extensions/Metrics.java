@@ -265,39 +265,61 @@ public final class Metrics {
         }
     }
 
+    /** LLM 用量观测的封闭枚举：profile 对齐双档契约，direction 对齐 token 方向。 */
+    public static final List<String> LLM_PROFILES = List.of("main", "fast");
+    public static final List<String> LLM_TOKEN_DIRECTIONS = List.of("input", "output");
+
     /**
-     * 进程内的 LLM 用量计数器（T4.1 成本治理）。
+     * 进程内的 LLM token 用量纯观测计数器（#89：只记不限）。
      *
-     * <p>kind 集合开放（KEY_ORDER 是逐元素字典序排序，非封闭枚举——任意
-     * kind 均按既有行形状渲染）：{@code "input"} / {@code "output"} 来自
-     * CostMeter.observe（真实 usage 记账）；{@code "estimated_input"} 是
-     * #340 的运维<b>对账</b>位——LangChain4jRuntime 在每次真实调用的 usage
-     * 记账时刻发射（ContextEngine.estimateInputTokens 口径，乘 tokenFactor
-     * 对齐 provider 分词），与 kind="input" 按 {model, profile} 对照校准
-     * LLM_TOKEN_FACTOR。
+     * <p>重建自成本治理模块下线后的观测面：预算门/熔断/配额路线已整体
+     * 否决，这里恢复的只是「花多少看得见」——优化轮次的收益验收靠它
+     * 量化。三个口径：
+     *
+     * <ul>
+     *   <li>{@code llm_tokens_total{profile,direction}}：provider 回报的
+     *       usage 累计（input/output 分列）；</li>
+     *   <li>{@code llm_calls_total{profile}}：调用次数累计（无回报用量的
+     *       调用只计次数不记 token——观测尽力而为，绝不倒推估算）；</li>
+     *   <li>刻意没有直方图与阈值判断：本类不可能表达任何限额语义。</li>
+     * </ul>
+     *
+     * <p>profile 与 direction 都是封闭枚举：非法 profile 直接抛
+     * {@link IllegalArgumentException}（与 Python {@code LlmMetrics.observe}
+     * 的 ValueError 对齐），不静默建键。空 map 渲染为 ""。
      */
-    public static final class CostMetrics {
+    public static final class LlmMetrics {
         private final Map<List<String>, Long> tokens = new ConcurrentHashMap<>();
-        private volatile double costCnyTotal = 0.0;
+        private final Map<String, Long> calls = new ConcurrentHashMap<>();
 
-        public void observeTokens(String model, String profile, String kind, long amount) {
-            tokens.merge(List.of(model, profile, kind), amount, Long::sum);
+        public void observe(String profile, long inputTokens, long outputTokens) {
+            if (!LLM_PROFILES.contains(profile)) {
+                throw new IllegalArgumentException(
+                        "unknown llm profile '%s'; expected %s".formatted(profile, LLM_PROFILES));
+            }
+            if (inputTokens != 0) {
+                tokens.merge(List.of(profile, "input"), inputTokens, Long::sum);
+            }
+            if (outputTokens != 0) {
+                tokens.merge(List.of(profile, "output"), outputTokens, Long::sum);
+            }
+            calls.merge(profile, 1L, Long::sum);
         }
 
-        public synchronized void observeCost(double costCny) {
-            costCnyTotal += costCny;
-        }
-
-        public String renderCostMetrics() {
+        public String renderLlmMetrics() {
             List<String> lines = new ArrayList<>();
             for (Map.Entry<List<String>, Long> e : tokens.entrySet().stream()
                     .sorted(Map.Entry.comparingByKey(KEY_ORDER))
                     .collect(java.util.stream.Collectors.toList())) {
-                lines.add("llm_tokens_total{model=\"%s\",profile=\"%s\",kind=\"%s\"} %d"
-                        .formatted(e.getKey().get(0), e.getKey().get(1), e.getKey().get(2), e.getValue()));
+                lines.add("llm_tokens_total{direction=\"%s\",profile=\"%s\"} %d"
+                        .formatted(e.getKey().get(1), e.getKey().get(0), e.getValue()));
             }
-            lines.add(String.format(java.util.Locale.ROOT, "llm_cost_cny_total %.6f", costCnyTotal));
-            return String.join("\n", lines) + "\n";
+            for (Map.Entry<String, Long> e : calls.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .collect(java.util.stream.Collectors.toList())) {
+                lines.add("llm_calls_total{profile=\"%s\"} %d".formatted(e.getKey(), e.getValue()));
+            }
+            return lines.isEmpty() ? "" : String.join("\n", lines) + "\n";
         }
     }
 
@@ -306,8 +328,8 @@ public final class Metrics {
      *
      * <p>观测<b>观测输入</b> token 用量占上下文窗口的比例（窗口压力），
      * 供容量排障——纯观测面，不碰预算逻辑。发射点在 LangChain4jRuntime
-     * 三条真实调用路径的 estimated_input 记账处（est / contextWindowTokens）；
-     * 分面 {model, profile} 与 llm_tokens_total 同构，值 = [last, high]：
+     * 三条真实调用路径的 estimated_input 计算处（est / contextWindowTokens）；
+     * 分面 {model, profile}，值 = [last, high]：
      * last 是最近一次占用比，high 是进程内峰值水位（只升不降）。
      * 占用比 &gt; 1 合法（估算输入超窗口——排障正是要看这个），不做钳制。
      */
@@ -353,12 +375,12 @@ public final class Metrics {
         }
     }
 
-    // ── 进程级单例（对应 Python 的 TOOL_METRICS / MEMORY_METRICS / COST_METRICS） ──
+    // ── 进程级单例（对应 Python 的 TOOL_METRICS / MEMORY_METRICS / LLM_METRICS） ──
 
     private static final HttpMetrics HTTP = new HttpMetrics();
     private static final ToolMetrics TOOL = new ToolMetrics();
     private static final MemoryMetricsImpl MEMORY = new MemoryMetricsImpl();
-    private static final CostMetrics COST = new CostMetrics();
+    private static final LlmMetrics LLM = new LlmMetrics();
     private static final EventDropMetrics EVENTS = new EventDropMetrics();
     private static final ContextMetrics CONTEXT = new ContextMetrics();
 
@@ -368,7 +390,7 @@ public final class Metrics {
 
     public static MemoryMetricsImpl memory() { return MEMORY; }
 
-    public static CostMetrics cost() { return COST; }
+    public static LlmMetrics llm() { return LLM; }
 
     public static EventDropMetrics events() { return EVENTS; }
 

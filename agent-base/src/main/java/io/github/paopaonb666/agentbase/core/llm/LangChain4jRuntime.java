@@ -40,16 +40,14 @@ import java.util.function.Consumer;
  *       Python {@code _ToolSafeStreamChatOpenAI}（见 {@link LlmFactory}
  *       与该类的注释：规避 SiliconFlow GLM-4-9B 流式 tool_calls 协议违规），
  *       整段文本作为单个 onDelta 回调，行为等价。</li>
- *   <li><b>usage 钩子</b>：每次调用结束回调 usageSink（对应 Python 在
- *       cost.enabled 时挂的 {@code CostMeterHandler}；stream_usage 参数的
- *       语义由 usageSink 的消费方承接）。usage 为 null（provider 未回报）
- *       也会投递，由 sink 自行决定是否记零。</li>
- *   <li><b>对账观测（#340）</b>：每次真实调用在 usage 记账的同一时刻发射
- *       {@code llm_tokens_total{kind="estimated_input"}}——估算口径
+ *   <li><b>usage 钩子</b>：每次调用结束回调 usageSink（对应 Python 恒挂的
+ *       {@code LlmUsageMeter}；stream_usage 参数的语义由 usageSink 的消费方
+ *       承接）。usage 为 null（provider 未回报）也会投递，由 sink 自行决定
+ *       是否记零。</li>
+ *   <li><b>窗口压力观测</b>：每次真实调用在 usage 记账的同一时刻用
  *       {@code ContextEngine.estimateInputTokens}（与 buildModelInput 的
- *       逐条预算计量单源同式，乘 tokenFactor 对齐 provider 分词），运维
- *       把它与 provider 回报的 prompt_tokens 按 {model, profile} 对照
- *       （profile 分面见 {@link #profile}），校准 LLM_TOKEN_FACTOR。</li>
+ *       逐条预算计量单源同式，乘 tokenFactor 对齐 provider 分词）换算
+ *       {@code llm_context_pressure}（profile 分面见 {@link #profile}）。</li>
  * </ul>
  */
 public final class LangChain4jRuntime implements ModelRuntime {
@@ -183,21 +181,24 @@ public final class LangChain4jRuntime implements ModelRuntime {
 
     @Override
     public AiMessage invoke(List<ChatMessage> messages) {
-        ChatResponse response = chatModel.chat(messages);
+        ChatResponse response;
+        try {
+            response = chatModel.chat(messages);
+        } catch (RuntimeException e) {
+            // X6：失败调用同样计次（token 按 0 记）。
+            usageSink.accept(modelName, null);
+            throw e;
+        }
         usageSink.accept(modelName, response.tokenUsage());
-        // #340 对账观测：与 usage 记账同一时刻发射 estimated_input（attempt
-        // 级 1:1）——llm_tokens_total{kind="estimated_input"} 与 cost_usage
-        // 的 prompt_tokens（kind="input"）按 {model, profile} 对照，校准
-        // LLM_TOKEN_FACTOR。core/llm → core/context 单向软引用在此登记为
-        // 有意（FQN 直引，不 import）：估算口径单源在 ContextEngine
-        // （estimateInputTokens 与 buildModelInput 逐条计量同式）；不用
-        // 装饰器/上下文对象承载——构造参数已到边界，最小的 profile 承载
-        // = 尾参 + 旧重载保留（profile() 经 ModelRuntime 透传）。messages
-        // 形参就是最终发给模型的输入列表（调用方已过上下文引擎修剪）。
+        // 窗口压力观测：与 usage 记账同一时刻发射 estimated_input（attempt
+        // 级 1:1）。core/llm → core/context 单向软引用在此登记为有意（FQN
+        // 直引，不 import）：估算口径单源在 ContextEngine（estimateInputTokens
+        // 与 buildModelInput 逐条计量同式）；不用装饰器/上下文对象承载——
+        // 构造参数已到边界，最小的 profile 承载 = 尾参 + 旧重载保留（profile()
+        // 经 ModelRuntime 透传）。messages 形参就是最终发给模型的输入列表
+        // （调用方已过上下文引擎修剪）。
         int estimatedInput = io.github.paopaonb666.agentbase.core.context.ContextEngine
                 .estimateInputTokens(messages, tokenFactor);
-        io.github.paopaonb666.agentbase.extensions.Metrics.cost().observeTokens(
-                modelName, profile, "estimated_input", estimatedInput);
         // 缓做池 #19 窗口压力：同一估算值换算 est/window 观测（纯观测面，
         // 不碰预算逻辑）；窗口未配置（=0）不发射——分母缺失，比例无意义。
         if (contextWindowTokens > 0) {
@@ -251,7 +252,8 @@ public final class LangChain4jRuntime implements ModelRuntime {
         // deltaEmitted 置真、污染重试判型方向。
         java.util.concurrent.atomic.AtomicBoolean aborted =
                 new java.util.concurrent.atomic.AtomicBoolean();
-        streamingModel.chat(request, new StreamingChatResponseHandler() {
+        try {
+            streamingModel.chat(request, new StreamingChatResponseHandler() {
             @Override
             public void onPartialResponse(String token) {
                 if (aborted.get()) {
@@ -269,14 +271,21 @@ public final class LangChain4jRuntime implements ModelRuntime {
                 done.complete(response);
             }
 
-            @Override
-            public void onError(Throwable error) {
-                done.completeExceptionally(error);
-            }
-        });
+                @Override
+                public void onError(Throwable error) {
+                    done.completeExceptionally(error);
+                }
+            });
+        } catch (RuntimeException e) {
+            usageSink.accept(modelName, null);
+            throw e;
+        }
         ChatResponse response;
         try {
             response = awaitResponse(done, lastActivity);
+        } catch (RuntimeException e) {
+            usageSink.accept(modelName, null);
+            throw e;
         } finally {
             // 出口置位（成功/异常两路都覆盖）：done 完成前的 delta 都已合法
             // 处理；此后的迟到回调按协议异常丢弃（重建文本不受影响——done
@@ -288,13 +297,11 @@ public final class LangChain4jRuntime implements ModelRuntime {
                 ? List.of()
                 : aggregated.toolExecutionRequests();
         usageSink.accept(modelName, response.tokenUsage());
-        // #340 对账观测：与 usage 记账同时刻发射（口径与 core/llm →
+        // 窗口压力观测：与 usage 记账同时刻发射（口径与 core/llm →
         // core/context 软引用说明见 invoke 内注释）；messages 形参就是
         // 最终输入列表（调用方已过上下文引擎修剪）。
         int estimatedInput = io.github.paopaonb666.agentbase.core.context.ContextEngine
                 .estimateInputTokens(messages, tokenFactor);
-        io.github.paopaonb666.agentbase.extensions.Metrics.cost().observeTokens(
-                modelName, profile, "estimated_input", estimatedInput);
         // 缓做池 #19 窗口压力：同一估算值换算 est/window（观测口径说明见
         // invoke 内注释）；窗口未配置（=0）不发射。
         if (contextWindowTokens > 0) {
@@ -351,24 +358,27 @@ public final class LangChain4jRuntime implements ModelRuntime {
     private AiMessage nonStreamFallback(List<ChatMessage> messages,
                                         List<ToolSpecification> tools,
                                         Consumer<String> onDelta) {
-        ChatResponse response = tools.isEmpty()
-                ? chatModel.chat(messages)
-                : chatModel.chat(ChatRequest.builder()
-                        .messages(messages)
-                        .parameters(ChatRequestParameters.builder().toolSpecifications(tools).build())
-                        .build());
+        ChatResponse response;
+        try {
+            response = tools.isEmpty()
+                    ? chatModel.chat(messages)
+                    : chatModel.chat(ChatRequest.builder()
+                            .messages(messages)
+                            .parameters(ChatRequestParameters.builder().toolSpecifications(tools).build())
+                            .build());
+        } catch (RuntimeException e) {
+            usageSink.accept(modelName, null);
+            throw e;
+        }
         AiMessage message = response.aiMessage();
         if (message.text() != null && !message.text().isEmpty()) {
             onDelta.accept(message.text());
         }
         usageSink.accept(modelName, response.tokenUsage());
-        // #340 对账观测：非流式回退同样是真实调用（cost_usage 行在此产出），
-        // 同时刻发射保持 attempt 级 1:1——缺了这里，快档工具轮（回退的
-        // 高频形态）将永久缺失对账分母。
+        // 窗口压力观测：非流式回退同样是真实调用，同时刻发射保持 attempt
+        // 级 1:1——缺了这里，快档工具轮（回退的高频形态）将缺失窗口压力样本。
         int estimatedInput = io.github.paopaonb666.agentbase.core.context.ContextEngine
                 .estimateInputTokens(messages, tokenFactor);
-        io.github.paopaonb666.agentbase.extensions.Metrics.cost().observeTokens(
-                modelName, profile, "estimated_input", estimatedInput);
         // 缓做池 #19 窗口压力：同一估算值换算 est/window（观测口径说明见
         // invoke 内注释）；窗口未配置（=0）不发射。
         if (contextWindowTokens > 0) {

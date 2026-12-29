@@ -1,5 +1,11 @@
 package io.github.paopaonb666.agentbase.core.context;
 
+import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
+import com.fasterxml.jackson.core.util.Separators;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
@@ -16,7 +22,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -51,6 +59,14 @@ public final class ContextEngine {
     // 相同。buildModelInput 把它提升到模型输入头部——供应商前缀缓存按
     // 最长公共前缀命中，稳定的头部让历史体的缓存跨轮持续增长。
     public static final String MEMORY_CONTEXT_FROZEN_PREFIX = "【长期记忆上下文·固定】";
+    /**
+     * 会话摘要贴尾块（目录 #19）：非冻结注入段——回溯收集时与召回/附件
+     * 同侧（连续段一起保留），历史副本照常剔除。摘要每 ~12 条消息推进
+     * 一次新节点，曾经让 frozen 的快照键随之变化、整段头部缓存周期性
+     * 重建；现在摘要走独立贴尾块，frozen 只留线程内真正不变的画像与
+     * 记忆块。
+     */
+    public static final String MEMORY_SUMMARY_PREFIX = "【长期记忆·会话摘要】";
     public static final String ATTACHMENT_CONTEXT_PREFIX = "以下是用户上传的附件内容";
 
     /**
@@ -276,6 +292,12 @@ public final class ContextEngine {
                 .countTokens(text);
     }
 
+    /** 带 ASCII 系数的粗略 token 估算（目录 #21：tool 消息用 0.3 校准）。 */
+    public static int estimateTokens(String text, double asciiPerChar) {
+        return io.github.paopaonb666.agentbase.core.text.EstimatingTokenCounter.INSTANCE
+                .countTokens(text, asciiPerChar);
+    }
+
     /** 多段 content（部分 provider 的多模态结构）拼接出文本段。 */
     public static String contentText(ChatMessage message) {
         if (message instanceof UserMessage user) {
@@ -330,7 +352,72 @@ public final class ContextEngine {
             }
             return total + tokenCounter.countTokens(text.toString());
         }
+        if (message instanceof ToolExecutionResultMessage tool) {
+            // 目录 #21：工具结果多为 JSON/代码（实际 ~3 字符/token），
+            // tool 消息用 0.3 的 ASCII 系数校准——统一 0.25 低估 ~25%。
+            return tokenCounter.countTokens(tool.text(), 0.3);
+        }
+        if (message instanceof AiMessage ai) {
+            int total = tokenCounter.countTokens(ai.text() == null ? "" : ai.text());
+            // 目录 #20：AIMessage 的 tool_calls（工具名+args JSON）也占输入，
+            // 此前零计数，工具重会话实际输入被低估 20-40%。
+            String callsJson = toolCallsJson(ai);
+            if (callsJson != null) {
+                total += tokenCounter.countTokens(callsJson);
+            }
+            return total;
+        }
         return tokenCounter.countTokens(contentText(message));
+    }
+
+    private static final ObjectMapper TOOL_CALL_MAPPER = new ObjectMapper();
+    private static final DefaultPrettyPrinter PY_JSON_PRINTER = pyJsonPrinter();
+
+    private static DefaultPrettyPrinter pyJsonPrinter() {
+        Separators separators = Separators.createDefaultInstance()
+                .withObjectFieldValueSpacing(Separators.Spacing.AFTER)
+                .withObjectEntrySpacing(Separators.Spacing.AFTER)
+                .withArrayValueSpacing(Separators.Spacing.AFTER);
+        DefaultPrettyPrinter printer = new DefaultPrettyPrinter(separators);
+        printer.indentObjectsWith(DefaultPrettyPrinter.NopIndenter.instance);
+        printer.indentArraysWith(DefaultPrettyPrinter.NopIndenter.instance);
+        return printer;
+    }
+
+    /** AIMessage 的 tool_calls 序列化为 Python {@code json.dumps} 同形 JSON（#20）。 */
+    private static String toolCallsJson(AiMessage ai) {
+        if (!ai.hasToolExecutionRequests()) {
+            return null;
+        }
+        List<Map<String, Object>> calls = new ArrayList<>();
+        for (ToolExecutionRequest request : ai.toolExecutionRequests()) {
+            Map<String, Object> call = new LinkedHashMap<>();
+            call.put("name", request.name() == null ? "" : request.name());
+            call.put("args", parseToolArgs(request.arguments()));
+            call.put("id", request.id() == null ? "" : request.id());
+            call.put("type", "tool_call");
+            calls.add(call);
+        }
+        try {
+            return TOOL_CALL_MAPPER.writer(PY_JSON_PRINTER).writeValueAsString(calls);
+        } catch (Exception e) {
+            return calls.toString();
+        }
+    }
+
+    private static Object parseToolArgs(String arguments) {
+        if (arguments == null || arguments.isBlank()) {
+            return Map.of();
+        }
+        try {
+            JsonNode node = TOOL_CALL_MAPPER.readTree(arguments);
+            if (node == null || node.isMissingNode() || node.isNull()) {
+                return Map.of();
+            }
+            return node;
+        } catch (Exception e) {
+            return Map.of();
+        }
     }
 
     /** 输出预留（#4）：输入预算要给模型留出的生成空间（OpenAI 兼容默认输出上限量级）。 */
@@ -467,6 +554,9 @@ public final class ContextEngine {
         if (content.startsWith(MEMORY_CONTEXT_FROZEN_PREFIX)) {
             return MEMORY_CONTEXT_FROZEN_PREFIX;
         }
+        if (content.startsWith(MEMORY_SUMMARY_PREFIX)) {
+            return MEMORY_SUMMARY_PREFIX;
+        }
         if (content.startsWith(MEMORY_CONTEXT_PREFIX)) {
             return MEMORY_CONTEXT_PREFIX;
         }
@@ -565,24 +655,124 @@ public final class ContextEngine {
                 break;
             }
         }
-        List<Integer> kept = keptIndices.subList(cut, keptIndices.size());
 
-        // 3) 修剪边界安全：起点不得是 ToolMessage（会拆散工具配对）。
-        List<Integer> trimmed = new ArrayList<>(kept);
-        while (trimmed.size() > 1 && cut > 0 // 只在真的发生修剪时才牺牲边界消息
-                && messages.get(trimmed.get(0)) instanceof ToolExecutionResultMessage) {
-            trimmed.remove(0);
+        // 2.5) 修剪边界轮对齐（目录 #18）：贪心切点向前推进到下一条真实
+        //      human（用户轮起点）——kept 体变成"整轮拼接"，轮内新增消息
+        //      装进剩余预算时切点一字节不动（天然滞回），长会话的供应商
+        //      前缀缓存从头部持续命中。不得越过本轮贴尾注入区（F1）。
+        List<Integer> injectionKeptPositions = new ArrayList<>();
+        for (int position = 0; position < keptIndices.size(); position++) {
+            if (currentInjections.contains(keptIndices.get(position))) {
+                injectionKeptPositions.add(position);
+            }
+        }
+        int injectionFloor = injectionKeptPositions.isEmpty()
+                ? keptIndices.size() : injectionKeptPositions.get(0);
+        int nextHuman = -1;
+        for (int position = cut; position < keptIndices.size(); position++) {
+            if (messages.get(keptIndices.get(position)) instanceof UserMessage) {
+                nextHuman = position;
+                break;
+            }
+        }
+        if (cut > 0 && nextHuman >= 0) {
+            int aligned = Math.min(injectionFloor, Math.min(nextHuman, keptIndices.size() - 1));
+            cut = Math.max(cut, aligned);
+        }
+
+        // 3) 修剪边界安全：起点不得是 ToolMessage——它的 AIMessage(tool_calls)
+        //    已被裁掉，输入会以孤儿 tool 消息开头，上游以 "tool must follow
+        //    tool_calls" 400 拒绝。向后扩界而不是向前 pop：把配对的
+        //    AIMessage(tool_calls) 连同其工具结果整轮纳入，预算让位于配对
+        //    完整性（最多多保留一个工具轮）。
+        while (cut > 0 && messages.get(keptIndices.get(cut)) instanceof ToolExecutionResultMessage) {
+            cut--;
         }
 
         List<ChatMessage> body = new ArrayList<>();
-        for (int index : trimmed) {
-            body.add(messages.get(index));
+        for (int position = cut; position < keptIndices.size(); position++) {
+            body.add(messages.get(keptIndices.get(position)));
         }
+        // 旧工具结果折叠（目录 #32）：早轮工具输出换占位副本（配对完整，
+        // 原对象不动）；最近 2 轮保持原样供模型衔接。
+        body = foldOldToolResults(body);
+        // 悬挂剥除（parity-05）：非末尾的无结果 ai(tool_calls) 不进输入。
+        body = stripDanglingToolCalls(body);
         // 冻结段置顶：与本轮贴尾注入互不干扰，二者合计构成完整注入面。
         if (frozenMessage != null) {
             body.add(0, frozenMessage);
         }
         return body;
+    }
+
+    /** 旧工具结果折叠保留的最近工具轮数（目录 #32）。 */
+    private static final int TOOL_FOLD_KEEP_ROUNDS = 2;
+
+    /**
+     * 把超出最近 N 轮的 ToolMessage 内容折叠为占位（不改原列表元素）。
+     * 工具轮 = AI(tool_calls) 及其后随的 ToolMessage 组；按轮计而不按条
+     * 计——同一轮多工具调用的结果要么全保留要么全折叠，不拆散一轮。
+     */
+    private static List<ChatMessage> foldOldToolResults(List<ChatMessage> body) {
+        List<Integer> aiRounds = new ArrayList<>();
+        for (int i = 0; i < body.size(); i++) {
+            ChatMessage message = body.get(i);
+            if (message instanceof AiMessage ai && ai.hasToolExecutionRequests()) {
+                aiRounds.add(i);
+            }
+        }
+        if (aiRounds.size() <= TOOL_FOLD_KEEP_ROUNDS) {
+            return body;
+        }
+        int boundary = aiRounds.get(aiRounds.size() - TOOL_FOLD_KEEP_ROUNDS);
+        List<ChatMessage> out = new ArrayList<>(body.size());
+        for (int i = 0; i < body.size(); i++) {
+            ChatMessage message = body.get(i);
+            if (i < boundary && message instanceof ToolExecutionResultMessage tool) {
+                String placeholder = "[工具结果已省略，共 " + CharMetrics.len(tool.text()) + " 字符]";
+                out.add(ToolExecutionResultMessage.from(tool.id(), tool.toolName(), placeholder));
+            } else {
+                out.add(message);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 剥除非末尾的悬挂 AI(tool_calls)（parity-05）：取消/中断落在工具轮
+     * 中途时 state 里留下无结果的 ai(tool_calls)，后续新 invoke 的模型输入
+     * 会被 provider 400 拒绝。末尾悬挂形态保留（即将执行的在途工具轮）。
+     */
+    private static List<ChatMessage> stripDanglingToolCalls(List<ChatMessage> body) {
+        if (body.isEmpty()) {
+            return body;
+        }
+        Set<String> answered = new HashSet<>();
+        for (ChatMessage message : body) {
+            if (message instanceof ToolExecutionResultMessage tool) {
+                answered.add(tool.id() == null ? "" : tool.id());
+            }
+        }
+        List<ChatMessage> kept = new ArrayList<>(body.size());
+        for (int i = 0; i < body.size(); i++) {
+            ChatMessage message = body.get(i);
+            if (message instanceof AiMessage ai && ai.hasToolExecutionRequests()
+                    && i != body.size() - 1) {
+                boolean allAnswered = true;
+                for (ToolExecutionRequest request : ai.toolExecutionRequests()) {
+                    String id = request.id() == null ? "" : request.id();
+                    if (!answered.contains(id)) {
+                        allAnswered = false;
+                        break;
+                    }
+                }
+                if (!allAnswered) {
+                    continue;
+                }
+            }
+            kept.add(message);
+        }
+        return kept;
     }
 
     /**
@@ -592,16 +782,14 @@ public final class ContextEngine {
      * 固定开销，乘 {@code tokenFactor} 后四舍五入取整，逐条求和。
      *
      * <p>用途：LangChain4jRuntime 在每次真实调用的 usage 记账（usageSink）
-     * 时刻发射 {@code llm_tokens_total{kind="estimated_input"}}，运维把它
-     * 与 cost_usage.prompt_tokens（kind="input"）按 {@code {model, profile}}
-     * 对照，校准 LLM_TOKEN_FACTOR——估算乘 tokenFactor 就是为了对齐
-     * provider 自有分词相对 JTokkit 口径的系统性偏差。1.0 = JTokkit 原始
-     * 口径（与 buildModelInput 逐字节一致）；因子语义与
-     * {@code ModelRuntime.tokenFactor()} 相同（随 profile 走）。
+     * 时刻用它换算窗口压力（{@code llm_context_pressure}），估算乘
+     * tokenFactor 就是为了对齐 provider 自有分词相对 JTokkit 口径的系统性
+     * 偏差。1.0 = JTokkit 原始口径（与 buildModelInput 逐字节一致）；因子
+     * 语义与 {@code ModelRuntime.tokenFactor()} 相同（随 profile 走）。
      *
      * <p>计量对象是<b>最终发给模型的输入列表</b>（调用方已经过
-     * buildModelInput 修剪/注入去重/冻结置顶的形态）——与 cost_usage 行的
-     * 1:1 对齐建立在这个前提上。{@code messages} 为 null/空返回 0。
+     * buildModelInput 修剪/注入去重/冻结置顶的形态）。{@code messages}
+     * 为 null/空返回 0。
      */
     public static int estimateInputTokens(List<ChatMessage> messages, double tokenFactor) {
         if (messages == null || messages.isEmpty()) {

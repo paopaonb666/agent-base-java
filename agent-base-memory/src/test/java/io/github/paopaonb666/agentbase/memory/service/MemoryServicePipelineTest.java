@@ -254,17 +254,20 @@ class MemoryServicePipelineTest {
         String recomposed = memory.composeFrozen("u", "chat", "chat:t1");
         assertTrue(recomposed.contains("改动人设"), "t1 缓存被 LRU 驱逐后重组");
 
-        // 摘要进入冻结段。
+        // 目录 #19：摘要不再进入冻结段，走独立贴尾块 summaryContext。
         store.upsertSummary(new Models.SessionSummary("u", "chat:t3", "对话摘要文本"));
-        assertTrue(memory.composeFrozen("u", "chat", "chat:t3").contains("对话摘要文本"));
+        String frozenT3 = memory.composeFrozen("u", "chat", "chat:t3");
+        assertTrue(frozenT3 != null && !frozenT3.contains("对话摘要文本"), frozenT3);
+        assertTrue(memory.summaryContext("u", "chat", "chat:t3").contains("对话摘要文本"));
     }
 
     @Test
     void composeFrozenReturnsNullWhenNothingToInject() {
         InMemoryMemoryStore store = new InMemoryMemoryStore();
         MemoryService memory = service(store, settings());
-        // 无画像/块/摘要 → 无注入段。
+        // 无画像/块 → 无冻结注入段；无摘要 → 无摘要贴尾块。
         assertNull(memory.composeFrozen("u", "chat", "chat:t1"));
+        assertNull(memory.summaryContext("u", "chat", "chat:t1"));
     }
 
     // ── recallContext ─────────────────────────────────────────────────────
@@ -288,19 +291,22 @@ class MemoryServicePipelineTest {
     void purgeThreadClearsSummaryChunksAndSnapshotsKeepsMemories() {
         InMemoryMemoryStore store = new InMemoryMemoryStore();
         MemoryService memory = service(store, settings());
+        store.upsertBlock(new Models.MemoryBlock("u", "*", "persona", "助手人设", 2000, 1, Models.now()));
         store.upsertSummary(new Models.SessionSummary("u", "chat:t1", "摘要"));
         memory.ingestDocument("f1", "u", "chat", "线程绑定的文档内容", "chat:t1");
         memory.addMemory("u", "chat", "跨会话保留的记忆", "semantic", List.of(), 0.5, "chat:t1");
 
-        // 冻结段先进入缓存（含摘要），再被 purge 清出。
+        // 冻结段先进入缓存（画像/记忆块），摘要走独立贴尾块。
         String before = memory.composeFrozen("u", "chat", "chat:t1");
-        assertTrue(before != null && before.contains("摘要"), before);
+        assertTrue(before != null && before.contains("助手人设"), before);
+        assertTrue(memory.summaryContext("u", "chat", "chat:t1").contains("摘要"));
         memory.purgeThread("chat:t1");
 
         assertNull(store.getSummary("u", "chat:t1"), "滚动摘要随线程消亡");
         assertEquals(0, store.chunkCountsByFile("u").getOrDefault("f1", 0), "知识分块随线程消亡");
-        // 缓存行已被移除：重组不再包含已删摘要（返回 null——什么都不剩）。
-        assertNull(memory.composeFrozen("u", "chat", "chat:t1"));
+        // 摘要贴尾块随摘要删除而消失；冻结段缓存行被清后从剩余记忆块重建。
+        assertNull(memory.summaryContext("u", "chat", "chat:t1"));
+        assertTrue(memory.composeFrozen("u", "chat", "chat:t1").contains("助手人设"));
         // 跨会话记忆保留（M6 语义）。
         assertEquals(1, memory.store()
                 .listMemories("u", "chat", false, null, null, 10, false).size());
@@ -639,5 +645,44 @@ class MemoryServicePipelineTest {
         memory.ingestDocument("f2", "u", "chat", "字".repeat(50), "chat:t1",
                 (done, total) -> silent.add(done + "/" + total));
         assertEquals(chunks, silent.size(), "回调形态同序");
+    }
+
+    // ── W1.4 缺陷猎捕回归（W2/W8） ───────────────────────────────────────
+
+    private static EmbeddingClient brokenEmbedder() {
+        return new EmbeddingClient() {
+            @Override public Integer dims() { return 4; }
+            @Override public List<List<Float>> embed(List<String> texts) { return null; }
+            @Override public boolean probe() { return false; }
+        };
+    }
+
+    @Test
+    void runtimeBrokenEmbedderRelaxesMinScore() {
+        // W2：embed 返回 null（端点故障）时按降级路径放宽门槛，相关记忆不被拒杀。
+        InMemoryMemoryStore store = new InMemoryMemoryStore();
+        double now = Models.now();
+        store.upsertMemory(new Models.MemoryRecord("m1", "alice", "chat", "semantic",
+                "用户喜欢喝茶", List.of(), null, null, 0.0, "active", "", List.of(),
+                now, now, null, 0));
+        MemoryService broken = new MemoryService(store, brokenEmbedder(), settings(), null, null);
+        List<Retrieval.ScoredMemory> hits = broken.searchScored(
+                "alice", "chat", "用户喜欢喝茶", 5);
+        assertEquals(1, hits.size(), "运行时故障 embedder 的相关记忆被全额门槛拒杀");
+        assertEquals("m1", hits.get(0).record().memoryId());
+    }
+
+    @Test
+    void reingestWithBrokenEmbedderPreservesOldChunks() {
+        // W8：重摄取 embed 失败中止并保留旧分块，不静默落无向量分块。
+        InMemoryMemoryStore store = new InMemoryMemoryStore();
+        store.putChunks(List.of(new Models.DocChunk("c-old", "f1", "t", "alice", "chat",
+                0, "旧分块正文")));
+        MemoryService broken = new MemoryService(store, brokenEmbedder(), settings(), null, null);
+        assertEquals(0, broken.ingestDocument("f1", "alice", "chat", "新正文内容", "t"));
+        assertEquals(1, store.countChunksForFile("f1"), "旧分块必须保留");
+        assertEquals("旧分块正文", store.listChunks("alice", "chat", "f1", 10).get(0).text());
+        assertTrue(store.listOps("alice", 50).stream().anyMatch(op ->
+                "ingest".equals(op.op()) && "error".equals(op.status())), "应记 error 审计");
     }
 }

@@ -220,17 +220,25 @@ abstract class AbstractSqlCoreStore implements CoreStore {
         // 线程时 INSERT [OR] IGNORE 只有一家生效，输家的 UPDATE 匹配
         // 0 行、SELECT 读到赢家的行——属主永远不会被翻转。不用
         // ON DUPLICATE KEY UPDATE ... WHERE：MySQL 5.7 不支持条件写法。
-        execute(insertIgnoreInto("thread_index",
-                        "thread_id", "user_id", "module", "title", "created_at", "updated_at"),
-                entry.threadId(), entry.userId(), entry.module(), entry.title(),
-                toSqlTs(entry.createdAt()), toSqlTs(entry.updatedAt()));
-        execute("UPDATE thread_index SET updated_at = ? WHERE thread_id = ? AND user_id = ?",
-                toSqlTs(entry.updatedAt()), entry.threadId(), entry.userId());
-        List<Object[]> rows = fetchAll(
-                "SELECT " + THREAD_COLUMNS + " FROM thread_index WHERE thread_id = ?",
-                entry.threadId());
-        // INSERT [OR] IGNORE 之后行必在席；防御性回退避免 NPE。
-        return rows.isEmpty() ? entry : threadFromRow(rows.get(0));
+        // T3：SELECT 读空（并发删除落在 INSERT 与 SELECT 之间）时重试一次
+        // （行已删则重新插入），仍空才抛错——绝不返回调用方 entry 冒充
+        // 权威行（否则属主校验被穿透）。
+        for (int attempt = 0; attempt < 2; attempt++) {
+            execute(insertIgnoreInto("thread_index",
+                            "thread_id", "user_id", "module", "title", "created_at", "updated_at"),
+                    entry.threadId(), entry.userId(), entry.module(), entry.title(),
+                    toSqlTs(entry.createdAt()), toSqlTs(entry.updatedAt()));
+            execute("UPDATE thread_index SET updated_at = ? WHERE thread_id = ? AND user_id = ?",
+                    toSqlTs(entry.updatedAt()), entry.threadId(), entry.userId());
+            List<Object[]> rows = fetchAll(
+                    "SELECT " + THREAD_COLUMNS + " FROM thread_index WHERE thread_id = ?",
+                    entry.threadId());
+            if (!rows.isEmpty()) {
+                return threadFromRow(rows.get(0));
+            }
+        }
+        throw new IllegalStateException(
+                "thread_index 行在认领中消失（并发删除窗口）：" + entry.threadId());
     }
 
     @Override
@@ -244,7 +252,7 @@ abstract class AbstractSqlCoreStore implements CoreStore {
             params.add(module);
         }
         // 微秒精度时间戳的字典序 = 时间序：ORDER BY updated_at DESC 即按最近优先。
-        sql.append(" ORDER BY updated_at DESC LIMIT ?");
+        sql.append(" ORDER BY updated_at DESC, thread_id DESC LIMIT ?");
         params.add(Math.max(1, limit));
         List<Object[]> rows = fetchAll(sql.toString(), params.toArray());
         List<ThreadIndexRecord> out = new ArrayList<>();
@@ -257,6 +265,19 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     @Override
     public void deleteThreadIndex(String threadId) {
         execute("DELETE FROM thread_index WHERE thread_id = ?", threadId);
+    }
+
+    @Override
+    public List<String> listIdleThreads(double olderThan, int limit) {
+        List<Object[]> rows = fetchAll(
+                "SELECT thread_id FROM thread_index WHERE updated_at < ?"
+                        + " ORDER BY updated_at ASC, thread_id ASC LIMIT ?",
+                toSqlTs(olderThan), Math.max(1, limit));
+        List<String> out = new ArrayList<>(rows.size());
+        for (Object[] row : rows) {
+            out.add(String.valueOf(row[0]));
+        }
+        return out;
     }
 
     // ── 计划快照（plan_snapshots；M10 跨轮延续） ────────────────────

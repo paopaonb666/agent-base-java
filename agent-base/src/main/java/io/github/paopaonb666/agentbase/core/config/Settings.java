@@ -64,8 +64,6 @@ public final class Settings {
     public static final Set<String> KNOWN_ENVIRONMENTS = Set.of("development", "production");
     /** 记忆形成管线的模型分派档位（MEMORY_PIPELINE_PROFILE 的合法取值）。 */
     public static final Set<String> KNOWN_PIPELINE_PROFILES = Set.of("split", "all_main", "all_fast");
-    /** 预算超限行为（COST_ACTION 的合法取值）。 */
-    public static final Set<String> KNOWN_COST_ACTIONS = Set.of("warn", "block");
     /** 常见 OpenAI 兼容 provider 的 host（#110：base_url 缺 /v1 的启动期提示用）。 */
     private static final Set<String> KNOWN_OPENAI_HOSTS =
             Set.of("api.deepseek.com", "open.bigmodel.cn", "api.openai.com");
@@ -132,8 +130,11 @@ public final class Settings {
     public final DocParseSettings docParse = new DocParseSettings();
     public final MemorySettings memory = new MemorySettings();
     public final PlannerSettings planner = new PlannerSettings();
+    public final MinerSettings miner = new MinerSettings();
+    public final TaskRoutingSettings taskRouting = new TaskRoutingSettings();
+    public final SchedulerSettings scheduler = new SchedulerSettings();
+    public final RetentionSettings retention = new RetentionSettings();
     public final ObservabilitySettings observability = new ObservabilitySettings();
-    public final CostSettings cost = new CostSettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
 
@@ -151,7 +152,7 @@ public final class Settings {
          * 瞬时错误重试次数（指数退避，ResilientLlm 同默认 max_retries=2）
          * 与全局并发信号量（防 429 连锁雪崩；快档独立信号量不受影响）。
          */
-        public double mainTimeoutSeconds = 600.0;
+        public double mainTimeoutSeconds = 300.0;
         public int mainRetries = 2;
         public int mainConcurrency = 8;
         /**
@@ -165,8 +166,8 @@ public final class Settings {
          * 估算 token 修正系数（#340）：provider 自有分词与 JTokkit 预算
          * 口径的系统性比值，乘在 ContextEngine 消息计量出口（含 +4/条 固定
          * 开销）。>1 = 预算更保守（更早修剪）；(0,10] 校验；默认 1.0 逐字节
-         * 兼容。运维对账：cost_usage.prompt_tokens 增速 vs 预算估算——
-         * 差异登记簿 #340 行承载口径说明。
+         * 兼容。运维对账：llm_tokens_total{profile,direction="input"} 增速
+         * vs 预算估算——差异登记簿 #340 行承载口径说明。
          */
         public double tokenFactor = 1.0;
         /**
@@ -396,6 +397,12 @@ public final class Settings {
         public String pipelineProfile = "split";
         public boolean summaryEnabled = true;
         public int summaryTriggerMessages = 12;
+        /**
+         * 摘要增量门槛（目录 #77）：距上次摘要的未覆盖消息数达到该值才
+         * 重新更新——避免新料不足时的重复计算（这是重复计算的门槛，
+         * 不是对话轮次上限；对话长度本身不受任何限制）。
+         */
+        public int summaryMinNewMessages = 4;
         public boolean profileEnabled = true;
         public int profileMaxChars = 1500;
         /** 遗忘策略：episodic 记忆的保留天数（0 表示不过期）。 */
@@ -508,23 +515,91 @@ public final class Settings {
         public String verdict = "";
     }
 
+    /**
+     * miner 模块（ADR-014 数据挖掘管线）的预算与防护：env 前缀 {@code MINER_}。
+     *
+     * <p>super-step 语义与 planner 同源：抽取扇出内联在节点里（有界并发），
+     * 外层图恒定 5 个节点步，recursion_limit 不随候选数膨胀。抓正文工具来自
+     * MCP（{@code MCP_SERVERS_JSON} 的 fetch server），{@code fetchToolName}
+     * 是它在共享池里的完整名字（默认 {@code web_fetch} = server 名 {@code web}
+     * + 工具名 {@code fetch}）；池里缺席时 extract 降级为「仅用搜索摘要抽取」
+     * 并逐候选记录降级原因，不会失败。
+     */
+    public static final class MinerSettings {
+        /** 发现阶段的候选实体上限（发现无界、抽取有界——单轮成本的硬闸）。 */
+        public int maxCandidates = 40;
+        /** scope 阶段产出的种子查询数上限。 */
+        public int seedQueryCount = 6;
+        /** extract 节点内并发抓取/抽取的协程数上限。 */
+        public int extractConcurrency = 4;
+        /** 抓回正文送 LLM 前的字符截断（同时约束单次 fetch 与模型输入）。 */
+        public int fetchMaxChars = 20000;
+        /** fetch 工具在共享池里的完整名字（MCP server 名 + 工具名）。 */
+        public String fetchToolName = "web_fetch";
+        /** 产物目录（csv/json/md 三份）。相对路径相对进程 cwd。 */
+        public String artifactDir = "./artifacts/miner";
+        /** 薄记录补源：首源只抽出骨架行（非空字段 ≤1）时定向补搜一次。 */
+        public boolean thinExtractRetry = true;
+    }
+
+    /**
+     * 长任务路由（ADR-014 决策 9）：env 前缀 {@code TASK_ROUTING_}。
+     *
+     * <p>chat 主入口的「挖掘意图 → miner 图」自动分流（与 planner 的难度
+     * 分流同一条 auto 链，挖掘优先级更高）。判定是规则（可配置正则），
+     * 不用 LLM verdict；{@code mode="chat"} 显式绕过；miner 模块缺席时静默
+     * 降级。
+     */
+    public static final class TaskRoutingSettings {
+        /** auto 模式下启用挖掘意图检测。 */
+        public boolean enabled = true;
+        /** 挖掘意图正则（find 命中即路由 miner）。 */
+        public String patterns = "\\A(?!.*(不要|不想|不需要|不用|无需|暂不|先不)).*"
+                + "(?:"
+                + "(挖掘|采集|抓取|爬取|搜集|收集|盘点|梳理|汇总|整理|抽取)"
+                + "[^\\n]{0,24}"
+                + "(名单|名录|获奖者|获得者|专家|人才|学者|院士|领军|企业|机构)"
+                + "|"
+                + "(姓名|单位|职务|导师|研究领域|入选年份)[^\\n]{0,20}"
+                + "(单位|职务|导师|研究领域|入选年份)[^\\n]{0,20}"
+                + "(职务|导师|研究领域|入选年份|联系方式)"
+                + "|"
+                + "(名单|名录|获奖者|获得者|专家|人才|学者|院士)"
+                + "[^\\n]{0,16}"
+                + "(表格|结构化|csv|CSV|数据集)"
+                + ")";
+    }
+
+    /** 事件触发器（ADR-007）配置节：env 前缀 {@code SCHEDULER_}。 */
+    public static final class SchedulerSettings {
+        /** 总开关（默认关闭；启用但任务声明为空 = 空转关闭，不报错）。 */
+        public boolean enabled = false;
+        /** 任务声明（JSON 数组）：[{"name","type","schedule","params"}]。 */
+        public String jobsJson = "";
+    }
+
+    /**
+     * 对话保留期清理配置节：env 前缀 {@code RETENTION_}（perf B2 / WP2 条目 19）。
+     *
+     * <p>删数据的功能默认关闭、且默认 dry_run：两道闸都要显式打开。
+     */
+    public static final class RetentionSettings {
+        public boolean enabled = false;
+        public boolean dryRun = true;
+        /** 线程超过这么多天没有新对话即视为过期（下限 1）。 */
+        public int maxIdleDays = 90;
+        /** 单次运行最多处理的线程数。 */
+        public int batchSize = 50;
+        /** 审计/版本表保留期（WP2 条目 19）：默认关闭 + 默认 dry_run。 */
+        public boolean auditEnabled = false;
+        public int auditDays = 90;
+    }
+
     /** 可观测性配置节：env {@code LOG_JSON} / {@code HEALTH_PROBE_MODEL}。 */
     public static final class ObservabilitySettings {
         public boolean logJson = false;
         /** /health 是否真实探测 LLM 端点可达性（会打真实网络，默认关闭）。 */
         public boolean healthProbeModel = false;
-    }
-
-    /** 成本治理配置节：env 前缀 {@code COST_}（T4.1/T4.2）。 */
-    public static final class CostSettings {
-        public boolean enabled = false;
-        public double dailyCny = 0.0;
-        public double monthlyCny = 0.0;
-        public String action = "block";
-        /** 价目表 JSON（元/百万 tokens，手工维护）。 */
-        public String pricesJson = "";
-        /** 解析后的价目表（load 期一次解析并校验，#105）。 */
-        public Map<String, Map<String, Double>> parsedPrices = Map.of();
     }
 
     /** MCP 工具来源配置节：env 前缀 {@code MCP_}（stdio 先行，见 toolkit/mcp）。 */
@@ -579,11 +654,21 @@ public final class Settings {
     public static Settings load(Map<String, String> overrides, Path envFile) {
         Map<String, String> flat = new LinkedHashMap<>();
         if (envFile != null) {
-            flat.putAll(readDotEnv(envFile));
+            for (Map.Entry<String, String> e : readDotEnv(envFile).entrySet()) {
+                // F10：空字符串 = 未设置（docker compose 惯用的 KEY= 形态）。
+                if (e.getValue() != null && !e.getValue().isEmpty()) {
+                    flat.put(e.getKey(), e.getValue());
+                }
+            }
         }
         // 环境变量里的 null 值不可能出现，但显式排除空覆盖语义与 Python 一致。
         for (Map.Entry<String, String> e : System.getenv().entrySet()) {
-            if (e.getValue() != null) {
+            // F8：宿主裸 ENV（如 /root/.bashrc）不是配置契约键，剔除；
+            // .env 与 overrides 的 ENV 不受影响。
+            if ("ENV".equals(e.getKey())) {
+                continue;
+            }
+            if (e.getValue() != null && !e.getValue().isEmpty()) {
                 flat.put(e.getKey(), e.getValue());
             }
         }
@@ -751,21 +836,24 @@ public final class Settings {
     }
 
     /**
-     * 照旧文档/记忆写的平铺键会被更宽的前缀吞进错误配置节后被静默丢弃
-     * （#101：LLM_HEALTH_PROBE_MODEL 被 {@code llm_} 前缀抬进 llm 节，
-     * applyLlm 不认识它——「照文档配置不生效」且无从排查）。对这类键
-     * 显式拒绝并指路。
+     * 整键跨节迁移（F2）：旧契约键 LLM_HEALTH_PROBE_MODEL 保留生效，路由到
+     * observability.health_probe_model；新契约键 HEALTH_PROBE_MODEL 由前缀表
+     * 覆盖。对应 Python {@code _EXACT_KEY_SECTIONS}。
      */
-    private static final Map<String, String> STALE_FLAT_KEYS = Map.of(
-            "llm_health_probe_model",
-            "HEALTH_PROBE_MODEL（observability 节：/health 的 LLM 探活开关）");
+    private static final Map<String, Map.Entry<String, String>> EXACT_KEY_SECTIONS = Map.of(
+            "llm_health_probe_model", Map.entry("observability", "health_probe_model"));
+
+    /** 全部配置节名（F1/F7 精确节名与点号键归位的判定集）。 */
+    private static final Set<String> SECTION_NAMES = Set.of(
+            "llm", "llm_fast", "mcp", "checkpointer", "redis", "toolkit", "search",
+            "doc_parse", "scheduler", "memory", "planner", "miner", "task_routing",
+            "observability", "retention");
 
     static Map<String, Map<String, String>> liftLegacyFlatFields(Map<String, String> data) {
         // 有序：前缀匹配按声明顺序（llm_fast_ 先于 llm_）。
         List<Map.Entry<String, String>> prefixes = List.of(
                 Map.entry("llm_fast_", "llm_fast"),
                 Map.entry("llm_", "llm"),
-                Map.entry("cost_", "cost"),
                 Map.entry("mcp_", "mcp"),
                 Map.entry("redis_", "redis"),
                 Map.entry("checkpointer_", "checkpointer"),
@@ -781,6 +869,10 @@ public final class Settings {
                 Map.entry("doc_parse_", "doc_parse"),
                 Map.entry("memory_", "memory"),
                 Map.entry("planner_", "planner"),
+                Map.entry("miner_", "miner"),
+                Map.entry("task_routing_", "task_routing"),
+                Map.entry("scheduler_", "scheduler"),
+                Map.entry("retention_", "retention"),
                 Map.entry("log_json", "observability"),
                 Map.entry("health_probe_model", "observability"));
         // TOOL_*/观测整键迁移到节内的新名字。
@@ -799,11 +891,21 @@ public final class Settings {
         for (Map.Entry<String, String> e : data.entrySet()) {
             String key = e.getKey();
             String lower = key.toLowerCase(Locale.ROOT);
-            String stale = STALE_FLAT_KEYS.get(lower);
-            if (stale != null) {
-                throw new SettingsError(
-                        ("配置键 '%s' 不存在（会被 llm_ 前缀规则吞进 LLM 节后静默丢弃）；"
-                                + "正确键为 %s").formatted(key, stale));
+            // F7：点号键（"memory.enabled"）按节名归位。
+            if (lower.contains(".")) {
+                String[] parts = lower.split("\\.", 2);
+                if (SECTION_NAMES.contains(parts[0])) {
+                    lifted.computeIfAbsent(parts[0], k -> new LinkedHashMap<>())
+                            .put(parts[1], e.getValue());
+                    continue;
+                }
+            }
+            // F2：旧契约键精确路由（优先于 llm_ 前缀匹配）。
+            Map.Entry<String, String> exact = EXACT_KEY_SECTIONS.get(lower);
+            if (exact != null) {
+                lifted.computeIfAbsent(exact.getKey(), k -> new LinkedHashMap<>())
+                        .put(exact.getValue(), e.getValue());
+                continue;
             }
             String matchedPrefix = "";
             String target = "";
@@ -904,8 +1006,11 @@ public final class Settings {
                 case "doc_parse" -> applyDocParse(s, vals);
                 case "memory" -> applyMemory(s, vals);
                 case "planner" -> applyPlanner(s, vals);
+                case "miner" -> applyMiner(s, vals);
+                case "task_routing" -> applyTaskRouting(s, vals);
+                case "scheduler" -> applyScheduler(s, vals);
+                case "retention" -> applyRetention(s, vals);
                 case "observability" -> applyObservability(s, vals);
-                case "cost" -> applyCost(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
                 default -> { /* 未知节忽略（extra=ignore） */ }
@@ -926,11 +1031,17 @@ public final class Settings {
     }
 
     private static double requireFloat(String field, String value) {
+        double parsed;
         try {
-            return Double.parseDouble(value.trim());
+            parsed = Double.parseDouble(value.trim());
         } catch (NumberFormatException ex) {
             throw new SettingsError("%s must be a number, got '%s'".formatted(field, value));
         }
+        // F4：inf/nan 不是合法配置值（时长类字段会被配成"永不超时"）。
+        if (!Double.isFinite(parsed)) {
+            throw new SettingsError("%s must be a finite number, got '%s'".formatted(field, value));
+        }
+        return parsed;
     }
 
     private static boolean requireBool(String field, String value) {
@@ -1038,6 +1149,13 @@ public final class Settings {
         if (v.containsKey("api_key")) t.apiKey = Secret.of(v.get("api_key"));
         if (v.containsKey("base_url")) t.baseUrl = normalizeBaseUrl(v.get("base_url"), "LLM_BASE_URL");
         if (v.containsKey("model")) t.model = v.get("model");
+        if (v.containsKey("request_timeout_seconds")) {
+            double value = requireFloat("request_timeout_seconds", v.get("request_timeout_seconds"));
+            if (!(value > 0)) {
+                throw new SettingsError("LLM_REQUEST_TIMEOUT_SECONDS must be finite and > 0");
+            }
+            t.mainTimeoutSeconds = value;
+        }
         if (v.containsKey("main_timeout")) {
             double value = requireFloat("main_timeout", v.get("main_timeout"));
             if (!(value > 0)) {
@@ -1204,7 +1322,13 @@ public final class Settings {
             }
             t.backend = value;
         }
-        if (v.containsKey("sqlite_path")) t.sqlitePath = v.get("sqlite_path");
+        if (v.containsKey("sqlite_path")) {
+            String value = v.get("sqlite_path");
+            if (value == null || value.strip().isEmpty()) {
+                throw new SettingsError("CHECKPOINTER_SQLITE_PATH must not be empty");
+            }
+            t.sqlitePath = value;
+        }
         if (v.containsKey("mysql_host")) t.mysqlHost = v.get("mysql_host");
         if (v.containsKey("mysql_port")) t.mysqlPort = requireInt("mysql_port", v.get("mysql_port"));
         if (v.containsKey("mysql_user")) t.mysqlUser = v.get("mysql_user");
@@ -1542,6 +1666,11 @@ public final class Settings {
             if (value < 1) throw new SettingsError("summary_trigger_messages must be >= 1, got %d".formatted(value));
             t.summaryTriggerMessages = value;
         }
+        if (v.containsKey("summary_min_new_messages")) {
+            int value = requireInt("summary_min_new_messages", v.get("summary_min_new_messages"));
+            if (value < 1) throw new SettingsError("summary_min_new_messages must be >= 1, got %d".formatted(value));
+            t.summaryMinNewMessages = value;
+        }
         if (v.containsKey("profile_enabled")) t.profileEnabled = requireBool("profile_enabled", v.get("profile_enabled"));
         if (v.containsKey("profile_max_chars")) {
             int value = requireInt("profile_max_chars", v.get("profile_max_chars"));
@@ -1688,84 +1817,81 @@ public final class Settings {
         }
     }
 
+    private static void applyMiner(Settings s, Map<String, String> v) {
+        MinerSettings t = s.miner;
+        if (v.containsKey("max_candidates")) {
+            int value = requireInt("max_candidates", v.get("max_candidates"));
+            if (value < 1) throw new SettingsError("max_candidates must be >= 1, got %d".formatted(value));
+            t.maxCandidates = value;
+        }
+        if (v.containsKey("seed_query_count")) {
+            int value = requireInt("seed_query_count", v.get("seed_query_count"));
+            if (value < 1) throw new SettingsError("seed_query_count must be >= 1, got %d".formatted(value));
+            t.seedQueryCount = value;
+        }
+        if (v.containsKey("extract_concurrency")) {
+            int value = requireInt("extract_concurrency", v.get("extract_concurrency"));
+            if (value < 1) throw new SettingsError("extract_concurrency must be >= 1, got %d".formatted(value));
+            t.extractConcurrency = value;
+        }
+        if (v.containsKey("fetch_max_chars")) {
+            int value = requireInt("fetch_max_chars", v.get("fetch_max_chars"));
+            if (value < 1000) throw new SettingsError("MINER_FETCH_MAX_CHARS must be >= 1000, got %d".formatted(value));
+            t.fetchMaxChars = value;
+        }
+        if (v.containsKey("fetch_tool_name")) t.fetchToolName = requireStr("fetch_tool_name", v.get("fetch_tool_name"));
+        if (v.containsKey("artifact_dir")) t.artifactDir = requireStr("artifact_dir", v.get("artifact_dir"));
+        if (v.containsKey("thin_extract_retry")) {
+            t.thinExtractRetry = requireBool("thin_extract_retry", v.get("thin_extract_retry"));
+        }
+    }
+
+    private static void applyTaskRouting(Settings s, Map<String, String> v) {
+        TaskRoutingSettings t = s.taskRouting;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("patterns")) {
+            String value = requireStr("patterns", v.get("patterns"));
+            try {
+                java.util.regex.Pattern.compile(value);
+            } catch (java.util.regex.PatternSyntaxException e) {
+                throw new SettingsError("TASK_ROUTING_PATTERNS is not a valid regex: " + e.getMessage());
+            }
+            t.patterns = value;
+        }
+    }
+
+    private static void applyScheduler(Settings s, Map<String, String> v) {
+        SchedulerSettings t = s.scheduler;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("jobs_json")) t.jobsJson = requireStr("jobs_json", v.get("jobs_json"));
+    }
+
+    private static void applyRetention(Settings s, Map<String, String> v) {
+        RetentionSettings t = s.retention;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("dry_run")) t.dryRun = requireBool("dry_run", v.get("dry_run"));
+        if (v.containsKey("max_idle_days")) {
+            int value = requireInt("max_idle_days", v.get("max_idle_days"));
+            if (value < 1) throw new SettingsError("RETENTION_MAX_IDLE_DAYS must be >= 1, got %d".formatted(value));
+            t.maxIdleDays = value;
+        }
+        if (v.containsKey("batch_size")) {
+            int value = requireInt("batch_size", v.get("batch_size"));
+            if (value < 1) throw new SettingsError("RETENTION_BATCH_SIZE must be >= 1, got %d".formatted(value));
+            t.batchSize = value;
+        }
+        if (v.containsKey("audit_enabled")) t.auditEnabled = requireBool("audit_enabled", v.get("audit_enabled"));
+        if (v.containsKey("audit_days")) {
+            int value = requireInt("audit_days", v.get("audit_days"));
+            if (value < 1) throw new SettingsError("RETENTION_AUDIT_DAYS must be >= 1, got %d".formatted(value));
+            t.auditDays = value;
+        }
+    }
+
     private static void applyObservability(Settings s, Map<String, String> v) {
         ObservabilitySettings t = s.observability;
         if (v.containsKey("log_json")) t.logJson = requireBool("log_json", v.get("log_json"));
         if (v.containsKey("health_probe_model")) t.healthProbeModel = requireBool("health_probe_model", v.get("health_probe_model"));
-    }
-
-    private static void applyCost(Settings s, Map<String, String> v) {
-        CostSettings t = s.cost;
-        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
-        if (v.containsKey("daily_cny")) t.dailyCny = requireFloat("daily_cny", v.get("daily_cny"));
-        if (v.containsKey("monthly_cny")) t.monthlyCny = requireFloat("monthly_cny", v.get("monthly_cny"));
-        if (v.containsKey("action")) {
-            String value = v.get("action");
-            if (!KNOWN_COST_ACTIONS.contains(value)) {
-                throw new SettingsError("unknown COST_ACTION '%s'; expected one of %s"
-                        .formatted(value, sorted(KNOWN_COST_ACTIONS)));
-            }
-            t.action = value;
-        }
-        if (v.containsKey("prices_json")) {
-            String value = v.get("prices_json");
-            if (!value.strip().isEmpty()) {
-                t.parsedPrices = parsePricesJson(value);
-            }
-            t.pricesJson = value;
-        }
-    }
-
-    /**
-     * 价目表一次解析（#105）：load 期完成结构+数值校验并缓存进
-     * parsedPrices——之前 load 只查结构、prices() 读取时二次解析，且
-     * asDouble 对非数值叶子静默回 0.0（"2" 会被读成 0，白烧钱不可见）。
-     * 数值字符串按 Python float() 口径接受，非数值 fail-fast。
-     */
-    private static Map<String, Map<String, Double>> parsePricesJson(String value) {
-        // 结构契约：{"model": {"input_miss": …, "input_hit": …, "output": …}}。
-        String structureError =
-                "COST_PRICES_JSON must be a JSON object of {\"model\": {\"input_miss\": …, \"input_hit\": …, \"output\": …}}";
-        String trimmed = value.strip();
-        if (!trimmed.startsWith("{")) {
-            throw new SettingsError(structureError);
-        }
-        try {
-            com.fasterxml.jackson.databind.JsonNode root =
-                    new com.fasterxml.jackson.databind.ObjectMapper().readTree(trimmed);
-            if (!root.isObject()) {
-                throw new SettingsError(structureError);
-            }
-            Map<String, Map<String, Double>> out = new LinkedHashMap<>();
-            root.fields().forEachRemaining(model -> {
-                if (!model.getValue().isObject()) {
-                    throw new SettingsError(structureError);
-                }
-                Map<String, Double> table = new LinkedHashMap<>();
-                model.getValue().fields().forEachRemaining(e -> {
-                    com.fasterxml.jackson.databind.JsonNode leaf = e.getValue();
-                    if (leaf.isNumber()) {
-                        table.put(e.getKey(), leaf.asDouble());
-                    } else if (leaf.isTextual()) {
-                        try {
-                            table.put(e.getKey(), Double.parseDouble(leaf.asText()));
-                        } catch (NumberFormatException ex) {
-                            throw new SettingsError(
-                                    "COST_PRICES_JSON: price for %s.%s must be a number, got '%s'"
-                                            .formatted(model.getKey(), e.getKey(), leaf.asText()));
-                        }
-                    } else {
-                        throw new SettingsError(
-                                "COST_PRICES_JSON: price for %s.%s must be a number"
-                                        .formatted(model.getKey(), e.getKey()));
-                    }
-                });
-                out.put(model.getKey(), table);
-            });
-            return out;
-        } catch (IOException ex) {
-            throw new SettingsError("COST_PRICES_JSON is not valid JSON: %s".formatted(ex.getMessage()));
-        }
     }
 
     private static void applyMcp(Settings s, Map<String, String> v) {
@@ -1774,14 +1900,28 @@ public final class Settings {
         if (v.containsKey("servers_json")) t.serversJson = v.get("servers_json");
     }
 
-    /** 解析后的价目表（load 期一次解析缓存；未配置 → 空表）。 */
-    public Map<String, Map<String, Double>> prices() {
-        return cost.parsedPrices;
-    }
-
     // ── 校验后的整体收敛 + 快速失败 ──────────────────────────────────
 
     private void ensureValid() {
+        if (agentModules.isEmpty()) {
+            throw new SettingsError("AGENT_MODULES must not be empty");
+        }
+        java.util.Set<String> seenModules = new java.util.HashSet<>();
+        java.util.Set<String> duplicateModules = new java.util.TreeSet<>();
+        for (String name : agentModules) {
+            if (!seenModules.add(name)) {
+                duplicateModules.add(name);
+            }
+        }
+        if (!duplicateModules.isEmpty()) {
+            throw new SettingsError("AGENT_MODULES contains duplicates: " + duplicateModules);
+        }
+        if (!"deepseek".equals(llm.provider)
+                && "https://api.deepseek.com/v1".equals(llm.baseUrl)) {
+            throw new SettingsError(
+                    "LLM_PROVIDER='" + llm.provider + "' requires an explicit LLM_BASE_URL "
+                            + "(default base_url belongs to deepseek)");
+        }
         if (agentModulePackages.isEmpty()) {
             throw new SettingsError("AGENT_MODULE_PACKAGES must list at least one package");
         }

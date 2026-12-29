@@ -56,20 +56,34 @@ public final class CheckNodes {
             int cur = PlannerState.cursor(state);
             if (cur < tasks.size()) {
                 Map<String, Object> t = tasks.get(cur);
-                if (PlannerState.DONE.equals(t.get(PlannerState.STATUS))
-                        && PlannerState.str(t, PlannerState.SUMMARY).strip().isEmpty()) {
-                    // 评审修正 3：模型中途放弃（无产出就停止调工具）不得静默放行。
-                    Map<String, Object> failed = PlannerState.copyTask(t);
-                    failed.put(PlannerState.STATUS, PlannerState.FAILED);
-                    failed.put(PlannerState.SUMMARY, "输出为空");
-                    tasks.set(cur, failed);
-                } else if (minChars > 0 && PlannerState.DONE.equals(t.get(PlannerState.STATUS))
-                        && PlannerState.str(t, PlannerState.SUMMARY).length() < minChars) {
-                    Map<String, Object> failed = PlannerState.copyTask(t);
-                    failed.put(PlannerState.STATUS, PlannerState.FAILED);
-                    failed.put(PlannerState.SUMMARY, "输出不足 " + minChars + " 字");
-                    tasks.set(cur, failed);
-                } else if (verdictEnabled && PlannerState.DONE.equals(t.get(PlannerState.STATUS))) {
+                int attempts = PlannerState.intOf(t, PlannerState.ATTEMPTS);
+                boolean done = PlannerState.DONE.equals(t.get(PlannerState.STATUS));
+                boolean empty = done && PlannerState.str(t, PlannerState.SUMMARY).strip().isEmpty();
+                boolean shortSummary = minChars > 0 && done
+                        && PlannerState.str(t, PlannerState.SUMMARY).length() < minChars;
+                if (empty || shortSummary) {
+                    if (attempts < 2) {
+                        // 目录 #47：空输出/过短先原地重试一次（attempts 已
+                        // 计数，revert 回 pending 让路由送回 execute）——模型
+                        // 一次空产出不再直接触发整轮 replan。评审修正 3 的
+                        // "不得静默放行"保持：重试仍空才判 failed。
+                        Map<String, Object> retry = PlannerState.copyTask(t);
+                        retry.put(PlannerState.STATUS, PlannerState.PENDING);
+                        retry.put(PlannerState.SUMMARY, "");
+                        tasks.set(cur, retry);
+                    } else if (empty) {
+                        // 评审修正 3：模型中途放弃（无产出就停止调工具）不得静默放行。
+                        Map<String, Object> failed = PlannerState.copyTask(t);
+                        failed.put(PlannerState.STATUS, PlannerState.FAILED);
+                        failed.put(PlannerState.SUMMARY, "输出为空");
+                        tasks.set(cur, failed);
+                    } else {
+                        Map<String, Object> failed = PlannerState.copyTask(t);
+                        failed.put(PlannerState.STATUS, PlannerState.FAILED);
+                        failed.put(PlannerState.SUMMARY, "输出不足 " + minChars + " 字");
+                        tasks.set(cur, failed);
+                    }
+                } else if (verdictEnabled && done) {
                     applyVerdict(ctx, tasks, cur, t);
                 }
             }
@@ -156,11 +170,14 @@ public final class CheckNodes {
             List<Map<String, Object>> tasks = PlannerState.tasks(state);
             List<Map<String, Object>> done = new ArrayList<>();
             List<Map<String, Object>> failed = new ArrayList<>();
+            List<Map<String, Object>> pending = new ArrayList<>();
             for (Map<String, Object> t : tasks) {
                 if (PlannerState.DONE.equals(t.get(PlannerState.STATUS))) {
                     done.add(t);
                 } else if (PlannerState.FAILED.equals(t.get(PlannerState.STATUS))) {
                     failed.add(t);
+                } else if (PlannerState.PENDING.equals(t.get(PlannerState.STATUS))) {
+                    pending.add(t);
                 }
             }
             List<ChatMessage> messages = PlannerState.messages(state);
@@ -172,27 +189,32 @@ public final class CheckNodes {
                     goal,
                     summaryLines(done, REPLAN_SUMMARY_MAX_CHARS),
                     summaryLines(failed, REPLAN_SUMMARY_MAX_CHARS),
+                    pendingLines(pending),
                     maxSubtasks));
             String fallbackGoal = failed.isEmpty()
                     ? goal
                     : PlannerState.str(failed.get(failed.size() - 1), PlannerState.GOAL);
             List<Map<String, Object>> newTasks = PlanNode.parseTasks(raw, maxSubtasks, fallbackGoal);
-            // 保留已完成结果，追加新任务，总量仍受 max_subtasks 约束
-            // （done 任务保留原 id；与 Python merged = [*done, *new_tasks][:max] 一致）。
-            List<Map<String, Object>> merged = new ArrayList<>(done.size() + newTasks.size());
-            merged.addAll(done);
-            merged.addAll(newTasks);
-            // #259：截断是静默丢弃——截断前先算丢弃数，emitPlan detail 标注 +
-            // WARN 日志（截断行为本身不动：max_subtasks 约束语义与 Python
-            // merged = [*done, *new_tasks][:max] 一致）。
-            int dropped = done.size() + newTasks.size() - maxSubtasks;
-            merged = new ArrayList<>(merged.subList(0, Math.min(merged.size(), maxSubtasks)));
+            // P03/P11：pending 目标进 replan 输入且并入计划（此前双重丢弃）；
+            // 合并配额按新任务优先，被丢弃的目标 warn 记录。
+            List<Map<String, Object>> merged = new ArrayList<>(done);
+            int newCut = Math.min(newTasks.size(), Math.max(0, maxSubtasks - merged.size()));
+            merged.addAll(newTasks.subList(0, newCut));
+            int pendingCut = Math.min(pending.size(), Math.max(0, maxSubtasks - merged.size()));
+            merged.addAll(pending.subList(0, pendingCut));
+            List<String> droppedGoals = new ArrayList<>();
+            for (Map<String, Object> t : pending.subList(pendingCut, pending.size())) {
+                droppedGoals.add(PlannerState.str(t, PlannerState.GOAL));
+            }
+            for (Map<String, Object> t : newTasks.subList(newCut, newTasks.size())) {
+                droppedGoals.add(PlannerState.str(t, PlannerState.GOAL));
+            }
             String detail = "重规划为 " + merged.size() + " 个子任务";
-            if (dropped > 0) {
-                detail = detail + "（dropped_tasks=" + dropped + "）";
+            if (!droppedGoals.isEmpty()) {
+                detail = detail + "（dropped_tasks=" + droppedGoals.size() + "）";
                 org.slf4j.LoggerFactory.getLogger(CheckNodes.class)
-                        .warn("replan: {} 个子任务被截断丢弃（done {} + 重拆 {} 超出 max_subtasks {}）",
-                                dropped, done.size(), newTasks.size(), maxSubtasks);
+                        .warn("planner: 重规划容量截断，{} 个未执行目标未入列：{}",
+                                droppedGoals.size(), droppedGoals);
             }
             PlanStreaming.emitPlan(nodeCtx, merged, "replanned", detail);
             PlanPersist.persistPlan(ctx, nodeCtx, merged, done.size(), PlannerState.replans(state) + 1);
@@ -232,15 +254,18 @@ public final class CheckNodes {
                         .append(PlannerState.str(t, PlannerState.GOAL)).append("：")
                         .append(summary, 0, Math.min(summary.length(), SYNTH_SUMMARY_MAX_CHARS));
             }
-            // 条目 15 / R2-F1 收口：SYSTEM 域扣减——synth 提示运行期才存在
-            // （含任务计划文本），预算推导随节点执行走 helper（窗口生效时
-            // 提示计入预算挤占历史体；window=0 与旧口径逐字节一致）。
-            String prompt = PlannerPrompts.synth(plan.toString());
-            int maxTokens = ContextEngine.budgetAfterSystem(ctx.settings(), ctx.llm(), prompt);
+            // 只发 plan 摘要 + 原始 goal（目录 #4/#55）：synthesize 无工具、
+            // 无工具往返——执行历史（含全部工具全文）对综合是纯浪费。恒定
+            // 段前置、变量段贴尾（缓存对齐同规）。
+            String goal = PlannerState.lastHumanText(PlannerState.messages(state));
+            if (goal.isEmpty()) {
+                goal = "（未提供目标）";
+            }
             // 条目 13：synth 提示收口 planner.synth 层（逐字节等价：SystemMessage
             // 仍在最前；层 id/版本/token 只进日志）。
-            List<ChatMessage> input = PromptComposer.assemble(PromptComposer.Layer.plannerSynth(prompt), "planner",
-                    ContextEngine.buildModelInput(PlannerState.messages(state), maxTokens, ctx.llm().tokenFactor()));
+            List<ChatMessage> input = PromptComposer.assemble(
+                    PromptComposer.Layer.plannerSynth(PlannerPrompts.SYNTH_SYSTEM), "planner",
+                    List.of(UserMessage.from(PlannerPrompts.synthTask(plan.toString(), goal))));
             AiMessage finalMessage = ctx.llm().stream(input, null, nodeCtx::emitDelta);
             PlanStreaming.emitPlan(nodeCtx, PlannerState.tasks(state), "done", null);
             PlanPersist.persistPlan(ctx, nodeCtx, PlannerState.tasks(state),
@@ -285,6 +310,22 @@ public final class CheckNodes {
             }
         }
         return tasks.size();
+    }
+
+    /** pending 目标渲染（P03：每行 #id goal，无 summary）。 */
+    private static String pendingLines(List<Map<String, Object>> pending) {
+        if (pending.isEmpty()) {
+            return "（无）";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map<String, Object> t : pending) {
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            sb.append('#').append(PlannerState.intOf(t, PlannerState.ID))
+                    .append(' ').append(PlannerState.str(t, PlannerState.GOAL));
+        }
+        return sb.toString();
     }
 
     /** done/failed 的清单行：`#{id} {goal}：{summary[:150]}`，空清单为（无）。 */

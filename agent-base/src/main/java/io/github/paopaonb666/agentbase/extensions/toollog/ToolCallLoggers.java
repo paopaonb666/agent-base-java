@@ -72,8 +72,15 @@ public final class ToolCallLoggers {
 
     private static final String INSERT_SQL =
             "INSERT INTO tool_call_records (call_id, thread_id, module, request_id, tool,"
-                    + " args_json, result_text, status, error_text, duration_ms)"
-                    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + " args_json, result_text, status, error_text, duration_ms, created_at)"
+                    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+    /** SQLite CURRENT_TIMESTAMP 口径（UTC，秒精度）。 */
+    private static String sqliteTimestamp(long epochMillis) {
+        return java.time.LocalDateTime.ofInstant(
+                        java.time.Instant.ofEpochMilli(epochMillis), java.time.ZoneOffset.UTC)
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+    }
 
     private static final String SELECT_SQL =
             "SELECT call_id, thread_id, module, request_id, tool, args_json, result_text,"
@@ -123,6 +130,22 @@ public final class ToolCallLoggers {
             return tailWindow(matched, limit, offset);
         }
 
+        @Override
+        public long deleteOlderThan(double cutoffEpochSeconds) {
+            long cutoffMillis = (long) (cutoffEpochSeconds * 1000.0);
+            long removed = 0;
+            synchronized (lock) {
+                java.util.Iterator<ToolCallRecord> it = records.iterator();
+                while (it.hasNext()) {
+                    if (it.next().createdAtMillis() < cutoffMillis) {
+                        it.remove();
+                        removed++;
+                    }
+                }
+            }
+            return removed;
+        }
+
         /**
          * A-#217 尾窗切片：时间升序列表取「最新 offset+limit 条中的
          * offset 之后段」——offset 从最新一端跳过（与 #204 同语义）。
@@ -152,9 +175,11 @@ public final class ToolCallLoggers {
         private final BlockingQueue<ToolCallRecord> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
         private final AtomicLong droppedCount = new AtomicLong();
         private final Connection conn;
+        private final String path;
         private final Thread writer;
 
         public SqliteToolCallRecorder(String path) {
+            this.path = path;
             try {
                 this.conn = DriverManager.getConnection("jdbc:sqlite:" + path);
                 try (Statement st = conn.createStatement()) {
@@ -276,6 +301,7 @@ public final class ToolCallLoggers {
                 ps.setString(8, r.status());
                 ps.setString(9, r.errorText());
                 ps.setLong(10, r.durationMs());
+                ps.setString(11, sqliteTimestamp(r.createdAtMillis()));
                 ps.executeUpdate();
             }
         }
@@ -314,6 +340,20 @@ public final class ToolCallLoggers {
                     rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
                     rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8),
                     rs.getString(9), rs.getObject(10)};
+        }
+
+        @Override
+        public long deleteOlderThan(double cutoffEpochSeconds) {
+            String cutoff = sqliteTimestamp((long) (cutoffEpochSeconds * 1000.0));
+            try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + path);
+                 PreparedStatement ps = c.prepareStatement(
+                         "DELETE FROM tool_call_records WHERE created_at < ?")) {
+                ps.setString(1, cutoff);
+                return ps.executeUpdate();
+            } catch (SQLException e) {
+                LOG.error("toollog: sqlite delete_older_than failed", e);
+                return 0;
+            }
         }
 
         @Override
@@ -376,6 +416,7 @@ public final class ToolCallLoggers {
                     ps.setString(8, record.status());
                     ps.setString(9, record.errorText());
                     ps.setLong(10, record.durationMs());
+                    ps.setTimestamp(11, new java.sql.Timestamp(record.createdAtMillis()));
                     ps.executeUpdate();
                 }
             } catch (SQLException e) {
@@ -413,6 +454,26 @@ public final class ToolCallLoggers {
                 out.add(ToolCallRecord.rowToDict(rows.get(i)));
             }
             return out;
+        }
+
+        @Override
+        public long deleteOlderThan(double cutoffEpochSeconds) {
+            try (Connection conn = connect()) {
+                if (!tableReady) {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute(MYSQL_DDL);
+                    }
+                    tableReady = true;
+                }
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM tool_call_records WHERE created_at < ?")) {
+                    ps.setTimestamp(1, new java.sql.Timestamp((long) (cutoffEpochSeconds * 1000.0)));
+                    return ps.executeUpdate();
+                }
+            } catch (SQLException e) {
+                LOG.error("toollog: mysql delete_older_than failed", e);
+                return 0;
+            }
         }
     }
 

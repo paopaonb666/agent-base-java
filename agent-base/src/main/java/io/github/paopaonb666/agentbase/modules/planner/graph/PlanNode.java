@@ -20,11 +20,8 @@ import java.util.Map;
  *
  * <p>解析（{@link #parseTasks}）容忍模型输出的常见噪声（```json 围栏、前后
  * 散文），规范化为 Task 列表（重排 id 1..n、截断到 max_subtasks、全部
- * pending）；任何解析失败都降级为单任务——规划失败不能让整轮对话失败。
- *
- * <p>对齐说明：Python 侧 {@code _parse_tasks} 从不返回空列表（失败即降级
- * 单任务），因此 {@code if not tasks} 的重试分支实际不可达；Java 侧按同一
- * 结构移植（保留 {@code if (tasks.isEmpty())} 重试分支），语义以源为准。
+ * pending）；解析失败时：给了 fallbackGoal 降级为单任务，否则返回 null
+ * （调用方借此激活反馈重试，P09）。
  *
  * <p>与 Python 侧一致：本节点用<b>非流式</b>调用（{@code ainvoke} →
  * {@code ModelRuntime.invoke}），不向 UI 发 token 增量。
@@ -73,15 +70,17 @@ public final class PlanNode {
                 return update;
             }
             List<ChatMessage> messages = PlannerState.messages(state);
-            String goal = PlannerState.lastHumanText(messages);
+            // 规划只需要意图（目录 #50）：超长 goal 截 2000 字符——上限 100k
+            // 字符的消息全文直进 PLAN_PROMPT 是纯浪费。
+            String goal = io.github.paopaonb666.agentbase.core.text.CharMetrics
+                    .head(PlannerState.lastHumanText(messages), 2000);
             if (goal.isEmpty()) {
                 goal = "（未提供目标）";
             }
             String raw = invokeText(ctx, PlannerPrompts.plan(maxSubtasks, goal));
-            List<Map<String, Object>> tasks = parseTasks(raw, maxSubtasks, goal);
-            if (tasks.isEmpty()) {
-                // 第一次解析失败：带错误反馈重试一次（见类注释：parseTasks
-                // 失败即降级单任务，本分支与 Python 源同构、实际不可达）。
+            List<Map<String, Object>> tasks = parseTasks(raw, maxSubtasks, null);
+            if (tasks == null) {
+                // P09：第一次解析失败：带错误反馈重试一次；仍失败才降级单任务。
                 String retryPrompt = PlannerPrompts.plan(maxSubtasks, goal)
                         + "\n\n你上次的输出无法解析为 JSON 数组："
                         + raw.substring(0, Math.min(raw.length(), RETRY_ECHO_MAX_CHARS));
@@ -123,7 +122,8 @@ public final class PlanNode {
     public static final String PLAN_CALL_ID = "plan";
 
     /**
-     * 模型输出 → 规范化 Task 列表；任何解析失败都降级为单任务。
+     * 模型输出 → 规范化 Task 列表；解析失败时：给了 fallbackGoal 降级为
+     * 单任务，否则返回 null（调用方借此激活反馈重试，P09）。
      *
      * <p>抽取用平衡括号扫描（#258，{@code JsonBlocks.firstBalancedArray}）：
      * 取<b>首个</b>完整 JSON 数组、字符串字面量内的括号不计数——贪婪
@@ -155,6 +155,9 @@ public final class PlanNode {
                 throw new IllegalStateException("no usable goals");
             }
         } catch (Exception e) {
+            if (fallbackGoal == null) {
+                return null;
+            }
             // ValueError / TypeError / JSONDecodeError / AttributeError 同款
             // 降级：以目标兜底单任务，规划失败不拖垮整轮对话。
             List<Map<String, Object>> fallback = new ArrayList<>();
