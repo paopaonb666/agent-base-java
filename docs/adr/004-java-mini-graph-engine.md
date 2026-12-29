@@ -3,7 +3,7 @@
 - 状态：已采纳（Accepted）
 - 日期：2026-11-07
 - 决策者：agent-base 维护者
-- 相关：Python 仓库 ADR-001（以 LangGraph 作为运行时）、ADR-002（模块契约）、ADR-003（记忆包拆分）、`docs/java-differences.md`（差异登记簿）、`README.md`
+- 相关：Python 仓库 ADR-001（以 LangGraph 作为运行时）、ADR-002（模块契约）、ADR-003（记忆包拆分）、`docs/reference-differences.md`（差异登记簿）、`README.md`
 
 ## 背景
 
@@ -45,7 +45,7 @@ put 失败/条件边未知节点/并发互踩/跨 invoke 恢复/编译期校验�
 
 - **superstep / msgpack 检查点表**：状态存自有 `ab_thread_states` JSON 快照
   （版本化 + 隔离，见上）；业务表与 Python 版共用，checkpointer 表两版各管
-  各的（`docs/java-differences.md` 第 1 行）。
+  各的（`docs/reference-differences.md` 第 1 行）。
 - **interrupt / resume 全语义**：不实现人机环中断；恢复=同一 threadId 再
   invoke（快照回放）。
 - **子图 checkpoint namespace**：supervisor handoff 的子图快照用派生键
@@ -71,7 +71,7 @@ put 失败/条件边未知节点/并发互踩/跨 invoke 恢复/编译期校验�
 ADR-001 的 LangGraph 决策**在 Python 侧继续完全有效**（运行时选型、依赖
 地板、pip-audit 兜底均不变）；本 ADR 是 Java 侧的**例外登记**：两侧以
 "对外行为一致、内部运行时各自"并存，全部已知差异收敛在
-`docs/java-differences.md` 登记簿中维护。
+`docs/reference-differences.md` 登记簿中维护。
 
 ## 参考
 
