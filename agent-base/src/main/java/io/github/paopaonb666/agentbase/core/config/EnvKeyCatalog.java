@@ -223,7 +223,22 @@ public final class EnvKeyCatalog {
             new Entry("RUN_HEARTBEAT_SECONDS", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
             new Entry("RUN_BUSY_MAX_RETRIES", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
             new Entry("RUN_BUSY_RETRY_SECONDS", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
-            new Entry("RUN_MAX_ACTIVE_PER_USER", "Run 引擎（0.6.0 主干改造；W1 存储内核）")
+            new Entry("RUN_MAX_ACTIVE_PER_USER", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
+            new Entry("RUN_EXECUTION_MODE", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_AUTO_TAKEOVER", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_QUEUE_URL", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_QUEUE_NAME", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_REAPER_INTERVAL_SECONDS", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_WORKER_CONCURRENCY", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_WORKER_MAINTENANCE_ENABLED", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_WORKER_RELAY_ENABLED", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_OUTBOX_RELAY_ENABLED", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_DRAIN_TIMEOUT_SECONDS", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_QUEUE_STALE_SECONDS", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_REAPER_BATCH", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_RETENTION_DAYS", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_EVENTS_RETENTION_DAYS", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_INTERRUPTED_TTL_SECONDS", "Run 队列/worker（0.6.0 主干改造；W3）")
     );
 
     /** 全部键名集合（保持 .env.example 顺序）。 */

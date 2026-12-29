@@ -802,6 +802,36 @@ public final class Settings {
         public int busyRetrySeconds = 3;
         /** 每用户 occupying run 上限（0 = 不限）；超限 429 rate_limited。 */
         public int maxActivePerUser = 3;
+        /** 执行模式（W3）：inline（默认，请求线程内执行）/ queue（outbox+MQ+worker）。 */
+        public String executionMode = "inline";
+        /** queue 模式租约过期自动重排接管（默认 true；inline 忽略）。 */
+        public boolean autoTakeover = true;
+        /** queue 模式 AMQP 连接串；queue 模式必填（缺失启动 fail-fast）。 */
+        public Secret queueUrl = Secret.of("");
+        /** 独立 Run 队列名（独立交换机 agent-base.runs，routing key run.execute）。 */
+        public String queueName = "agent-base.runs.execute";
+        /** 维护线程周期（秒）。 */
+        public int reaperIntervalSeconds = 15;
+        /** worker 并发 run 数（= prefetch）。 */
+        public int workerConcurrency = 2;
+        /** 仅 RunWorkerMain 读：维护角色开关。 */
+        public boolean workerMaintenanceEnabled = true;
+        /** 仅 RunWorkerMain 读：outbox relay 角色开关。 */
+        public boolean workerRelayEnabled = true;
+        /** 仅 app queue 模式读：兜底 outbox relay 开关（默认 true）。 */
+        public boolean outboxRelayEnabled = true;
+        /** worker SIGTERM drain 等待秒数（默认 25，必须 < compose stop_grace_period 45s）。 */
+        public int drainTimeoutSeconds = 25;
+        /** 陈旧 queued 判定秒数（按 queued_at）。 */
+        public int queueStaleSeconds = 60;
+        /** 每轮 reaper 最多处理过期租约数（限流）。 */
+        public int reaperBatch = 50;
+        /** 终态 run 保留天数。 */
+        public int retentionDays = 30;
+        /** 事件保留天数（≥ run 保留期，30/30 对齐）。 */
+        public int eventsRetentionDays = 30;
+        /** interrupted 超过该秒数未处理 → failed/interrupted_expired（默认 24h）。 */
+        public int interruptedTtlSeconds = 86400;
     }
 
     /**
@@ -2175,6 +2205,76 @@ public final class Settings {
             int value = requireInt("max_active_per_user", v.get("max_active_per_user"));
             if (value < 0) throw new SettingsError("RUN_MAX_ACTIVE_PER_USER must be >= 0 (0 = unlimited), got %d".formatted(value));
             t.maxActivePerUser = value;
+        }
+        if (v.containsKey("execution_mode")) {
+            String mode = v.get("execution_mode").trim().toLowerCase(java.util.Locale.ROOT);
+            if (!mode.equals("inline") && !mode.equals("queue")) {
+                throw new SettingsError("RUN_EXECUTION_MODE must be inline or queue, got '%s'".formatted(v.get("execution_mode")));
+            }
+            t.executionMode = mode;
+        }
+        if (v.containsKey("auto_takeover")) t.autoTakeover = requireBool("auto_takeover", v.get("auto_takeover"));
+        if (v.containsKey("queue_url")) t.queueUrl = Secret.of(v.get("queue_url").trim());
+        String queueUrl = t.queueUrl.value();
+        if (!queueUrl.isEmpty()) {
+            String lower = queueUrl.toLowerCase(java.util.Locale.ROOT);
+            if (!lower.startsWith("amqp://") && !lower.startsWith("amqps://")) {
+                throw new SettingsError("RUN_QUEUE_URL must start with amqp:// or amqps://, got '%s'"
+                        .formatted(queueUrl));
+            }
+        }
+        if ("queue".equals(t.executionMode) && queueUrl.isEmpty()) {
+            throw new SettingsError("RUN_QUEUE_URL must be set when RUN_EXECUTION_MODE=queue");
+        }
+        if (v.containsKey("queue_name")) {
+            String name = v.get("queue_name").trim();
+            if (!name.matches("[A-Za-z0-9_.-]{1,128}")) {
+                throw new SettingsError("RUN_QUEUE_NAME invalid: '%s'".formatted(name));
+            }
+            t.queueName = name;
+        }
+        if (v.containsKey("reaper_interval_seconds")) {
+            int value = requireInt("reaper_interval_seconds", v.get("reaper_interval_seconds"));
+            if (value < 1) throw new SettingsError("RUN_REAPER_INTERVAL_SECONDS must be >= 1, got %d".formatted(value));
+            t.reaperIntervalSeconds = value;
+        }
+        if (v.containsKey("worker_concurrency")) {
+            int value = requireInt("worker_concurrency", v.get("worker_concurrency"));
+            if (value < 1) throw new SettingsError("RUN_WORKER_CONCURRENCY must be >= 1, got %d".formatted(value));
+            t.workerConcurrency = value;
+        }
+        if (v.containsKey("worker_maintenance_enabled")) t.workerMaintenanceEnabled = requireBool("worker_maintenance_enabled", v.get("worker_maintenance_enabled"));
+        if (v.containsKey("worker_relay_enabled")) t.workerRelayEnabled = requireBool("worker_relay_enabled", v.get("worker_relay_enabled"));
+        if (v.containsKey("outbox_relay_enabled")) t.outboxRelayEnabled = requireBool("outbox_relay_enabled", v.get("outbox_relay_enabled"));
+        if (v.containsKey("drain_timeout_seconds")) {
+            int value = requireInt("drain_timeout_seconds", v.get("drain_timeout_seconds"));
+            if (value < 1) throw new SettingsError("RUN_DRAIN_TIMEOUT_SECONDS must be >= 1, got %d".formatted(value));
+            t.drainTimeoutSeconds = value;
+        }
+        if (v.containsKey("queue_stale_seconds")) {
+            int value = requireInt("queue_stale_seconds", v.get("queue_stale_seconds"));
+            if (value < 1) throw new SettingsError("RUN_QUEUE_STALE_SECONDS must be >= 1, got %d".formatted(value));
+            t.queueStaleSeconds = value;
+        }
+        if (v.containsKey("reaper_batch")) {
+            int value = requireInt("reaper_batch", v.get("reaper_batch"));
+            if (value < 1) throw new SettingsError("RUN_REAPER_BATCH must be >= 1, got %d".formatted(value));
+            t.reaperBatch = value;
+        }
+        if (v.containsKey("retention_days")) {
+            int value = requireInt("retention_days", v.get("retention_days"));
+            if (value < 1) throw new SettingsError("RUN_RETENTION_DAYS must be >= 1, got %d".formatted(value));
+            t.retentionDays = value;
+        }
+        if (v.containsKey("events_retention_days")) {
+            int value = requireInt("events_retention_days", v.get("events_retention_days"));
+            if (value < 1) throw new SettingsError("RUN_EVENTS_RETENTION_DAYS must be >= 1, got %d".formatted(value));
+            t.eventsRetentionDays = value;
+        }
+        if (v.containsKey("interrupted_ttl_seconds")) {
+            int value = requireInt("interrupted_ttl_seconds", v.get("interrupted_ttl_seconds"));
+            if (value < 1) throw new SettingsError("RUN_INTERRUPTED_TTL_SECONDS must be >= 1, got %d".formatted(value));
+            t.interruptedTtlSeconds = value;
         }
     }
 

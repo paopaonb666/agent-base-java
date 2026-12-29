@@ -105,6 +105,8 @@ services:
       TASK_QUEUE_EMBEDDED_WORKER: "${TASK_QUEUE_EMBEDDED_WORKER:-true}"
     ports:
       - "${APP_PORT:-8000}:8000"
+    # W3：app 优雅停机窗口（< 默认 10s 时 compose 会提前 SIGKILL）。
+    stop_grace_period: 20s
     volumes:
       - app_data:/app/data
     depends_on:
@@ -158,6 +160,49 @@ services:
         org.springframework.boot.loader.launch.PropertiesLauncher
     # 镜像默认 HEALTHCHECK 探 HTTP :8000/health；worker 不起 HTTP 服务，
     # 继承该检查会永远 unhealthy，显式禁用。
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+  run-worker:
+    # Run 队列 worker（W3 v3 §6.3）：consumer + relay + maintenance 三合一；
+    # 独立 AMQP 队列 agent-base.runs.execute，SIGTERM drain 默认 25s，
+    # stop_grace_period 45s（必须大于 RUN_DRAIN_TIMEOUT_SECONDS）。
+    profiles: ["run-worker"]
+    build:
+      context: .
+    image: agent-base-java:local
+    env_file:
+      - .env
+    environment:
+      CHECKPOINTER_BACKEND: mysql
+      CHECKPOINTER_MYSQL_HOST: mysql
+      CHECKPOINTER_MYSQL_PORT: "3306"
+      CHECKPOINTER_MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_base}
+      CHECKPOINTER_MYSQL_USER: ${MYSQL_USER:-agent}
+      CHECKPOINTER_MYSQL_PASSWORD: ${MYSQL_PASSWORD:-agent}
+      REDIS_URL: redis://redis:6379/0
+      RUN_EXECUTION_MODE: queue
+      RUN_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+      RUN_WORKER_RELAY_ENABLED: "true"
+      RUN_WORKER_MAINTENANCE_ENABLED: "true"
+      RUN_DRAIN_TIMEOUT_SECONDS: "25"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      logqueue:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >-
+        exec java
+        -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.RunWorkerMain
+        -cp /app/agent-base-memory-*-exec.jar
+        org.springframework.boot.loader.launch.PropertiesLauncher
+    stop_grace_period: 45s
     healthcheck:
       disable: true
     restart: unless-stopped

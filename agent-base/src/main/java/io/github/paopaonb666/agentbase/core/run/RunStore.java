@@ -1,6 +1,7 @@
 package io.github.paopaonb666.agentbase.core.run;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -62,6 +63,73 @@ public interface RunStore extends AutoCloseable {
     /** 查询某用户 usage_records（W4/W5 用；默认空）。 */
     default List<UsageRecord> listUsageByUser(String userId, int limit) {
         return List.of();
+    }
+
+    // ── W3：outbox relay / maintenance ───────────────────────────────
+
+    record OutboxStats(long pending, long dead, long inflight, long oldestPendingSeconds) {
+    }
+
+    record RetentionResult(int runs, int events, int steers) {
+    }
+
+    record EngineStats(Map<RunStatus, Long> activeByStatus, long oldestQueuedAgeSeconds,
+                       long inflightRuns) {
+    }
+
+    /** 两阶段 relay TX1：领取 available_at 到期的 pending 批次并标记 inflight。 */
+    default List<RunOutboxEvent> claimOutboxBatch(String instance, int limit) {
+        return List.of();
+    }
+
+    /** 残留自愈：把 claimed_at 早于 staleSeconds 的 inflight 行重置为 pending。 */
+    default int resetStaleOutboxInflight(int staleSeconds) {
+        return 0;
+    }
+
+    /** TX2 成功结算：仅当仍为 inflight 且 claimed_by 匹配时置 published。 */
+    default boolean markOutboxPublished(String eventId, String instance) {
+        return false;
+    }
+
+    /** TX2 失败结算：attempts+1，退避回 pending，达到 20 次置 dead。 */
+    default int markOutboxFailure(String eventId, String instance) {
+        return 0;
+    }
+
+    default OutboxStats outboxStats() {
+        return new OutboxStats(0, 0, 0, 0);
+    }
+
+    /** 过期租约候选（status=running AND lease_expires_at <= NOW(6)）。 */
+    default List<String> findExpiredLeaseRunIds(int limit) {
+        return List.of();
+    }
+
+    /** 陈旧 queued 候选（COALESCE(queued_at, created_at) 早于 staleSeconds）。 */
+    default List<String> findStaleQueuedRunIds(int staleSeconds, int limit) {
+        return List.of();
+    }
+
+    /** 陈旧 interrupted 候选（updated_at 早于 ttlSeconds）。 */
+    default List<String> findStaleInterruptedRunIds(int ttlSeconds, int limit) {
+        return List.of();
+    }
+
+    /** 保留期清理一批：终态 run + 其 events/steers，以及孤立过期 events/已消费 steers。 */
+    default RetentionResult purgeExpiredRuns(int runRetentionDays, int eventsRetentionDays,
+                                             int batchSize) {
+        return new RetentionResult(0, 0, 0);
+    }
+
+    /** 待 Finalizer 补跑候选（ended_at 非空、finalized_at 为空且已过 1 分钟）。 */
+    default List<String> findUnfinalizedRunIds(int limit) {
+        return List.of();
+    }
+
+    /** 运行态观测：各 occupying 状态计数、最老 queued 等待秒数、running 数。 */
+    default EngineStats engineStats() {
+        return new EngineStats(Map.of(), 0, 0);
     }
 
     @Override

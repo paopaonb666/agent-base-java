@@ -493,6 +493,128 @@ public final class RunService {
         });
     }
 
+    // ── W3 维护/优雅让出 ─────────────────────────────────────────────
+
+    /**
+     * 优雅让出（W3 SIGTERM drain，v3 §6.3）：单事务 attempt-1、回 queued、
+     * 清租约并经 {@link RunDispatch} 递增 dispatch_seq 入队；lease_epoch 不回退。
+     */
+    public RunRecord yieldRun(RunLease lease) {
+        Objects.requireNonNull(lease, "lease");
+        return store.inTransaction(tx -> {
+            RunRecord run = tx.lockRun(lease.runId());
+            if (run == null || run.status() != RunStatus.RUNNING
+                    || !Objects.equals(run.leaseOwner(), lease.owner())
+                    || run.leaseEpoch() != lease.epoch()) {
+                throw new RunLeaseLostException(lease.runId(), lease.owner(), lease.epoch());
+            }
+            Instant now = tx.now();
+            RunStatus.RUNNING.assertTransitionTo(RunStatus.QUEUED);
+            RunRecord updated = RunRecord.builder(run)
+                    .status(RunStatus.QUEUED)
+                    .attempt(Math.max(run.attempt() - 1, 0))
+                    .queuedAt(now)
+                    .leaseOwner(null)
+                    .leaseExpiresAt(null)
+                    .outcome(null)
+                    .errorCode(null)
+                    .errorMessage(null)
+                    .endedAt(null)
+                    .build();
+            tx.updateRun(updated);
+            RunDispatch.enqueue(tx, lease.runId(), 0L);
+            return tx.findRun(lease.runId());
+        });
+    }
+
+    /**
+     * 过期租约回收（W3 reaper）：条件迁移 running(过期) → interrupted；
+     * attempt 未耗尽且 autoTakeover=true 时立即重排 queued + outbox，否则保留
+     * interrupted 等人 /resume；attempt 耗尽 → failed/max_attempts。
+     */
+    public boolean reapExpiredLease(String runId, boolean autoTakeover) {
+        return store.inTransaction(tx -> {
+            RunRecord run = tx.lockRun(runId);
+            if (run == null || run.status() != RunStatus.RUNNING) {
+                return false;
+            }
+            Instant now = tx.now();
+            if (run.leaseExpiresAt() != null && run.leaseExpiresAt().isAfter(now)) {
+                return false;
+            }
+            RunStatus.RUNNING.assertTransitionTo(RunStatus.INTERRUPTED);
+            RunRecord interrupted = RunRecord.builder(run)
+                    .status(RunStatus.INTERRUPTED)
+                    .leaseOwner(null)
+                    .leaseExpiresAt(null)
+                    .errorCode(RunErrorCode.LEASE_EXPIRED.wire())
+                    .errorMessage("租约过期")
+                    .build();
+            tx.updateRun(interrupted);
+            if (run.attempt() >= settings.run.maxAttempts) {
+                RunStatus.INTERRUPTED.assertTransitionTo(RunStatus.FAILED);
+                tx.updateRun(RunRecord.builder(interrupted)
+                        .status(RunStatus.FAILED)
+                        .outcome(RunErrorCode.MAX_ATTEMPTS.wire())
+                        .errorCode(RunErrorCode.MAX_ATTEMPTS.wire())
+                        .endedAt(now)
+                        .build());
+            } else if (autoTakeover) {
+                RunStatus.INTERRUPTED.assertTransitionTo(RunStatus.QUEUED);
+                tx.updateRun(RunRecord.builder(interrupted)
+                        .status(RunStatus.QUEUED)
+                        .outcome(null)
+                        .errorCode(null)
+                        .errorMessage(null)
+                        .queuedAt(now)
+                        .endedAt(null)
+                        .build());
+                RunDispatch.enqueue(tx, runId, 0L);
+            }
+            return true;
+        });
+    }
+
+    /** 陈旧 interrupted 过期（超过 TTL 未处理）→ failed/interrupted_expired。 */
+    public boolean expireInterrupted(String runId, int ttlSeconds) {
+        return store.inTransaction(tx -> {
+            RunRecord run = tx.lockRun(runId);
+            if (run == null || run.status() != RunStatus.INTERRUPTED) {
+                return false;
+            }
+            Instant now = tx.now();
+            Instant cutoff = now.minusSeconds(Math.max(1, ttlSeconds));
+            if (run.updatedAt() == null || run.updatedAt().isAfter(cutoff)) {
+                return false;
+            }
+            RunStatus.INTERRUPTED.assertTransitionTo(RunStatus.FAILED);
+            tx.updateRun(RunRecord.builder(run)
+                    .status(RunStatus.FAILED)
+                    .outcome(RunErrorCode.INTERRUPTED_EXPIRED.wire())
+                    .errorCode(RunErrorCode.INTERRUPTED_EXPIRED.wire())
+                    .endedAt(now)
+                    .build());
+            return true;
+        });
+    }
+
+    /** 陈旧 queued 重发（W3）：queued_at 早于 staleSeconds 时新 dispatch_seq 入队。 */
+    public boolean resendStaleQueued(String runId, int staleSeconds) {
+        return store.inTransaction(tx -> {
+            RunRecord run = tx.lockRun(runId);
+            if (run == null || run.status() != RunStatus.QUEUED) {
+                return false;
+            }
+            Instant now = tx.now();
+            Instant at = run.queuedAt() != null ? run.queuedAt() : run.createdAt();
+            if (at == null || !at.isBefore(now.minusSeconds(Math.max(1, staleSeconds)))) {
+                return false;
+            }
+            RunDispatch.enqueue(tx, runId, 0L);
+            return true;
+        });
+    }
+
     // ── steer ───────────────────────────────────────────────────────
 
     /** steer（默认 kind=user）：仅 running 接受，未消费队列上限 16。 */

@@ -259,6 +259,24 @@ public class SystemRoutes {
         body.put("locks", Metrics.locks().snapshot());
         body.put("redis", Map.of("enabled", runtime.redis() != null));
         body.put("task_queue", Map.of("enabled", taskQueue != null));
+        var runStore = runtime.runStore();
+        if (runStore != null) {
+            Map<String, Object> run = new LinkedHashMap<>();
+            try {
+                var stats = runStore.engineStats();
+                run.put("active_runs", stats.activeByStatus());
+                run.put("oldest_queued_age", stats.oldestQueuedAgeSeconds());
+                run.put("inflight_runs", stats.inflightRuns());
+                var outboxStats = runStore.outboxStats();
+                run.put("outbox_pending", outboxStats.pending());
+                run.put("outbox_dead", outboxStats.dead());
+                run.put("last_maintenance_at",
+                        io.github.paopaonb666.agentbase.core.run.RunHealth.lastMaintenanceAt());
+            } catch (Exception exc) {
+                run.put("error", exc.getClass().getSimpleName() + ": " + exc.getMessage());
+            }
+            body.put("run", run);
+        }
         return body;
     }
 
@@ -350,6 +368,8 @@ public class SystemRoutes {
         if (scheduler != null) {
             components.put("scheduler", scheduler.health());
         }
+        // Run 引擎组件（W3 v3 §6.3）：仅引擎启动后出现（inline 无引擎线程则缺席）。
+        components.putAll(io.github.paopaonb666.agentbase.core.run.RunHealth.healthComponents());
         // 池水位（#81）：有界池家族的运行计数——工具池（在飞/排队/泄漏累计）、
         // Background 队列。观测数值段，不参与 ok/degraded 判定（与 snapshot
         // debt 同哲学：数值是排障线索，不是健康语义）。
@@ -405,7 +425,8 @@ public class SystemRoutes {
                 + Metrics.redis().render()
                 + Metrics.cache().render()
                 + Metrics.locks().render()
-                + io.github.paopaonb666.agentbase.core.storage.MySqlPools.renderMetrics();
+                + io.github.paopaonb666.agentbase.core.storage.MySqlPools.renderMetrics()
+                + io.github.paopaonb666.agentbase.core.run.RunHealth.renderMetrics();
         if (runtime != null && runtime.logQueue() != null) {
             runtime.logQueue().refreshDepth();
             body += runtime.logQueue().renderMetrics(false);

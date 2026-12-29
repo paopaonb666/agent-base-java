@@ -25,6 +25,13 @@
 - `ToolPool` 在工具执行前经 `LeaseGuard` 校验租约并透传 `RunLeaseLostException`（不归一为错误文本）；`RunStore`/`RunTx`/`MemoryRunStore`/`MysqlRunStore` 新增 `heartbeat`、`isLeaseHeld`、`insertUsageRecords`、`listUsageByRun`、`listUsageByUser`。
 - `Settings.RunSettings` 新增 `RUN_HEARTBEAT_SECONDS=15`（校验 ≥1），同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 199 → 200）。
 - 新增 W2 测试：`RunCursorTest` / `RunEventCollectorTest` / `HeartbeatLoopTest` / `LeaseGuardTest` / `RunExecutorTest` / `RunFinalizerTest` / `CursorBypassTest`，以及真 MySQL 8 集成测试 `MysqlRunExecutorIntegrationTest`（T0 多轮与审批恢复游标落库、T1/T15 接管与僵尸 worker fencing、T18 finish 原子计量与 Finalizer 跨实例幂等、T19 心跳抖动与 0 行易主分类）。
+- W3 队列、投递与维护（0.6.0 主干一期）：新增 `RunOutboxRelay`（两阶段 pending→inflight→published；发布失败 attempts+1 按 `available_at` 退避、20 次置 dead；inflight 120s 自愈回 pending；网络发布不持行锁）、`RunMaintenance`（reaper 限流批 `RUN_REAPER_BATCH`：过期租约 → interrupted，`RUN_AUTO_TAKEOVER` 决定重排 queued + 新 `dispatch_seq` 或保留待人 resume，attempt 耗尽 failed/max_attempts；陈旧 queued 按 `queued_at` 重发；interrupted TTL → failed/interrupted_expired；保留期 30/30 清理终态 run + run_events/run_steers，遵守 `RETENTION_ENABLED`/`DRY_RUN`；Finalizer 补跑）、`RunRelayRunner`、`RunHealth`（`run_worker`/`run_outbox`/`run_lease` 健康与 metrics）。
+- 新增 `extensions.runqueue`：`RunQueuePublisher`（独立交换机 `agent-base.runs` + 队列 `RUN_QUEUE_NAME`，持久化消息 + publisher confirm 5s，`message_id=event_id`）、`RunQueueConsumer`（自有 AMQP channel、`basicQos=RUN_WORKER_CONCURRENCY`、手动 ack；不写 `task_idempotency`、不设 TTL 重试队列/DLQ 丢弃）。
+- 新增 `entrypoints.worker`：`RunWorker`（claim 0 行直接 ack 忽略；drain 先等在途，超时逐条优雅让出 `attempt-1` + 新 `dispatch_seq` 入队并协作中断本地线程）、`RunWorkerRuntime`（consumer + relay + maintenance 三合一生命周期）、`RunWorkerMain`（独立 `agent-base-run-worker` 主类，SIGTERM shutdown hook drain，`RUN_DRAIN_TIMEOUT_SECONDS=25`）。
+- `RunService` 新增 `yieldRun`（drain 优雅让出）、`reapExpiredLease`、`expireInterrupted`、`resendStaleQueued`；`RunStore`/`MemoryRunStore`/`MysqlRunStore` 新增 outbox 两阶段领取/结算/统计、过期租约/陈旧 queued/interrupted 候选、保留期清理、Finalizer 补跑候选与运行态观测；`RunCommitter` 提交前校验线程删除墓碑。
+- `RunSettings` 新增 W3 配置：`RUN_EXECUTION_MODE=inline`、`RUN_AUTO_TAKEOVER=true`、`RUN_QUEUE_URL=`（queue 模式必填 fail-fast）、`RUN_QUEUE_NAME=agent-base.runs.execute`、`RUN_REAPER_INTERVAL_SECONDS=15`、`RUN_WORKER_CONCURRENCY=2`、`RUN_WORKER_MAINTENANCE_ENABLED=true`、`RUN_WORKER_RELAY_ENABLED=true`、`RUN_OUTBOX_RELAY_ENABLED=true`、`RUN_DRAIN_TIMEOUT_SECONDS=25`、`RUN_QUEUE_STALE_SECONDS=60`、`RUN_REAPER_BATCH=50`、`RUN_RETENTION_DAYS=30`、`RUN_EVENTS_RETENTION_DAYS=30`、`RUN_INTERRUPTED_TTL_SECONDS=86400`，同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 200 → 215）。
+- `ServerConfiguration` 在 queue 模式且 `RUN_OUTBOX_RELAY_ENABLED=true` 时启动 app 侧兜底 outbox relay；`docker-compose.yml` 新增 `run-worker` 服务（profile `run-worker`，`stop_grace_period: 45s`）并为 app 增加 `stop_grace_period: 20s`；`/health` 增 `run_worker`/`run_outbox`/`run_lease` 组件，`/metrics` 增 outbox/lease/relay/maintenance/consumer/drain 指标，`/v1/ops/status` 增 `run` 观测段。
+- 新增 W3 测试：`RunOutboxRelayTest` / `RunMaintenanceTest` / `RunWorkerTest` / `RunQueueConsumerTest` / `RunQueuePublisherTest` / `RunHealthTest` 与 `SettingsRunTest` W3 用例，以及真 MySQL 8 集成测试 `MysqlRunQueueIntegrationTest`（T2/T17/T20/T21 与 reaper/保留期/Finalizer 补跑）。
 
 ### Changed
 
@@ -39,6 +46,7 @@
 - 0.6.0 主干一期 W0 基线实测：`mvn -B verify` 1336 tests（1090 + 246）、0 skipped、JaCoCo 行覆盖 0.8354 / 0.8222；44 端点 / 194 env 键 / 8 SSE 事件 / 迁移 0011–0012（详见 `docs/plans/2026-12-29-mainline-phase1/baseline.md`）。
 - W1 后实测：`mvn -B verify` 1393 tests（1146 + 247）、0 skipped、JaCoCo 行覆盖 0.8470 / 0.8227；199 env 键 / 迁移 0011–0014；真 MySQL 8 集成测试 15 用例通过（详见 `baseline.md` 的「W1 后」节）。
 - W2 后实测：`mvn -B verify` 1423 tests（1176 + 247）、0 skipped、JaCoCo 行覆盖 0.8447 / 0.8227（`core.run` 0.8842 / 0.7350）；200 env 键；真 MySQL 8 集成测试 19 用例通过（详见 `baseline.md` 的「W2 后」节）。
+- W3 后实测：`mvn -B verify` 1447 tests（1200 + 247）、0 skipped、JaCoCo 行覆盖 0.8338 / 0.8227（`core.run` 0.8477 / 0.6934）；215 env 键；真 MySQL 8 集成测试 23 用例通过（详见 `baseline.md` 的「W3 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29
