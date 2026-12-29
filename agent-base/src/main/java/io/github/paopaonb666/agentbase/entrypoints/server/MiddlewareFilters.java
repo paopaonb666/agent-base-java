@@ -266,7 +266,7 @@ public final class MiddlewareFilters {
                 String detail = claim.existing().startsWith("done:")
                         ? "该 Idempotency-Key 已完成，请勿重复提交"
                         : "该 Idempotency-Key 的请求正在处理中";
-                writeJson(resp, 409, Map.of("detail", detail, "code", ErrorCode.THREAD_BUSY.wire()));
+                writeJson(resp, 409, Map.of("detail", detail, "code", ErrorCode.IDEMPOTENCY_CONFLICT.wire()));
                 return;
             }
             try {
