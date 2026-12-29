@@ -54,6 +54,8 @@ public final class AgentRuntime {
     private final UploadedFileStore fileStore;
     private final AgentModule.MemoryServicePort memory;
     private final CoreStore threadIndex;
+    /** Run 存储内核（W1）：memory/mysql 随 checkpointer 后端装配；未知后端为 null。 */
+    private final io.github.paopaonb666.agentbase.core.run.RunStore runStore;
     private final AgentModule.PlanStorePort planStore;
     /**
      * 会话历史压缩任务（#328）：null = 未装配（开关关/记忆端口缺席，全链路
@@ -142,6 +144,20 @@ public final class AgentRuntime {
                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
                  io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue,
                  io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue) {
+        this(settings, llm, modules, tools, checkpointer, toolRecorder, fileStore, memory,
+                threadIndex, planStore, mcpAssembly, compaction, redis, logQueue, taskQueue, null);
+    }
+
+    AgentRuntime(Settings settings, ModelRuntime llm, Map<String, AgentModule> modules,
+                 ToolPool tools, Checkpointer checkpointer, ToolCallRecorder toolRecorder,
+                 UploadedFileStore fileStore, AgentModule.MemoryServicePort memory,
+                 CoreStore threadIndex, AgentModule.PlanStorePort planStore,
+                 io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly,
+                 CompactionService compaction,
+                 io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
+                 io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue,
+                 io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue,
+                 io.github.paopaonb666.agentbase.core.run.RunStore runStore) {
         this.settings = settings;
         this.llm = llm;
         this.modules = modules;
@@ -151,6 +167,7 @@ public final class AgentRuntime {
         this.fileStore = fileStore;
         this.memory = memory;
         this.threadIndex = threadIndex;
+        this.runStore = runStore;
         this.planStore = planStore;
         this.mcpAssembly = mcpAssembly;
         this.compaction = compaction;
@@ -181,6 +198,9 @@ public final class AgentRuntime {
     public AgentModule.MemoryServicePort memory() { return memory; }
 
     public CoreStore threadIndex() { return threadIndex; }
+
+    /** Run 存储内核（W1）；未知 checkpointer 后端/未装配时为 null。 */
+    public io.github.paopaonb666.agentbase.core.run.RunStore runStore() { return runStore; }
 
     public AgentModule.PlanStorePort planStore() { return planStore; }
 
@@ -555,10 +575,17 @@ public final class AgentRuntime {
                 resolved.taskQueue.enabled
                         ? new io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue(resolved.taskQueue)
                         : null;
+        io.github.paopaonb666.agentbase.core.run.RunStore runStore;
+        try {
+            runStore = io.github.paopaonb666.agentbase.core.run.RunStores.build(resolved);
+        } catch (RuntimeException e) {
+            LOG.warn("run store: 装配失败（Run 存储内核降级为不可用）: {}", e.getMessage());
+            runStore = null;
+        }
         return new AgentRuntime(resolved, llm, modules, pool, checkpointer, recorder,
                 fileStore, memoryService, coreStore,
                 coreStore == null ? null : new io.github.paopaonb666.agentbase.core.storage.PlanStoreAdapter(coreStore),
-                mcp, compaction, redis, logQueue, taskQueue);
+                mcp, compaction, redis, logQueue, taskQueue, runStore);
     }
 
     private static java.util.List<AgentTool> moduleTools(Map<String, AgentModule> modules) {

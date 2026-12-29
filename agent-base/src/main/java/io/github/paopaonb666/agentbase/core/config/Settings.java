@@ -155,6 +155,7 @@ public final class Settings {
     public final RateLimitSettings rateLimit = new RateLimitSettings();
     public final IdempotencySettings idempotency = new IdempotencySettings();
     public final TaskQueueSettings taskQueue = new TaskQueueSettings();
+    public final RunSettings run = new RunSettings();
     public final MysqlPoolSettings mysqlPool = new MysqlPoolSettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
@@ -783,6 +784,25 @@ public final class Settings {
     }
 
     /**
+     * Run 存储/执行内核配置节：env 前缀 {@code RUN_}（0.6.0 主干改造 W1 起）。
+     *
+     * <p>W1 只登记存储内核实际消费的键（claim 次数、租约时长、THREAD_BUSY
+     * 重试与用户配额）；W2/W3/W5 的其余 {@code RUN_*} 键随对应阶段追加。
+     */
+    public static final class RunSettings {
+        /** 单 run 最大 claim 次数（claim 时 attempt+1，超过不再认领）。 */
+        public int maxAttempts = 3;
+        /** 租约时长（秒）：claim 时 lease_expires_at = NOW(6) + 本值。 */
+        public int leaseSeconds = 60;
+        /** THREAD_BUSY 重试上限（不占 attempt；达到后 failed/thread_busy）。 */
+        public int busyMaxRetries = 10;
+        /** THREAD_BUSY 重排的 outbox available_at 延迟（秒）。 */
+        public int busyRetrySeconds = 3;
+        /** 每用户 occupying run 上限（0 = 不限）；超限 429 rate_limited。 */
+        public int maxActivePerUser = 3;
+    }
+
+    /**
      * MySQL 连接池配置节：env 前缀 {@code MYSQL_POOL_}（WP2 统一池工厂）。
      *
      * <p>各组件（core store / toollog / memory / filestore）默认沿用既有池大小
@@ -1046,7 +1066,7 @@ public final class Settings {
             "llm", "llm_fast", "mcp", "checkpointer", "redis", "toolkit", "search",
             "doc_parse", "scheduler", "memory", "planner", "miner", "task_routing",
             "observability", "retention", "log_queue", "rate_limit", "idempotency",
-            "task_queue", "mysql_pool");
+            "task_queue", "run", "mysql_pool");
 
     static Map<String, Map<String, String>> liftLegacyFlatFields(Map<String, String> data) {
         // 有序：前缀匹配按声明顺序（llm_fast_ 先于 llm_）。
@@ -1076,6 +1096,7 @@ public final class Settings {
                 Map.entry("rate_limit_", "rate_limit"),
                 Map.entry("idempotency_", "idempotency"),
                 Map.entry("task_queue_", "task_queue"),
+                Map.entry("run_", "run"),
                 Map.entry("mysql_pool_", "mysql_pool"),
                 Map.entry("log_json", "observability"),
                 Map.entry("health_probe_model", "observability"),
@@ -1230,6 +1251,7 @@ public final class Settings {
                 case "rate_limit" -> applyRateLimit(s, vals);
                 case "idempotency" -> applyIdempotency(s, vals);
                 case "task_queue" -> applyTaskQueue(s, vals);
+                case "run" -> applyRun(s, vals);
                 case "mysql_pool" -> applyMysqlPool(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
@@ -2117,6 +2139,35 @@ public final class Settings {
             int value = requireInt("audit_days", v.get("audit_days"));
             if (value < 1) throw new SettingsError("RETENTION_AUDIT_DAYS must be >= 1, got %d".formatted(value));
             t.auditDays = value;
+        }
+    }
+
+    private static void applyRun(Settings s, Map<String, String> v) {
+        RunSettings t = s.run;
+        if (v.containsKey("max_attempts")) {
+            int value = requireInt("max_attempts", v.get("max_attempts"));
+            if (value < 1) throw new SettingsError("RUN_MAX_ATTEMPTS must be >= 1, got %d".formatted(value));
+            t.maxAttempts = value;
+        }
+        if (v.containsKey("lease_seconds")) {
+            int value = requireInt("lease_seconds", v.get("lease_seconds"));
+            if (value < 1) throw new SettingsError("RUN_LEASE_SECONDS must be >= 1, got %d".formatted(value));
+            t.leaseSeconds = value;
+        }
+        if (v.containsKey("busy_max_retries")) {
+            int value = requireInt("busy_max_retries", v.get("busy_max_retries"));
+            if (value < 0) throw new SettingsError("RUN_BUSY_MAX_RETRIES must be >= 0, got %d".formatted(value));
+            t.busyMaxRetries = value;
+        }
+        if (v.containsKey("busy_retry_seconds")) {
+            int value = requireInt("busy_retry_seconds", v.get("busy_retry_seconds"));
+            if (value < 0) throw new SettingsError("RUN_BUSY_RETRY_SECONDS must be >= 0, got %d".formatted(value));
+            t.busyRetrySeconds = value;
+        }
+        if (v.containsKey("max_active_per_user")) {
+            int value = requireInt("max_active_per_user", v.get("max_active_per_user"));
+            if (value < 0) throw new SettingsError("RUN_MAX_ACTIVE_PER_USER must be >= 0 (0 = unlimited), got %d".formatted(value));
+            t.maxActivePerUser = value;
         }
     }
 

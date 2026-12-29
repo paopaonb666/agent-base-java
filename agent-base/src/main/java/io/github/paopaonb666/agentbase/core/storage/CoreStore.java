@@ -165,9 +165,18 @@ public interface CoreStore extends AutoCloseable {
     record TaskIdempotency(String taskId, String status, String resultRef,
                            double createdAt, double updatedAt) {}
 
-    /** 写入一条待发布 outbox 事件（status=pending）。 */
+    /**
+     * 写入一条待发布 outbox 事件（status=pending）；**INSERT IGNORE 语义**：
+     * 重复 event_id 静默忽略、不抛 1062（0.6.0 W1 统一语义，原 0.5.0 为
+     * 普通 INSERT）。
+     */
     default void insertOutboxEvent(OutboxEvent event) {
         throw new UnsupportedOperationException("outbox not supported");
+    }
+
+    /** 写入一条待发布 outbox 事件（INSERT IGNORE；重复 event_id 不抛错）。 */
+    default void insertOutboxEventIgnore(OutboxEvent event) {
+        insertOutboxEvent(event);
     }
 
     /** 列出待发布 outbox 事件（按创建时间升序，最多 limit 条）。 */

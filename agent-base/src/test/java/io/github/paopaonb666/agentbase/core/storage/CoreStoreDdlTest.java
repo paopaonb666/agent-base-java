@@ -43,12 +43,53 @@ class CoreStoreDdlTest {
         assertTrue(CoreStoreDdl.MYSQL_DDLS.contains(CoreStoreDdl.MYSQL_TASK_IDEMPOTENCY));
         assertTrue(CoreStoreDdl.MYSQL_OUTBOX_EVENTS.contains("`event_id` VARCHAR(32)"));
         assertTrue(CoreStoreDdl.MYSQL_TASK_IDEMPOTENCY.contains("`task_id` VARCHAR(128)"));
-        assertEquals(2, CoreStoreDdl.MYSQL_MIGRATIONS.size());
+        assertEquals(4, CoreStoreDdl.MYSQL_MIGRATIONS.size());
         assertEquals("0011_drop_cost_usage", CoreStoreDdl.MYSQL_MIGRATIONS.get(0).id());
         assertTrue(CoreStoreDdl.MYSQL_MIGRATIONS.get(0).statements().get(0)
                 .contains("DROP TABLE IF EXISTS `cost_usage`"));
         assertEquals("0012_middleware_tables", CoreStoreDdl.MYSQL_MIGRATIONS.get(1).id());
         assertEquals(2, CoreStoreDdl.MYSQL_MIGRATIONS.get(1).statements().size());
+        assertEquals("0013_run_engine", CoreStoreDdl.MYSQL_MIGRATIONS.get(2).id());
+        assertEquals("0014_usage_ledger", CoreStoreDdl.MYSQL_MIGRATIONS.get(3).id());
+    }
+
+    @Test
+    void runEngineMigrationsUseConditionalDdlAndCarryAllV3Columns() {
+        SchemaMigrations.Migration runEngine = CoreStoreDdl.MYSQL_MIGRATIONS.get(2);
+        SchemaMigrations.Migration usage = CoreStoreDdl.MYSQL_MIGRATIONS.get(3);
+        long runSqlSteps = runEngine.steps().stream()
+                .filter(SchemaMigrations.SqlStep.class::isInstance).count();
+        assertEquals(5, runSqlSteps);
+        assertTrue(runEngine.steps().stream().anyMatch(step -> step instanceof SchemaMigrations.EnsureColumn c
+                && c.table().equals("outbox_events") && c.column().equals("available_at")));
+        assertTrue(runEngine.steps().stream().anyMatch(step -> step instanceof SchemaMigrations.EnsureColumn c
+                && c.table().equals("outbox_events") && c.column().equals("claimed_by")));
+        assertTrue(runEngine.steps().stream().anyMatch(step -> step instanceof SchemaMigrations.EnsureColumn c
+                && c.table().equals("outbox_events") && c.column().equals("claimed_at")));
+        assertTrue(runEngine.steps().stream().anyMatch(step -> step instanceof SchemaMigrations.EnsureIndex i
+                && i.table().equals("outbox_events") && i.index().equals("idx_outbox_available")));
+        assertTrue(usage.steps().stream().anyMatch(step -> step instanceof SchemaMigrations.EnsureColumn c
+                && c.table().equals("usage_records") && c.column().equals("attempt")));
+        for (SchemaMigrations.Migration migration : java.util.List.of(runEngine, usage)) {
+            for (SchemaMigrations.Step step : migration.steps()) {
+                String ddl = switch (step) {
+                    case SchemaMigrations.SqlStep s -> s.sql();
+                    case SchemaMigrations.EnsureColumn c -> c.ddl();
+                    case SchemaMigrations.EnsureIndex i -> i.ddl();
+                };
+                assertFalse(ddl.toUpperCase().contains("ADD COLUMN IF NOT EXISTS"), ddl);
+                assertFalse(ddl.toUpperCase().contains("CREATE INDEX IF NOT EXISTS"), ddl);
+            }
+        }
+        for (String column : java.util.List.of("dispatch_seq", "busy_retries", "queued_at",
+                "events_pruned_before_seq", "finalizer_claim_token", "finalizer_claimed_at")) {
+            assertTrue(CoreStoreDdl.MYSQL_RUNS.contains("`" + column + "`"), column);
+        }
+        for (String index : java.util.List.of("uk_runs_resume_of", "idx_runs_status_queued",
+                "idx_runs_user_status", "idx_runs_user_created")) {
+            assertTrue(CoreStoreDdl.MYSQL_RUNS.contains(index), index);
+        }
+        assertTrue(CoreStoreDdl.MYSQL_USAGE_RECORDS.contains("`attempt` INT NOT NULL DEFAULT 0"));
     }
 
     @Test
