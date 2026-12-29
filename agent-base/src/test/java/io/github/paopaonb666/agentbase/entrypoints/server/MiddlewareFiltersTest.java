@@ -218,6 +218,7 @@ class MiddlewareFiltersTest {
         filter.doFilter(duplicate, dupResp, chain);
         assertEquals(409, dupResp.getStatus());
         assertTrue(dupResp.getContentAsString().contains("已完成"));
+        assertTrue(dupResp.getContentAsString().contains("idempotency_conflict"));
         assertEquals(1, passed.get());
 
         MockHttpServletRequest bob = req("POST", "/v1/agents/chat/invoke");

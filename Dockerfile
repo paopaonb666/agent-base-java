@@ -40,10 +40,10 @@ RUN groupadd --gid 10001 app \
 WORKDIR /app
 
 # 两个 exec jar 都带上：完整部署形态（基座+记忆包）是服务入口；基座
-# exec jar 仅服务 CLI 用法（java -jar agent-base-0.3.0-exec.jar --message …），
+# exec jar 仅服务 CLI 用法（java -jar agent-base-0.5.0-exec.jar --message …），
 # 服务运行本身不需要它。
-COPY --from=builder /build/agent-base/target/agent-base-0.3.0-exec.jar /app/agent-base-0.3.0-exec.jar
-COPY --from=builder /build/agent-base-memory/target/agent-base-memory-0.3.0-exec.jar /app/agent-base-memory-0.3.0-exec.jar
+COPY --from=builder /build/agent-base/target/agent-base-0.5.0-exec.jar /app/agent-base-0.5.0-exec.jar
+COPY --from=builder /build/agent-base-memory/target/agent-base-memory-0.5.0-exec.jar /app/agent-base-memory-0.5.0-exec.jar
 
 # Writable location for uploads / runtime data.
 RUN mkdir -p /app/data && chown -R app:app /app
@@ -57,4 +57,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:8000/health"]
 
-ENTRYPOINT ["java", "-jar", "/app/agent-base-memory-0.3.0-exec.jar"]
+ENTRYPOINT ["java", "-jar", "/app/agent-base-memory-0.5.0-exec.jar"]

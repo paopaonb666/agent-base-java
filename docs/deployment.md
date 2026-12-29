@@ -9,12 +9,12 @@ Python 版共用同一个 MySQL 库（对话状态快照表 `ab_thread_states` �
 
 | 形态 | 入口 | 说明 |
 | --- | --- | --- |
-| CLI | `java -jar agent-base/target/agent-base-0.3.0-exec.jar --message "你好"` | 单轮 / 交互式 / 恢复会话（`--module`、`--thread-id`、`--version`） |
-| SSE 服务 | `java -jar agent-base-memory/target/agent-base-memory-0.3.0-exec.jar --server` | 默认 8000 端口；完整部署形态（基座 + 记忆包） |
+| CLI | `java -jar agent-base/target/agent-base-0.5.0-exec.jar --message "你好"` | 单轮 / 交互式 / 恢复会话（`--module`、`--thread-id`、`--version`） |
+| SSE 服务 | `java -jar agent-base-memory/target/agent-base-memory-0.5.0-exec.jar --server` | 默认 8000 端口；完整部署形态（基座 + 记忆包） |
 | 容器 | `docker build -t agent-base-java .` | 多阶段构建，非 root（uid/gid 10001），HEALTHCHECK `/health` |
 | Compose | `docker compose up --build` | MySQL 8.0 + Redis 7.4 + RabbitMQ（`logqueue`，可选）+ app（读取 `.env`）；`--profile worker` 起独立任务 worker |
 
-> 只装基座（`agent-base-0.3.0-exec.jar`）时 `/v1/memory` 返回 404，对应
+> 只装基座（`agent-base-0.5.0-exec.jar`）时 `/v1/memory` 返回 404，对应
 > Python「只装基座」语义；日常部署使用 `agent-base-memory` 的 exec jar。
 
 ## 2. 前置依赖
@@ -179,7 +179,7 @@ cp .env.example .env
 
    ```bash
    java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.logconsumer.LogConsumerMain \
-     -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
+     -cp agent-base-memory/target/agent-base-memory-0.5.0-exec.jar \
      org.springframework.boot.loader.launch.PropertiesLauncher
    ```
 
@@ -299,7 +299,7 @@ gunzip -c backups/mysql/agent_base-YYYYMMDD-HHMMSS.sql.gz | \
 
 ```bash
 java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain \
-  -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
+  -cp agent-base-memory/target/agent-base-memory-0.5.0-exec.jar \
   org.springframework.boot.loader.launch.PropertiesLauncher --once 10
 ```
 
@@ -422,7 +422,7 @@ python scripts/mock_llm.py 9999
 CHECKPOINTER_BACKEND=memory REDIS_ENABLED=false MEMORY_ENABLED=false \
 LLM_PROVIDER=openai-compatible LLM_API_KEY=test \
 LLM_BASE_URL=http://127.0.0.1:9999/v1 LLM_MODEL=mock \
-java -jar agent-base-memory/target/agent-base-memory-0.3.0-exec.jar --server
+java -jar agent-base-memory/target/agent-base-memory-0.5.0-exec.jar --server
 
 # 3) 另开终端跑消息树端到端验收
 python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8000

@@ -60,8 +60,8 @@ mvn -s mvn-settings.xml install   # 构建 fat jar（-exec 分类器）并刷新
 
 产物（`classifier=exec` 是 Spring Boot fat jar；普通 jar 保留给 reactor 解析）：
 
-- `agent-base/target/agent-base-0.3.0-exec.jar` —— 基座（不含记忆包；装它时 `/v1/memory` 是 404，对应 Python「只装基座」语义）
-- `agent-base-memory/target/agent-base-memory-0.3.0-exec.jar` —— **基座 + 记忆包的完整部署形态**（对应 Python 镜像内置记忆包的形态，日常用这个）
+- `agent-base/target/agent-base-0.5.0-exec.jar` —— 基座（不含记忆包；装它时 `/v1/memory` 是 404，对应 Python「只装基座」语义）
+- `agent-base-memory/target/agent-base-memory-0.5.0-exec.jar` —— **基座 + 记忆包的完整部署形态**（对应 Python 镜像内置记忆包的形态，日常用这个）
 
 容器部署：`Dockerfile` 多阶段构建同一产物（非 root、HEALTHCHECK `/health`，
 入口为完整形态 jar）。可单独 `docker build -t agent-base-java .`，或用
@@ -75,22 +75,22 @@ mvn -s mvn-settings.xml install   # 构建 fat jar（-exec 分类器）并刷新
 
 ```bash
 # CLI（单轮 / 交互式 / 恢复会话）
-java -jar agent-base/target/agent-base-0.3.0-exec.jar --message "你好"
-java -jar agent-base/target/agent-base-0.3.0-exec.jar --module chat
-java -jar agent-base/target/agent-base-0.3.0-exec.jar --module chat --thread-id <id>
-java -jar agent-base/target/agent-base-0.3.0-exec.jar --version
+java -jar agent-base/target/agent-base-0.5.0-exec.jar --message "你好"
+java -jar agent-base/target/agent-base-0.5.0-exec.jar --module chat
+java -jar agent-base/target/agent-base-0.5.0-exec.jar --module chat --thread-id <id>
+java -jar agent-base/target/agent-base-0.5.0-exec.jar --version
 
 # SSE 服务（默认 8000 端口，与 Python 版相同的端点表）
-java -jar agent-base-memory/target/agent-base-memory-0.3.0-exec.jar --server
+java -jar agent-base-memory/target/agent-base-memory-0.5.0-exec.jar --server
 
 # 日志外送消费程序（ADR-015，可选；需先设 LOG_QUEUE_ENABLED=true 并起 RabbitMQ）
 java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.logconsumer.LogConsumerMain \
-  -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
+  -cp agent-base-memory/target/agent-base-memory-0.5.0-exec.jar \
   org.springframework.boot.loader.launch.PropertiesLauncher --out ./logs
 
 # 独立任务 worker（ADR-017，可选；TASK_QUEUE_ENABLED=true 时使用）
 java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain \
-  -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
+  -cp agent-base-memory/target/agent-base-memory-0.5.0-exec.jar \
   org.springframework.boot.loader.launch.PropertiesLauncher --once 10
 ```
 

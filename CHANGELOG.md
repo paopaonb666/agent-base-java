@@ -3,11 +3,11 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.5.0] - 2026-12-29
 
 独立仓库基线：由 `agent-base` 的 `feat/java-rewrite` 分支拆分而来（保留 240 个
 Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-memory`
-（记忆子系统，对应 Python 独立包），特性面与 Python 0.3.0 对齐，HTTP wire
+（记忆子系统，对应 Python 独立包），特性面与 Python 0.5.0 对齐，HTTP wire
 契约逐字节兼容（业务表 DDL 一致，可与 Python 版共用同一 MySQL 库；对话状态
 快照表两侧各自管理）。权威清单：`README.md`（模块/配置/边界）与
 `docs/java-differences.md`（有意差异、Java 扩展、逐条锚点）。
@@ -204,6 +204,37 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
   登记）；SSE 镜像异步有序已在 W2.1 落地；`purge_thread_data` 抽取已在 W2.4
   落地；tests/CI 的 Python 专属项登记 N/A。
 
+
+### Changed（Wave 4：收口与验收）
+
+- **版本统一 0.5.0**：父 POM、`agent-base`、`agent-base-memory`、`Version.VERSION`、
+  `Dockerfile`、`README.md`、`docs/deployment.md` 全部从 0.3.0 升到 0.5.0，
+  与 Python `pyproject.toml` 0.5.0 对齐；`CHANGELOG.md` 归档为 `[0.5.0] - 2026-12-29`。
+- **文档收口**：`docs/java-differences.md` 登记 W3.1（中间件 WP0–WP4 + D1/D4
+  差异与已知限制）与 W4.1（验收结果）；`docs/deployment.md` 补齐 §4b–§4h；
+  `docs/adr/017-rabbitmq-task-queue.md` 记录 RabbitMQ 客户端选型与 D1=A 决策；
+  `README.md` 增加「中间件与运维（Wave 3）」与独立 worker 运行示例。
+- **错误码修正**：幂等重复键 409 从 `thread_busy` 改为专用
+  `idempotency_conflict`（`ErrorCode` 新增枚举值，Java 侧扩展；`MiddlewareFiltersTest`
+  补断言）。
+- **端到端验收**：
+  - 消息树 `scripts/e2e_tree_check.py` 主流程 16 项全 PASS（memory 后端 +
+    mock LLM）；MySQL 后端（本机 MySQL 5.7.44 临时库）主流程 16 项 + 重启
+    持久化阶段 6 项全 PASS（树/指针/元数据/历史跨重启存活与续聊）。
+  - 中间件冒烟（本地 Redis 7.x）：限流 429 + `Retry-After: 60`、幂等重复键
+    409（`idempotency_conflict`）、不同键 200；`/v1/ops/status` 返回队列/
+    outbox/缓存/锁快照；`/metrics` 含 `redis_commands_total` 等指标。
+  - MySQL 5.7.44 上 Java 侧 `CREATE TABLE IF NOT EXISTS` 自举成功，`/health`
+    `mysql=ok`；`outbox_events`/`task_idempotency` DDL 与 Python alembic 0012
+    逐列对齐。Python alembic 双链要求 MySQL ≥ 8.0.19（本机 5.7 的 JSON 默认值
+    语法不兼容），故「Python alembic 先建表 → Java 复用」未在本机 5.7 上执行，
+    登记为环境限制。
+- **未做活体验证**：本机 Docker daemon 未运行，RabbitMQ 任务队列/日志外送
+  未做真实 broker 集成；`TaskWorkerMain --once` 实际消费与拓扑声明未做活体
+  验证（单测用 Mockito/Fake 替身覆盖）。`java-dependency-check` 在未配置
+  `NVD_API_KEY` 时跳过（CI 绿但真实依赖审计门未执行）。
+- **清理**：临时 MySQL 验收库已删除；验收服务与 mock LLM 已停止；`~/.capy/work`
+  临时文件清理。
 
 ### Added（Wave 3：中间件 WP0–WP4 + D1/D4）
 

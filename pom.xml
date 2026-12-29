@@ -15,7 +15,7 @@
 
   <groupId>io.github.paopaonb666</groupId>
   <artifactId>agent-base-java</artifactId>
-  <version>0.3.0</version>
+  <version>0.5.0</version>
   <packaging>pom</packaging>
   <name>agent-base-java</name>
   <description>agent-base 的 Java 重构：LangGraph 语义迷你运行时 + 模块注册表 + 配置契约 + 服务入口</description>

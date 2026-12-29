@@ -13,6 +13,7 @@ import com.fasterxml.jackson.annotation.JsonValue;
  *   <li>rate_limited —— per-user 令牌桶 429（#78）</li>
  *   <li>run_gate_saturated —— 全局 run 并发闸门 429（#79）</li>
  *   <li>thread_busy —— 同 thread 并发 409（#197）</li>
+ *   <li>idempotency_conflict —— Idempotency-Key 重复 409（WP1）</li>
  *   <li>unauthorized —— 鉴权 401；not_found —— 资源缺席/属主掩蔽 404</li>
  *   <li>validation —— 请求校验 422；bad_request —— 语义拒绝 400/413</li>
  *   <li>module_unavailable —— 模块/规划器缺席 503；storage_unavailable ——
@@ -27,6 +28,7 @@ public enum ErrorCode {
     RATE_LIMITED("rate_limited"),
     RUN_GATE_SATURATED("run_gate_saturated"),
     THREAD_BUSY("thread_busy"),
+    IDEMPOTENCY_CONFLICT("idempotency_conflict"),
     UNAUTHORIZED("unauthorized"),
     NOT_FOUND("not_found"),
     VALIDATION("validation"),
