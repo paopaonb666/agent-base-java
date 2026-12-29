@@ -151,6 +151,22 @@ def copy_repo(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=ignore, symlinks=True)
 
 
+TEST_FAILURE_MARKERS = ("<<< FAILURE!", "<<< ERROR!", "There are test failures.")
+
+
+def classify(returncode: int, out: str, test_name: str) -> str:
+    """只有「非 0 退出且输出明确显示目标测试失败」才算预期红。
+
+    仅看退出码会把编译失败、覆盖率门失败等误判为变异生效；因此额外要求
+    输出含 Surefire 测试失败标记且出现目标测试类名。
+    """
+    if returncode == 0:
+        return "GREEN"
+    if test_name in out and any(marker in out for marker in TEST_FAILURE_MARKERS):
+        return "RED"
+    return "ERROR"
+
+
 def run_case(case_id: str, repo_root: Path, mvn: str, tmp_base: Path | None) -> tuple[str, int, str]:
     meta = CASES[case_id]
     work = Path(tempfile.mkdtemp(prefix=f"ab-contract-mut-{case_id}-", dir=str(tmp_base) if tmp_base else None))
@@ -162,6 +178,7 @@ def run_case(case_id: str, repo_root: Path, mvn: str, tmp_base: Path | None) -> 
             mvn,
             "-B",
             "-q",
+            "-Djacoco.skip=true",
             "-pl",
             meta["module"],
             "-am",
@@ -182,7 +199,7 @@ def run_case(case_id: str, repo_root: Path, mvn: str, tmp_base: Path | None) -> 
                 timeout=600,
             )
             out = proc.stdout or ""
-            return ("RED" if proc.returncode != 0 else "GREEN"), proc.returncode, out
+            return classify(proc.returncode, out, meta["test"]), proc.returncode, out
         except subprocess.TimeoutExpired as exc:
             out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
             return "TIMEOUT", 124, out

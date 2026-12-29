@@ -28,7 +28,7 @@ python scripts/contracts/gen_env_catalog.py
 python scripts/contracts/gen_env_catalog.py --check
 
 # 契约测试（纯 Maven，不依赖 Python）
-mvn -B -pl agent-base -am -Dtest='ContractsOpenApiCoverageTest,EventsSchemaTest,EnvContractTest' test
+mvn -B -pl agent-base -am -Dtest='ContractsOpenApiCoverageTest,EventsSchemaTest,EnvContractTest' -Dsurefire.failIfNoSpecifiedTests=false -Djacoco.skip=true test
 
 # 5 连变异验证（逐项必须预期红；纯 Python 3 标准库，需 JDK 21 + Maven）
 python scripts/contracts/contract_mutation_check.py

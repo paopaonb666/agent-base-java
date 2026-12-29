@@ -132,7 +132,7 @@ jobs:
       - name: Env catalog check
         run: python scripts/contracts/gen_env_catalog.py --check
       - name: Contract tests
-        run: mvn -B -pl agent-base -am -Dtest='ContractsOpenApiCoverageTest,EventsSchemaTest,EnvContractTest' -Dsurefire.failIfNoSpecifiedTests=false test
+        run: mvn -B -pl agent-base -am -Dtest='ContractsOpenApiCoverageTest,EventsSchemaTest,EnvContractTest' -Dsurefire.failIfNoSpecifiedTests=false -Djacoco.skip=true test
       - name: Contract mutation check (5 cases must be red)
         run: python scripts/contracts/contract_mutation_check.py
 
