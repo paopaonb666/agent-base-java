@@ -9,12 +9,12 @@ Python 版共用同一个 MySQL 库（对话状态快照表 `ab_thread_states` �
 
 | 形态 | 入口 | 说明 |
 | --- | --- | --- |
-| CLI | `java -jar agent-base/target/agent-base-0.5.0-exec.jar --message "你好"` | 单轮 / 交互式 / 恢复会话（`--module`、`--thread-id`、`--version`） |
-| SSE 服务 | `java -jar agent-base-memory/target/agent-base-memory-0.5.0-exec.jar --server` | 默认 8000 端口；完整部署形态（基座 + 记忆包） |
+| CLI | `java -jar agent-base/target/agent-base-0.6.0-exec.jar --message "你好"` | 单轮 / 交互式 / 恢复会话（`--module`、`--thread-id`、`--version`） |
+| SSE 服务 | `java -jar agent-base-memory/target/agent-base-memory-0.6.0-exec.jar --server` | 默认 8000 端口；完整部署形态（基座 + 记忆包） |
 | 容器 | `docker build -t agent-base-java .` | 多阶段构建，非 root（uid/gid 10001），HEALTHCHECK `/health` |
 | Compose | `docker compose up --build` | MySQL 8.0 + Redis 7.4 + RabbitMQ（`logqueue`，可选）+ app（读取 `.env`）；`--profile worker` 起独立任务 worker |
 
-> 只装基座（`agent-base-0.5.0-exec.jar`）时 `/v1/memory` 返回 404，对应
+> 只装基座（`agent-base-0.6.0-exec.jar`）时 `/v1/memory` 返回 404，对应
 > Python「只装基座」语义；日常部署使用 `agent-base-memory` 的 exec jar。
 
 ## 2. 前置依赖
@@ -179,7 +179,7 @@ cp .env.example .env
 
    ```bash
    java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.logconsumer.LogConsumerMain \
-     -cp agent-base-memory/target/agent-base-memory-0.5.0-exec.jar \
+     -cp agent-base-memory/target/agent-base-memory-0.6.0-exec.jar \
      org.springframework.boot.loader.launch.PropertiesLauncher
    ```
 
@@ -299,7 +299,7 @@ gunzip -c backups/mysql/agent_base-YYYYMMDD-HHMMSS.sql.gz | \
 
 ```bash
 java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain \
-  -cp agent-base-memory/target/agent-base-memory-0.5.0-exec.jar \
+  -cp agent-base-memory/target/agent-base-memory-0.6.0-exec.jar \
   org.springframework.boot.loader.launch.PropertiesLauncher --once 10
 ```
 
@@ -416,17 +416,41 @@ docker compose up --build
 
 ```bash
 # 1) 启动本地 mock LLM（默认端口 9999）
-python scripts/mock_llm.py 9999
+python scripts/e2e/mock_llm.py 9999
 
 # 2) 启动服务（示例：memory 后端 + 关闭 Redis，便于本地快速验证）
 CHECKPOINTER_BACKEND=memory REDIS_ENABLED=false MEMORY_ENABLED=false \
 LLM_PROVIDER=openai-compatible LLM_API_KEY=test \
 LLM_BASE_URL=http://127.0.0.1:9999/v1 LLM_MODEL=mock \
-java -jar agent-base-memory/target/agent-base-memory-0.5.0-exec.jar --server
+java -jar agent-base-memory/target/agent-base-memory-0.6.0-exec.jar --server
 
 # 3) 另开终端跑消息树端到端验收
-python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8000
+python scripts/e2e/tree_check.py --base-url http://127.0.0.1:8000
 ```
 
-`scripts/e2e_tree_check.py` 覆盖：首轮对话 → 分岔 → 重新生成 → 分支切换 →
+`scripts/e2e/tree_check.py` 覆盖：首轮对话 → 分岔 → 重新生成 → 分支切换 →
 重命名/星标 → 软删子树与恢复 → 导出 MD/JSON → 重启后树/指针存活与续聊。
+
+## 9. 0.6.0 主干一期部署补充（Run 引擎 / 计量 / 发布）
+
+- **版本与迁移**：版本单源 `${revision}=0.6.0`；启动时 `SchemaMigrations`
+  以 `GET_LOCK('agent_base_schema_migration',30)` 领跑并应用 0013 `run_engine`、
+  0014 `usage_ledger`、0015 `run_inputs`（条件 DDL，无 `IF NOT EXISTS` 语法
+  依赖）；校验 `core_schema_versions` 到 `0015`。
+- **inline 模式（默认）**：`RUN_EXECUTION_MODE=inline`；`POST /v1/runs`
+  异步进程内执行，承诺落库/取消/暂停恢复/原子计量，不承诺崩溃接管。
+- **queue 模式**：`RUN_EXECUTION_MODE=queue` + `RUN_QUEUE_URL`（必填）；
+  app 与 `agent-base-run-worker` 共用 MySQL/RabbitMQ/Redis；worker 默认
+  25s SIGTERM drain，compose `stop_grace_period: 45s`；`/health` 组件
+  `run_worker`/`run_outbox`/`run_lease`；`RUN_LIVE_STREAM=redis-stream|off`
+  控制逐 token 直播或提交视图降级（详见 ADR-018 与 `docs/releasing.md` §5）。
+- **计量**：`USAGE_*` 控制非 run 来源批刷；`/health` `usage` 组件窗口自愈；
+  `/v1/runs/{id}/usage`、`/v1/usage` 按签名身份隔离；计量只记不拦（ADR-019）。
+- **配置补齐**：`TOOL_*` 韧性/路由/few-shot 与 `LANGSMITH_*` 键由 `Settings`
+  解析（`TOOL_*` 运行时能力 Java 侧未迁移，仅配置面收口）；`SEARCH_DDGS_BACKEND`
+  为 Python 专属显式忽略并 WARN；env 契约 225 键（`gen_env_catalog.py --check`）。
+- **发布与升级顺序**：见 [`docs/releasing.md`](releasing.md)——staging 消费者
+  Gate 通过才允许打 tag；0.6.0 与 0.5.0 禁止同时接流量（先停旧 → 迁移 →
+  起新 → 回滚反向），Central 制品不可撤回。
+- **e2e**：`scripts/e2e/run_e2e.sh` 覆盖消息树、queue 模式 live/off 两档与
+  真 SIGTERM drain（CI `e2e` job 带 MySQL/Redis/RabbitMQ 服务容器）。

@@ -18,7 +18,7 @@
 | W3 | 队列、投递与维护（RunOutboxRelay、RunQueueConsumer/RunWorkerMain、RunMaintenance、SIGTERM drain、health/metrics） | 本单实现 | `core/run/RunOutboxRelay`/`RunMaintenance`、`extensions/runqueue/*`、`entrypoints/worker/RunWorkerMain` |
 | W4 | `/v1/runs*` 协议面与 live 桥（RunsRoutes、RunEventStream、RunLiveBridge、旧路由委托、OpenAPI/SSE 契约） | 本单实现 | `entrypoints/server/RunsRoutes`、`RunEventStream`、`RunLiveBridge`、`RunInlineDispatcher`、`contracts/openapi.yaml` 严格 schema + `OpenApiStrictLintTest` + 6 连变异 |
 | W5 | 计量与配置单源（LlmCallObserver、UsageRecorder、`/v1/usage`、EnvKeyCatalog 单源与逐键 sampleValue 门禁） | 本单实现 | `core/llm/LlmCallObserver`/`UsageRecorder`、`core/config/EnvKeyCatalog`（sampleValue/consumedBySettings）、`EnvKeyCatalogParameterizedTest` |
-| W6 | 版本、发布与文档收口（Central、staging gate、OSV/CycloneDX、PIT、JaCoCo 0.80 + 新类 includes） | 待开单 | `docs/reference-differences.md` 待修清零 |
+| W6 | 版本、发布与文档收口（Central、staging gate、OSV/CycloneDX、PIT、JaCoCo 0.80 + 新类 includes） | 本单实现 | `Version.java`/`VersionInfoIT`、`pom.xml` release/SBOM/PIT、`scripts/release/*`、`scripts/e2e/*`、`docs/releasing.md`、ADR-018/019 |
 
 ## 阶段文档约定
 

@@ -8,6 +8,7 @@ import io.github.paopaonb666.agentbase.core.run.RunClaim;
 import io.github.paopaonb666.agentbase.core.run.RunExecutor;
 import io.github.paopaonb666.agentbase.core.run.RunHealth;
 import io.github.paopaonb666.agentbase.core.run.RunLeaseLostException;
+import io.github.paopaonb666.agentbase.entrypoints.server.RunLiveBridge;
 import io.github.paopaonb666.agentbase.core.run.RunRecord;
 import io.github.paopaonb666.agentbase.core.run.RunService;
 import org.slf4j.Logger;
@@ -94,7 +95,11 @@ public final class RunWorker implements AutoCloseable {
                 throw new IllegalStateException("graph not found: " + claim.run().graphModule());
             }
             GraphState input = inputSource.inputFor(claim.run());
-            executor.execute(claim, graph, input, runtime.settings().agentRecursionLimit, null);
+            RunLiveBridge bridge = new RunLiveBridge(runtime.settings().run, runtime.redis(),
+                    runtime.runStore(), null);
+            io.github.paopaonb666.agentbase.core.graph.EventSink liveTap = bridge.liveTap(runId);
+            executor.execute(claim, graph, input, runtime.settings().agentRecursionLimit, liveTap);
+            tapTerminal(runId, liveTap);
             return true;
         } catch (RunLeaseLostException e) {
             LOG.warn("run-worker: 租约丢失（旧进程/被接管），停止写入 run={}：{}",
@@ -106,6 +111,32 @@ public final class RunWorker implements AutoCloseable {
         } finally {
             active.remove(runId, current);
         }
+    }
+
+    private void tapTerminal(String runId, io.github.paopaonb666.agentbase.core.graph.EventSink liveTap) {
+        io.github.paopaonb666.agentbase.core.run.RunStore store = runtime.runStore();
+        if (store == null) {
+            return;
+        }
+        RunRecord done = store.findRun(runId).orElse(null);
+        if (done == null || !done.status().isTerminal()) {
+            return;
+        }
+        if (done.status() == io.github.paopaonb666.agentbase.core.run.RunStatus.FAILED) {
+            liveTap.accept(new io.github.paopaonb666.agentbase.extensions.events.Events.ErrorEvent(
+                    done.errorMessage() == null ? "run failed" : done.errorMessage(),
+                    done.errorCode(), runId));
+        }
+        io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination termination =
+                switch (done.status()) {
+                    case FAILED -> io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.FAILED;
+                    case CANCELLED -> io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.CANCELLED;
+                    default -> "partial".equals(done.outcome())
+                            ? io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.PARTIAL
+                            : io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.DONE;
+                };
+        liveTap.accept(new io.github.paopaonb666.agentbase.extensions.events.Events.DoneEvent(
+                done.threadId(), termination, runId));
     }
 
     /**

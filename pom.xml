@@ -15,7 +15,7 @@
 
   <groupId>io.github.paopaonb666</groupId>
   <artifactId>agent-base-java</artifactId>
-  <version>0.5.0</version>
+  <version>${revision}</version>
   <packaging>pom</packaging>
   <name>agent-base-java</name>
   <description>agent-base 的 Java 重构：LangGraph 语义迷你运行时 + 模块注册表 + 配置契约 + 服务入口</description>
@@ -50,6 +50,8 @@
   </modules>
 
   <properties>
+    <revision>0.6.0</revision>
+    <pit.skip>false</pit.skip>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <spring-boot.version>3.3.13</spring-boot.version>
@@ -127,7 +129,7 @@
       <dependency>
         <groupId>io.github.paopaonb666</groupId>
         <artifactId>agent-base</artifactId>
-        <version>${project.version}</version>
+        <version>${revision}</version>
       </dependency>
     </dependencies>
   </dependencyManagement>
@@ -162,6 +164,83 @@
           <groupId>org.owasp</groupId>
           <artifactId>dependency-check-maven</artifactId>
           <version>13.0.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-failsafe-plugin</artifactId>
+          <version>3.2.5</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-source-plugin</artifactId>
+          <version>3.3.1</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-javadoc-plugin</artifactId>
+          <version>3.11.2</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-gpg-plugin</artifactId>
+          <version>3.2.7</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-jar-plugin</artifactId>
+          <version>3.4.2</version>
+          <configuration>
+            <archive>
+              <manifestEntries>
+                <Implementation-Version>${revision}</Implementation-Version>
+              </manifestEntries>
+            </archive>
+          </configuration>
+        </plugin>
+        <plugin>
+          <groupId>org.codehaus.mojo</groupId>
+          <artifactId>flatten-maven-plugin</artifactId>
+          <version>1.7.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.cyclonedx</groupId>
+          <artifactId>cyclonedx-maven-plugin</artifactId>
+          <version>2.9.1</version>
+        </plugin>
+        <plugin>
+          <groupId>org.springframework.boot</groupId>
+          <artifactId>spring-boot-maven-plugin</artifactId>
+          <version>${spring-boot.version}</version>
+        </plugin>
+        <plugin>
+          <groupId>org.pitest</groupId>
+          <artifactId>pitest-maven</artifactId>
+          <version>1.17.4</version>
+          <configuration>
+            <skip>${pit.skip}</skip>
+            <!-- 不拼接 surefire 的 @{argLine}（JaCoCo 注入的 -javaagent 由
+                 surefire 后期求值；PIT 直接解析会在跳过 JaCoCo 时留下字面量
+                 @{argLine}，或在 JaCoCo 开启时重复挂两个 agent）。 -->
+            <parseSurefireArgLine>false</parseSurefireArgLine>
+            <argLine>-Dfile.encoding=UTF-8</argLine>
+            <targetClasses>
+              <param>io.github.paopaonb666.agentbase.core.run.*</param>
+            </targetClasses>
+            <targetTests>
+              <param>io.github.paopaonb666.agentbase.core.run.*Test</param>
+            </targetTests>
+            <excludedTestClasses>
+              <param>*IntegrationTest</param>
+            </excludedTestClasses>
+            <mutationThreshold>60</mutationThreshold>
+            <failWhenNoMutations>true</failWhenNoMutations>
+            <outputFormats>
+              <param>HTML</param>
+              <param>XML</param>
+            </outputFormats>
+            <timestampedReports>false</timestampedReports>
+            <threads>4</threads>
+          </configuration>
         </plugin>
       </plugins>
     </pluginManagement>
@@ -205,7 +284,33 @@
                     <limit>
                       <counter>LINE</counter>
                       <value>COVEREDRATIO</value>
-                      <minimum>0.78</minimum>
+                      <minimum>0.80</minimum>
+                    </limit>
+                  </limits>
+                </rule>
+                <!-- W6 DoD5：新类显式 includes 列表（防难测类挪包绕过）：
+                     LINE >= 0.85 / BRANCH >= 0.75。 -->
+                <rule>
+                  <element>BUNDLE</element>
+                  <includes>
+                    <include>io/github/paopaonb666/agentbase/core/run/**</include>
+                    <include>io/github/paopaonb666/agentbase/entrypoints/worker/RunWorkerMain</include>
+                    <include>io/github/paopaonb666/agentbase/entrypoints/server/routes/RunsRoutes</include>
+                    <include>io/github/paopaonb666/agentbase/entrypoints/server/RunEventStream</include>
+                    <include>io/github/paopaonb666/agentbase/entrypoints/server/RunLiveBridge</include>
+                    <include>io/github/paopaonb666/agentbase/extensions/runqueue/**</include>
+                    <include>io/github/paopaonb666/agentbase/core/config/EnvKeyCatalog</include>
+                  </includes>
+                  <limits>
+                    <limit>
+                      <counter>LINE</counter>
+                      <value>COVEREDRATIO</value>
+                      <minimum>0.85</minimum>
+                    </limit>
+                    <limit>
+                      <counter>BRANCH</counter>
+                      <value>COVEREDRATIO</value>
+                      <minimum>0.75</minimum>
                     </limit>
                   </limits>
                 </rule>
@@ -238,10 +343,117 @@
           </execution>
         </executions>
       </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>flatten-maven-plugin</artifactId>
+        <configuration>
+          <updatePomFile>true</updatePomFile>
+          <flattenMode>resolveCiFriendliesOnly</flattenMode>
+        </configuration>
+        <executions>
+          <execution>
+            <id>flatten</id>
+            <phase>process-resources</phase>
+            <goals><goal>flatten</goal></goals>
+          </execution>
+          <execution>
+            <id>flatten.clean</id>
+            <phase>clean</phase>
+            <goals><goal>clean</goal></goals>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.cyclonedx</groupId>
+        <artifactId>cyclonedx-maven-plugin</artifactId>
+        <configuration>
+          <outputFormat>json</outputFormat>
+          <outputName>bom</outputName>
+          <includeTestScope>false</includeTestScope>
+          <includeProvidedScope>false</includeProvidedScope>
+          <includeSystemScope>false</includeSystemScope>
+          <skipNotDeployed>true</skipNotDeployed>
+        </configuration>
+        <executions>
+          <execution>
+            <id>make-bom</id>
+            <phase>package</phase>
+            <goals><goal>makeBom</goal></goals>
+          </execution>
+        </executions>
+      </plugin>
     </plugins>
   </build>
 
   <profiles>
+    <profile>
+      <id>release</id>
+      <properties>
+        <gpg.skip>true</gpg.skip>
+        <pit.skip>true</pit.skip>
+      </properties>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <phase>package</phase>
+                <goals><goal>jar-no-fork</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <configuration>
+              <doclint>none</doclint>
+              <quiet>true</quiet>
+              <failOnError>true</failOnError>
+            </configuration>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <phase>package</phase>
+                <goals><goal>jar</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <configuration>
+              <skip>${gpg.skip}</skip>
+              <gpgArguments>
+                <arg>--pinentry-mode</arg>
+                <arg>loopback</arg>
+              </gpgArguments>
+              <passphrase>${env.GPG_PASSPHRASE}</passphrase>
+            </configuration>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals><goal>sign</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.12.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+              <autoPublish>true</autoPublish>
+              <waitUntil>validated</waitUntil>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
     <!-- 依赖审计门（-Powasp 显式激活，不拖慢日常 verify）：CI 的
          java-dependency-check job 直接调用
          `org.owasp:dependency-check-maven:check`，plugin 级 configuration

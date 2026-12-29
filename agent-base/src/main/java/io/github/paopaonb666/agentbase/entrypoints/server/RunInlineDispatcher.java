@@ -91,11 +91,36 @@ public final class RunInlineDispatcher implements AutoCloseable {
             return;
         }
         GraphState input = inputFor(runId);
+        RunLiveBridge bridge = new RunLiveBridge(settings.run, runtime.redis(), store, null);
+        io.github.paopaonb666.agentbase.core.graph.EventSink liveTap = bridge.liveTap(runId);
         try {
-            executor.execute(claim, graph, input, settings.agentRecursionLimit, null);
+            executor.execute(claim, graph, input, settings.agentRecursionLimit, liveTap);
+            tapTerminal(runId, liveTap);
         } catch (RuntimeException e) {
             LOG.warn("run-inline: 执行异常 run={}：{}", runId, e.toString());
         }
+    }
+
+    private void tapTerminal(String runId, io.github.paopaonb666.agentbase.core.graph.EventSink liveTap) {
+        RunRecord done = store.findRun(runId).orElse(null);
+        if (done == null || !done.status().isTerminal()) {
+            return;
+        }
+        if (done.status() == io.github.paopaonb666.agentbase.core.run.RunStatus.FAILED) {
+            liveTap.accept(new io.github.paopaonb666.agentbase.extensions.events.Events.ErrorEvent(
+                    done.errorMessage() == null ? "run failed" : done.errorMessage(),
+                    done.errorCode(), runId));
+        }
+        io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination termination =
+                switch (done.status()) {
+                    case FAILED -> io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.FAILED;
+                    case CANCELLED -> io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.CANCELLED;
+                    default -> "partial".equals(done.outcome())
+                            ? io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.PARTIAL
+                            : io.github.paopaonb666.agentbase.extensions.events.Events.RunTermination.DONE;
+                };
+        liveTap.accept(new io.github.paopaonb666.agentbase.extensions.events.Events.DoneEvent(
+                done.threadId(), termination, runId));
     }
 
     private GraphState inputFor(String runId) {

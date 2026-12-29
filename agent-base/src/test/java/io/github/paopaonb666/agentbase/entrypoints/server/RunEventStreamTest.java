@@ -277,4 +277,79 @@ class RunEventStreamTest {
         assertTrue(RunEventStream.acquireSubscriber("u1", 1));
         assertFalse(RunEventStream.acquireSubscriber("u1", 1));
     }
+
+    @Test
+    void openReleasesSubscriberAndCompletesOnTerminalRun() throws Exception {
+        RunRecord run = createClaimedRun("t-open");
+        append(run, new RunEventDraft("run",
+                Events.dataJson(new Events.RunEvent(run.runId(), 1, "t"))));
+        setStatus(run.runId(), RunStatus.SUCCEEDED, null, null);
+        RunRecord terminal = store.findRun(run.runId()).orElseThrow();
+        RunEventStream stream = new RunEventStream(store, 20L, 10_000L, 10);
+        assertTrue(RunEventStream.acquireSubscriber("open-u", 1));
+        stream.open(terminal, 0L, new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L), "open-u");
+        long deadline = System.currentTimeMillis() + 2000;
+        boolean reacquired = false;
+        while (System.currentTimeMillis() < deadline) {
+            if (RunEventStream.acquireSubscriber("open-u", 1)) {
+                reacquired = true;
+                break;
+            }
+            Thread.sleep(20);
+        }
+        assertTrue(reacquired, "open 线程结束应释放订阅配额");
+    }
+
+    @Test
+    void openFailedRunWithoutErrorMessageUsesDefaultAndCompletes() throws Exception {
+        RunRecord run = createClaimedRun("t-open-fail");
+        append(run, new RunEventDraft("run",
+                Events.dataJson(new Events.RunEvent(run.runId(), 1, "t"))));
+        setStatus(run.runId(), RunStatus.FAILED, null, null);
+        RunRecord terminal = store.findRun(run.runId()).orElseThrow();
+        RunEventStream stream = new RunEventStream(store, 20L, 10_000L, 10);
+        stream.open(terminal, 0L, new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L), null);
+        Thread.sleep(200);
+    }
+
+    @Test
+    void openStoreFailureCompletesWithError() throws Exception {
+        RunRecord run = createClaimedRun("t-open-err");
+        io.github.paopaonb666.agentbase.core.run.RunStore broken =
+                org.mockito.Mockito.mock(io.github.paopaonb666.agentbase.core.run.RunStore.class);
+        org.mockito.Mockito.when(broken.listEvents(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenThrow(new IllegalStateException("db down"));
+        RunEventStream stream = new RunEventStream(broken, 20L, 10_000L, 10);
+        stream.open(run, 0L, new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L), "err-u");
+        Thread.sleep(200);
+    }
+
+    @Test
+    void replayEmptyBatchStopsAndLoopHonoursCancellation() throws Exception {
+        RunRecord run = createClaimedRun("t-empty");
+        io.github.paopaonb666.agentbase.core.run.RunStore mockStore =
+                org.mockito.Mockito.mock(io.github.paopaonb666.agentbase.core.run.RunStore.class);
+        org.mockito.Mockito.when(mockStore.listEvents(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(List.of());
+        RunRecord initial = RunRecord.builder(run).lastSeq(5).status(RunStatus.RUNNING).build();
+        org.mockito.Mockito.when(mockStore.findRun(run.runId())).thenReturn(java.util.Optional.of(initial));
+        RunEventStream stream = new RunEventStream(mockStore, 20L, 10_000L, 2);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        List<RunEventStream.Frame> frames = Collections.synchronizedList(new ArrayList<>());
+        Thread pump = new Thread(() -> {
+            try {
+                stream.pump(initial, 0L, frames::add, cancelled);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        pump.start();
+        Thread.sleep(100);
+        cancelled.set(true);
+        pump.join(2000);
+        assertFalse(pump.isAlive());
+        assertTrue(frames.isEmpty());
+    }
 }

@@ -1,0 +1,167 @@
+name: Release
+
+# W6 tag 发布 workflow（仅 push v* tag 触发；普通 PR/push 不发布）：
+#  verify：REV 剥 v 前缀并校验 == pom <revision>，跑 staging 消费者 gate；
+#  publish：GPG 签名 + Central Portal 发布（secrets 由仓库配置）；
+#  confirm：发布后匿名消费者解析确认（仅确认，不撤回已发布制品）。
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: agent_base_test
+          MYSQL_ROOT_PASSWORD: agent_test_pw
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -pagent_test_pw"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+      rabbitmq:
+        image: rabbitmq:3-management
+        env:
+          RABBITMQ_DEFAULT_USER: guest
+          RABBITMQ_DEFAULT_PASS: guest
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=10s
+          --health-timeout=10s
+          --health-retries=20
+    env:
+      CHECKPOINTER_MYSQL_HOST: 127.0.0.1
+      CHECKPOINTER_MYSQL_PORT: "3306"
+      CHECKPOINTER_MYSQL_USER: root
+      CHECKPOINTER_MYSQL_PASSWORD: agent_test_pw
+      CHECKPOINTER_MYSQL_DATABASE: agent_base_test
+      REQUIRE_MYSQL_IT: "true"
+      REDIS_URL: redis://127.0.0.1:6379/0
+      RUN_QUEUE_URL: amqp://guest:guest@127.0.0.1:5672/%2F
+    outputs:
+      revision: ${{ steps.rev.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve and validate tag revision
+        id: rev
+        run: |
+          REV="${GITHUB_REF_NAME#v}"
+          POM_REV=$(python3 -c "import re,pathlib; print(re.search(r'<revision>([^<]+)</revision>', pathlib.Path('pom.xml').read_text()).group(1))")
+          if [ "$REV" != "$POM_REV" ]; then
+            echo "::error::tag revision $REV != pom revision $POM_REV"
+            exit 1
+          fi
+          echo "revision=$REV" >> "$GITHUB_OUTPUT"
+          echo "tag=$GITHUB_REF_NAME revision=$REV"
+      - name: Full verify (tests + JaCoCo + PIT + failsafe + MySQL IT)
+        run: mvn -B verify
+      - name: Staging consumer gate (dry-run, no publish)
+        run: bash scripts/release/staging_gate.sh "${{ steps.rev.outputs.revision }}"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_TOKEN
+      - name: Import GPG signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::GPG_PRIVATE_KEY secret is required for release signing"
+            exit 1
+          fi
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+      - name: Publish to Maven Central (Central Portal)
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          mvn -B -Prelease -Drevision=${{ needs.verify.outputs.revision }} -Dgpg.skip=false deploy
+
+  confirm:
+    # 发布后匿名消费者确认：Central 制品不可撤回；失败只能升版本（如 0.6.1）。
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Anonymous consumer resolution from Maven Central
+        run: |
+          REV="${{ needs.verify.outputs.revision }}"
+          WORK=$(mktemp -d)
+          cat > "$WORK/pom.xml" <<POM
+          <?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>io.github.paopaonb666.release-check</groupId>
+            <artifactId>anonymous-consumer</artifactId>
+            <version>1.0.0</version>
+            <packaging>pom</packaging>
+            <dependencies>
+              <dependency>
+                <groupId>io.github.paopaonb666</groupId>
+                <artifactId>agent-base</artifactId>
+                <version>$REV</version>
+              </dependency>
+              <dependency>
+                <groupId>io.github.paopaonb666</groupId>
+                <artifactId>agent-base-memory</artifactId>
+                <version>$REV</version>
+              </dependency>
+            </dependencies>
+          </project>
+          POM
+          for i in $(seq 1 12); do
+            if mvn -B -q -f "$WORK/pom.xml" -Dmaven.repo.local="$WORK/repo" dependency:resolve; then
+              echo "anonymous consumer resolved $REV"
+              exit 0
+            fi
+            echo "artifact not yet visible, retry $i/12"
+            sleep 30
+          done
+          echo "::error::anonymous consumer failed to resolve $REV from Central"
+          exit 1

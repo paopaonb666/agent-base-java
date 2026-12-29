@@ -3,7 +3,7 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.6.0] - 2026-12-30
 
 ### Added
 
@@ -49,6 +49,15 @@
 - `Settings.UsageSettings` 新增 `USAGE_ENABLED=true`、`USAGE_FLUSH_INTERVAL_MS=1000`、`USAGE_BATCH_SIZE=200`、`USAGE_QUEUE_CAPACITY=4096`、`USAGE_WINDOW_SECONDS=60`（含校验）；`.env.example` 增 5 键（225 键）。`EnvKeyCatalog` 扩展为 `(key, section, sampleValue, consumedBySettings)` 并由 `scripts/contracts/gen_env_catalog.py` 同步生成 `contracts/env.contract.json`（含 `sampleValue`/`consumedBySettings`）；新增 `EnvKeyCatalogParameterizedTest` 逐键以 `sampleValue` 调 `Settings.load` 断言快照变化（单值枚举键断言非法值被点名拒绝，Python 专属 `SEARCH_DDGS_BACKEND` 断言显式忽略）。
 - 配置补齐：`Settings.ToolkitSettings` 新增并解析 `TOOL_RETRY_*`、`TOOL_BLACKLIST_*`、`TOOL_GLOBAL_FAILURE_*`、`TOOL_ARG_REPAIR_MAX_ATTEMPTS`、`TOOL_ROUTING_*`、`TOOL_FEWSHOT_*`（此前 `.env.example` 有文档但 Java 静默忽略）；`liftLegacyFlatFields` 增加 `tool_` 前缀；`ObservabilitySettings` 新增 `langsmithTracing/langsmithApiKey` 并接入 `Observability.logTracingConfig(Settings)`（`.env.example` 的 `LANGSMITH_TRACING` 默认改为 `false` 与 Java 实际默认一致）。
 - 新增 W5 测试：`LlmCallObserverTest` 5、`UsageRecorderTest` 5、`TaskHandlersCaptureTest` 3、`CompactionUsageSourceTest` 1、`SettingsUsageTest` 2、`EnvKeyCatalogParameterizedTest` 2、`RunsRoutesTest` +1 签名身份用量隔离、`MySqlPoolsConfigTest` +socketTimeout/closeAll 断言（合计 19 个新用例）。
+- W6 版本、发布与文档收口（0.6.0 主干一期）：版本单源根 `pom.xml` `<revision>0.6.0</revision>` + 子模块 `${revision}`；新增 `agent-base/src/main/resources/version.properties`（`version=${revision}`，模块单独 filtering）与 `Version.java`（读 classpath，缺失/为空/含 `${` 或 `@` 占位符/非法 semver 直接抛错，`main` 打印版本）；`VersionTest` 2 与 failsafe `VersionInfoIT` 1（以 `Version.VERSION` 为期望：JAR manifest `Implementation-Version`、jar 内 `version.properties` 无占位符、`java -cp jar Version == Version.VERSION`）；`maven-jar-plugin` manifestEntries 与 flatten-maven-plugin 1.7.0（`resolveCiFriendliesOnly`，`.flattened-pom.xml` 已 gitignore）。
+- 新增 `release` profile：`maven-source-plugin` 3.3.1、`maven-javadoc-plugin` 3.11.2（doclint none）、`maven-gpg-plugin` 3.2.7（默认 `gpg.skip=true`，tag 发布显式 `-Dgpg.skip=false`，口令取 `GPG_PASSPHRASE`）、`central-publishing-maven-plugin` 0.12.0（`autoPublish=true`、`waitUntil=validated`）；`cyclonedx-maven-plugin` 2.9.1 在 package 阶段生成两模块 `target/bom.json`（compile/runtime scope，不含 test/provided/system，skipNotDeployed）；`pitest-maven` 1.17.4 + `pitest-junit5-plugin` 1.2.1 在 verify 阶段对 `core.run.*` 变异测试（`mutationThreshold=60`，`-Dpit.skip=true` 可跳过；PIT 不解析 surefire `@{argLine}`，避免 JaCoCo 开启时重复挂 agent / 关闭时字面量报错）；JaCoCo 全局 LINE 门 0.80 + 新类显式 includes（`core/run/**`、`RunWorkerMain`、`RunsRoutes`、`RunEventStream`、`RunLiveBridge`、`extensions/runqueue/**`、`EnvKeyCatalog`）LINE ≥0.85 / BRANCH ≥0.75。
+- 新增 `scripts/release/staging_gate.sh`（`REV` 缺省读 pom `<revision>`；`mvn -Prelease -DskipTests install` 到临时本地仓库 → 校验 6 个 jar（主/sources/javadoc × 两模块）→ 两模块 installed POM 无 `${` 残留、父 POM 无 `${project.version}`/`${revision}` 残留 → 空目录消费者 POM 仅指向 file:// stage 仓库 `dependency:resolve` → `java -cp agent-base-<REV>.jar Version == REV`；支持 `MVN_BIN`/`JAVA_BIN`/`PYTHON_BIN`/`STAGE_REPO_DIR`/`CONSUMER_REPO_DIR`）与 `scripts/release/osv_gate.py`（osv-scanner v2 `scan --sbom` 调用、v1 回退；CVSS3 base 计算 + `database_specific.severity`；仅 HIGH/CRITICAL 退出 1，LOW/MEDIUM/UNKNOWN 打印不阻断）。
+- 新增 `.github/workflows/release.yml`（tag `v*`：verify 剥 `v` 校验 `REV == pom <revision>` 并跑 staging gate → publish 导入 GPG + `mvn -Prelease -Drevision=$REV -Dgpg.skip=false deploy` → confirm 匿名消费者重试解析 Central 制品）；`ci.yml` 新增 `release-dry-run`（staging gate）、`sbom-osv`（package 生成 SBOM + go install osv-scanner + `osv_gate.py`）、`e2e`（MySQL 8/Redis 7/RabbitMQ 3 服务容器 + `scripts/e2e/run_e2e.sh`），`java` job timeout 30 且 env 增 `REQUIRE_MYSQL_IT=true`，`contracts` job 测试列表增 `OpenApiStrictLintTest,EnvKeyCatalogParameterizedTest`，`docker` job 读取 pom revision 传 `--build-arg REVISION` 并校验镜像 `org.opencontainers.image.version` label。
+- Dockerfile 增加 `ARG REVISION=0.6.0`、`mvn -Drevision=${REVISION}`、版本 label、通配 COPY `agent-base-*-exec.jar` / `agent-base-memory-*-exec.jar` 为固定 `/app/agent-base-exec.jar` 与 `/app/agent-base-memory-exec.jar`（ENTRYPOINT 后者）。
+- e2e 脚本整理入 `scripts/e2e/`（`git mv` `mock_llm.py`/`e2e_mock_server.py`/`tree_check.py`）：新增零依赖 stdlib OpenAI mock `mock_llm_stdlib.py`（模型名含 slow 时 sleep `E2E_SLOW_SECONDS` 默认 10s）、`run_protocol_e2e.py`（POST /v1/runs → SSE /events → 终态/usage/跨用户 404，`--tier live|off|inline`）、`run_queue_sigterm_e2e.py`（真 SIGTERM drain：慢 LLM 在途让出 queued attempt-1 → 新 worker 续跑 succeeded attempt 回原值）、`run_e2e.sh`（mock stdlib + 消息树 memory + queue live/off 两 app + worker + SIGTERM 段；支持 `E2E_SKIP_TREE=1`/`E2E_SKIP_QUEUE=1`）。
+- 生产接线：`RunWorker.handleRun` 与 `RunInlineDispatcher.execute` 构造 `RunLiveBridge` 并把 `liveTap(runId)` 传给 `executor.execute`，执行后 `tapTerminal` 向 live tap 补发 error/done（补齐 queue live 逐 token 与 inline live 帧）；`RunWorkerMain` 抽出 `runWithSettings`/`buildWorkerRuntime` 可测 seam。
+- 新增 W6 测试：`VersionTest` 2、`VersionInfoIT` 1（failsafe）、`RunStoreDefaultsTest` 2、`UsageLedgerTest` 1、`RunRelayRunnerTest` 2、`MemoryRunStoreBranchesTest` 6、`RunServiceBranchesTest` 7、`RunQueueEdgeTest` 6、`RunLiveBridgeTest` 扩至 9、`RunEventStreamTest` 扩至 12、`RunWorkerMainTest` 扩至 6（surefire 合计 +39；另修复 `MemoryRunStoreBranchesTest` 同毫秒 createdAt 依赖随机 runId 排序的抖动）。
+- 文档：新增 `docs/adr/018-run-entity-and-durable-execution.md`（Run 实体/持久化/队列/drain/流式降级/D2 修订/0.5→0.6 混跑升级）与 `docs/adr/019-usage-record-only.md`（计量只记不拦）；重写 `README.md`（`<!-- version:0.6.0 -->`、模块/构建/运行/inline+queue/端点/配置/质量门/差异表/scripts/e2e/文档索引）与 `docs/releasing.md`（版本单源、可执行验证命令、staging gate 步骤、tag/Central 发布、部署顺序/回滚、流式降级与 D2、发布后确认）；`docs/deployment.md` 版本/脚本路径更新并新增 §9 0.6.0 部署补充；`docs/reference-differences.md` 追加 0.6.0 W1–W6 差异行并更新脚本路径。
 
 ### Changed
 
@@ -59,6 +68,7 @@
 - W2：`CompiledGraph` 压缩钩子由「失败/取消也触发」改为仅 `DONE`/`PARTIAL` 成功终态触发（v3 §2.3）；`RunService.finish` 终态写 `done`/`error` 事件并累加汇总（旧 3/4 参重载保留委托）；`ToolPool` 工具执行前增加租约栅栏。
 - W4：旧 `/continue` 非 miner 由「200 done-only 空转」改为 409（`run_conflict`，指引新对话或 `/v1/runs/{id}/resume`），非终态线程 409 指引 resume（行为变化）；`MysqlRunStore.lockUserGuard` 由 `INSERT IGNORE` 改为 `INSERT ... ON DUPLICATE KEY UPDATE user_id=user_id`（并发建 run 时直接取排他锁，消除共享锁升级死锁；同步 `feat/mainline-w3` 修复 CI 偶发失败）。
 - W5：`AgentRuntime.close()` 关停顺序改为先 drain `UsageRecorder`（≤5s）再关其余组件、最后关闭 MySQL 共享池；`/health` 增 `usage` 组件、`/metrics` 增 usage recorder 指标；`Settings` 解析 `TOOL_*` 韧性/路由/few-shot 与 `LANGSMITH_*` 键（此前被静默忽略）；`.env.example` 的 `LANGSMITH_TRACING` 默认 `true` → `false`（与 Java 默认关闭追踪一致）。
+- W6：`RunWorker`/`RunInlineDispatcher` 执行 run 时向 `RunLiveBridge` 发 live 帧并在结束补 error/done；`RunWorkerMain` 支持注入 runtime factory 测试；`scripts/e2e/*` 旧脚本路径迁移（文档与脚本引用同步）；Dockerfile 通配 COPY exec jar 并带版本 label；CI `java` job 增 MySQL IT 强制与超时 30 分钟。
 
 ### Docs
 
@@ -68,6 +78,7 @@
 - W3 后实测：`mvn -B verify` 1447 tests（1200 + 247）、0 skipped、JaCoCo 行覆盖 0.8338 / 0.8227（`core.run` 0.8477 / 0.6934）；215 env 键；真 MySQL 8 集成测试 23 用例通过（详见 `baseline.md` 的「W3 后」节）。
 - W4 后实测：`mvn -B verify` 1480 tests（1233 + 247）、0 skipped、JaCoCo 行覆盖 0.8319 / 0.8227（BRANCH 0.7203；`core.run` 0.8471 / 0.6975）；220 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W4 后」节）。
 - W5 后实测：`mvn -B verify` 1499 tests（1252 + 247）、0 skipped、JaCoCo 行覆盖 0.8349 / 0.8227（BRANCH 0.7239；`core.run` 0.8451 / 0.6920）；225 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W5 后」节）。
+- W6 后实测：`mvn -B verify` 1538 tests（1291 + 247）、0 skipped、JaCoCo 行覆盖 0.8502 / 0.8220（BRANCH 0.7388；新类 includes 聚合 0.9023 / 0.7893；`core.run` 0.8987 / 0.7938）；PIT `core.run` 1240 变异杀 764（62%，test strength 81%，48s）；真 MySQL 8 集成测试 26 用例 + `VersionInfoIT` 1 通过；225 env 键 / 9 SSE 事件 / 迁移 0011–0015 / 版本 0.6.0；SBOM 两模块 71/72 组件（compile/runtime）；staging Gate 本地 PASS（详见 `baseline.md` 的「W6 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29

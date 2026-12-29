@@ -359,3 +359,64 @@ CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
 mvn -B verify
 ```
 
+## W6 后
+
+> 采集时间：2026-12-30；工作树含 W6 改动（版本单源 0.6.0、release profile、staging Gate、OSV/CycloneDX、PIT、JaCoCo 0.80 + 新类 includes、Docker ARG REVISION、e2e 脚本与 CI job、ADR-018/019、文档收口）；本地 JDK 21.0.3 + Maven 3.9.6 `mvn.cmd`。
+> 真 MySQL 8 集成测试：临时 MySQL 8.0.43（端口 3307，库 `agent_base_test`），`CHECKPOINTER_MYSQL_*` + `REQUIRE_MYSQL_IT=true` 运行；`mvn -B verify` 含全部 26 个 MySQL 8 集成用例（0 skipped）、failsafe `VersionInfoIT` 1 与 PIT 变异门。
+
+| 项 | W5 后 | W6 后 | 变化 |
+|---|---|---|---|
+| `mvn -B verify` 耗时 | 112 s | 175 s（02:55 min，含 PIT 48 s） | +63 s |
+| `agent-base` tests | 1252 | 1291 | +39（W6 新增/扩展用例） |
+| `agent-base-memory` tests | 247 | 247 | 0 |
+| 合计 tests / skipped | 1499 / 0 | **1538 / 0** | +39 |
+| failsafe `VersionInfoIT` | — | **1 / 0 skipped** | 新增版本一致性 IT |
+| JaCoCo LINE `agent-base` | 16723/20029 = 0.8349 | 17086/20097 = **0.8502** | 全局门 0.80 通过 |
+| JaCoCo BRANCH `agent-base` | 7795/10768 = 0.7239 | 7983/10806 = **0.7388** | — |
+| JaCoCo LINE `agent-base-memory` | 3406/4140 = 0.8227 | 3403/4140 = **0.8220** | 门 0.80 通过（3 行波动） |
+| `core.run` LINE / BRANCH | 2318/2743 = 0.8451 / 809/1169 = 0.6920 | 2465/2743 = **0.8987** / 928/1169 = **0.7938** | W6 新分支测试覆盖 |
+| 新类 includes 聚合 LINE / BRANCH | — | **3140/3480 = 0.9023 / 1191/1509 = 0.7893** | 门 LINE 0.85 / BRANCH 0.75 通过 |
+| PIT `core.run` 变异分 | — | **1240 变异 / 764 杀 = 62%**（test strength 81%，Line Coverage 68%，48 s） | 阈值 ≥60 通过 |
+| HTTP 端点 | 54 | **54**（W6 不新增端点） | — |
+| `.env.example` 有效键 | 225 | **225**（W6 不改键集合） | `gen_env_catalog.py --check` OK |
+| SSE 事件类型 | 9 | **9**（W6 不改事件） | — |
+| `CoreStoreDdl` 迁移 | 0011–0015 | **0011–0015**（W6 不改迁移） | 真 MySQL 迁移测试保持通过 |
+| 版本 / SBOM | 0.5.0 基线 | **0.6.0**；`agent-base/target/bom.json` 71 组件、`agent-base-memory/target/bom.json` 72 组件（全部 `scope=required`） | CycloneDX 2.9.1 |
+
+W6 新增/扩展测试实测（surefire + failsafe）：
+
+- `VersionTest` 2、`VersionInfoIT` 1（failsafe：以 `Version.VERSION` 为期望校验 JAR manifest `Implementation-Version`、jar 内 `version.properties` 无占位符、`java -cp target/agent-base-0.6.0.jar io.github.paopaonb666.agentbase.Version` 输出 `0.6.0`）
+- `RunStoreDefaultsTest` 2、`UsageLedgerTest` 1、`RunRelayRunnerTest` 2、`MemoryRunStoreBranchesTest` 6、`RunServiceBranchesTest` 7、`RunQueueEdgeTest` 6、`RunLiveBridgeTest` 9、`RunEventStreamTest` 12、`RunWorkerMainTest` 6
+- 真 MySQL 8 集成测试 26 用例（W6 未新增 IT，沿用 W1–W4 的 11 + 4 + 3 + 4 + 4）
+- 新类 includes 逐类：`core.run` 0.8987/0.7938、`runqueue` 0.9740/0.8333、`RunEventStream` 0.9196/0.8036、`RunLiveBridge` 0.9881/0.8095、`RunsRoutes` 0.8839/0.7391、`RunWorkerMain` 0.8182/0.8000、`EnvKeyCatalog` 1.0000/1.0000（规则按 includes 聚合计算：0.9023/0.7893）
+
+W6 发布/脚本本地验证实测：
+
+- `staging_gate.sh`：本地以预填充 Maven 缓存仓库（`STAGE_REPO_DIR`）重跑通过，消费仓库为全新空目录；校验 6 个 jar（主/sources/javadoc × 两模块）、两模块 flattened POM 无 `${...}` 残留、父 POM 无 `${project.version}`/`${revision}` 残留、空目录消费者 `dependency:resolve` 成功、`java -cp agent-base-0.6.0.jar ...Version` 输出 `0.6.0`。CI `release-dry-run` 使用全新临时 stage 仓库（不预填充）。
+- `osv_gate.py`：本地无 osv-scanner，使用伪造 osv-scanner 输出验证判定逻辑——HIGH/CRITICAL 退出 1（含 CVSS3 9.8 → CRITICAL、database_specific HIGH），仅 LOW 退出 0；真实扫描由 CI `sbom-osv` job 执行。
+- e2e：`run_protocol_e2e.py --tier inline` 本地 memory 后端 + `mock_llm_stdlib.py` 冒烟通过（`frames=5 types=['run','step','delta','step','done']`，usage/跨用户 404 均通过）；`scripts/e2e/run_e2e.sh` 语法检查通过。queue live/off 与真 SIGTERM drain 需真 RabbitMQ，本地无 broker，由 CI `e2e` job（MySQL 8 + Redis 7 + RabbitMQ 3 服务容器）实跑。
+- Docker 镜像未本地构建（Docker daemon 不可用）；CI `docker` job 以 `--build-arg REVISION=0.6.0` 构建并校验 `org.opencontainers.image.version` label。
+
+W6 新增命令：
+
+```bash
+# W6 全量验证（真 MySQL 8 + JaCoCo 0.80/新类 includes + failsafe VersionInfoIT + PIT core.run≥60）
+CHECKPOINTER_MYSQL_HOST=127.0.0.1 CHECKPOINTER_MYSQL_PORT=3307 \
+CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
+CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
+mvn -B verify
+
+# 预发布 staging 消费者 Gate（REV 缺省读 pom <revision>）
+bash scripts/release/staging_gate.sh 0.6.0
+
+# SBOM + OSV 门
+mvn -B -DskipTests package
+python3 scripts/release/osv_gate.py
+
+# e2e 全套（真 MySQL/Redis/RabbitMQ；本地无 broker 时可 E2E_SKIP_QUEUE=1）
+bash scripts/e2e/run_e2e.sh
+
+# 版本制品自检
+unzip -p agent-base/target/agent-base-0.6.0.jar META-INF/MANIFEST.MF | grep Implementation-Version
+java -cp agent-base/target/agent-base-0.6.0.jar io.github.paopaonb666.agentbase.Version
+```
