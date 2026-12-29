@@ -82,7 +82,7 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
     （双 bundle 实测 0.8189 / 0.8187）；`Version.VERSION` 语义化版本格式由测试守护（#115）。
 - W1.4 缺陷猎捕修复（对齐 Python `1052c65` / `9855f62` / `fb24336` / `b0a036e` / `9ce76d4`）：
   - 配置：旧键 `LLM_HEALTH_PROBE_MODEL` 精确路由到 `observability.health_probe_model`（F2）；
-    `requireFloat` 拒绝 inf/nan（F4）；`CHECKPOINTER_SQLITE_PATH` 空串拒绝（F5）；
+    `requireFloat` 拒绝 inf/nan（F4）；`CHECKPOINTER_SQLITE_PATH` 空串拒绝（F5；W2.3 随 sqlite 后端移除）；
     `AGENT_MODULES` 非空且去重（F6）；点号键 `memory.enabled` 归位（F7）；宿主裸 `ENV`
     剔除（F8）；非 deepseek provider 必须显式 `LLM_BASE_URL`（F9）；dotenv/env 空串按未设置
     过滤（F10）；新增 `LLM_REQUEST_TIMEOUT_SECONDS`（默认 300，`LLM_MAIN_TIMEOUT` 兼容别名，X5）。
@@ -131,6 +131,78 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
     `MemoryService.purgeAudit`。
   - 质量基线：全量测试 1169 全绿（940 基座 + 229 记忆包）；JaCoCo 双 bundle 行覆盖门通过
     （`All coverage checks have been met.`）。
+
+- W2.1 API 响应提速（对齐 Python `68e771f` / `3582b38` / `32f05ad`）：
+  - B3 embedding 单条查询缓存：新增 `CachedEmbedding` 装饰器（LRU + TTL 1h，键
+    `model:sha256(text[:MAX_INPUT_CHARS])`，只缓存 `len(texts)==1`，失败不缓存，
+    并发同键 `CompletableFuture` 去重，返回副本，`dims`/`probe` 委托）；
+    `MEMORY_EMBEDDING_CACHE_SIZE` 默认 2048、0 关闭、负数报
+    `MEMORY_EMBEDDING_CACHE_SIZE must be >= 0`。
+  - B4 SSE 镜像异步有序：`SseStreams` 每流 `SseMirror` 有界队列（256）+ 单消费者
+    线程 FIFO `publish`，队列满丢弃计数与限频告警，主流 `putAndMirror` 只 offer
+    不等待 Redis，发布失败不中断，流结束 `shutdown` 停止镜像。
+  - B1 文档解析 offload：Java Spring MVC 阻塞线程模型下上传解析在 servlet 线程
+    执行，不阻塞 SSE/其他请求，无需异步化（登记差异）。
+- W2.2 MySQL 修复（对齐 Python `13c5048` / `df17899`）：
+  - `CoreStoreDdl` 三处 `TIMESTAMP(6)` 默认值补 `CURRENT_TIMESTAMP(6)`（避免
+    MySQL 1067）；`plan_snapshots.cursor` 在 DDL/DML/SELECT 全部反引号（避免
+    MySQL 8.0.3+ 1064）；`MySqlPools.jdbcUrl` 追加 `useAffectedRows=false` 显式
+    锁定 FOUND_ROWS 口径；`MysqlCoreStore.fromSqlTs` 对 `Timestamp` 走微秒转换，
+    `AbstractSqlCoreStore.toEpochSeconds` 改为微秒精度（对齐 Python `datetime.timestamp()`）。
+  - 新增静态锁 `CoreStoreDdlTest`；MySQL 基准记录未在 Java 侧单独跑（复用 Python
+    bench 场景，登记 N/A）。
+
+- W2.3 移除 SQLite 后端（ADR-016，对齐 Python `c60f4b8` / `f5d87ef` / `e279be5` / `099b19a` / `8784d9b`）：
+  - **Breaking**：默认 `CHECKPOINTER_BACKEND` 由 `sqlite` 改为 `mysql`；合法后端
+    集合收敛为 `memory` / `mysql`；残留 `CHECKPOINTER_BACKEND=sqlite` 启动报迁移
+    指引（设 `mysql` + `CHECKPOINTER_MYSQL_*`，见 `docs/deployment.md`；现有
+    SQLite 数据不迁移）；删除 `CHECKPOINTER_SQLITE_PATH` 配置。
+  - 删除 `SqliteCheckpointer` / `SqliteCoreStore` / `SqliteMemoryStore` /
+    `SqliteUploadedFileStore` / `SqliteToolCallRecorder` 与 `sqlite-jdbc` 依赖；
+    `AbstractSqlCoreStore` / `AbstractSqlMemoryStore` 简化为纯 MySQL（`REPLACE
+    INTO` / `INSERT IGNORE INTO`、`seq DESC` tiebreak、移除 FTS 同步钩子）；
+    `CoreStoreDdl` / `MemoryDdl` / `UploadedFileStores` / `ToolCallLoggers` 删除
+    SQLite DDL；`AbstractSqlMemoryStore.toBlob` 兼容 `java.sql.Blob`。
+  - `CoreStoreDdl` 新增 `outbox_events` / `task_idempotency`（对齐 alembic 0012）
+    与 `MYSQL_MIGRATIONS`（0011 drop `cost_usage`、0012 中间件表）；`MysqlCoreStore`
+    经 `SchemaMigrations` 记录到 `core_schema_versions`（已应用跳过、失败 fail-fast）。
+  - 测试层改用 H2 MySQL 兼容模式（test scope）覆盖 `AbstractSql*` SQL 层，替代
+    已删除的 SQLite 测试；生产运行时仍只用 MySQL。
+
+- W2.4 保留期收口（对齐 Python `46acd3d` / `f82b3d4` / `2211721` / `cad74a7`）：
+  - `ThreadDataPurger` 成为 DELETE 端点与 `thread_retention` 的唯一收口：
+    `AgentsRoutes.deleteThread` 改为调用 `ThreadDataPurger.purge(runtime,
+    fullThreadId, purgeMemories)`，树锁争用 `TreeBusyError` 转 503
+    `thread_busy`；树锁内级联 checkpointer（含 supervisor 派生键）、附件、
+    树节点/指针、计划快照、记忆级联，索引行最后删；`purgeMemories` 保留
+    Java 侧 #172 扩展（默认保留跨会话记忆，`purge_memories=true|1` 才连
+    memories 一起删）。
+  - `thread_retention` / `audit_retention` 的配置默认值、Redis 全局锁、复核
+    活跃、单条失败隔离、树锁跳过、`listIdleThreads`、`deleteOlderThan`、
+    `purgeAudit` 已在 W1.5 落地；本波收口 DELETE 端点并更新级联顺序测试。
+
+- W2.5 日志外送队列（ADR-015，对齐 Python `2cf721d` + WP3 增强）：
+  - 新增 `extensions/logqueue`：`LOG_QUEUE_*` 配置节（默认关闭；`LOG_QUEUE_VHOST`、
+    `LOG_QUEUE_RETENTION_DAYS`、production 占位密码拒绝、URL scheme / 名称 /
+    vhost / 正值校验）；Logback appender `agent_base.logqueue` 补 `request_id`
+    → 一行 JSON（`ts/level/logger/request_id/trace_id/thread_id/user_id/message/
+    exc_info/host/pid`，message/exc_info 截断 65536 + `…[truncated]`，孤立代理
+    字符 JSON unicode 转义）→ 有界队列 → 后台线程 `log-queue` 凑批发布 +
+    publisher confirm + 退避重连；连不上不阻塞启动；`/health` `log_queue`
+    组件；`/metrics` `log_queue_*`（含 `log_queue_ready` 深度缓存）。
+  - 独立日志消费主类 `entrypoints.logconsumer.LogConsumerMain`（`--out` /
+    `--batch-size` / `--once` / `--max-write-failures` / `--quiet`）；`JsonlSink`
+    按本地日期写盘、孤立代理字符转义、`LOG_QUEUE_RETENTION_DAYS` 清理；写盘
+    失败上限 5 次后 ack 丢弃并告警；持续模式断线/首连失败退避重连。
+  - 新增 `com.rabbitmq:amqp-client` 依赖（版本随 Spring Boot BOM）；compose
+    增加 `rabbitmq:4-management` 的 `logqueue` 服务（app 只等 `service_started`）；
+    `.env.example` 与 `docs/deployment.md` §4c 补齐；`docs/java-differences.md`
+    登记 W2.5/W2.6。
+  - 质量基线：全量测试 1224 全绿（992 基座 + 232 记忆包）；JaCoCo 双 bundle
+    行覆盖门通过（0.8352 / 0.8207）。
+- W2.6 其他项：文档解析 offload 在 Java Spring MVC 阻塞模型下已满足（W2.1
+  登记）；SSE 镜像异步有序已在 W2.1 落地；`purge_thread_data` 抽取已在 W2.4
+  落地；tests/CI 的 Python 专属项登记 N/A。
 
 ### 显式未迁移（启动期专项报错，非静默缺席）
 

@@ -7,8 +7,8 @@ import java.util.Map;
  * 对话状态存储器 SPI（对应 LangGraph BaseCheckpointSaver 在本项目里的
  * 实际使用面：按线程存取图状态、删线程、列线程）。
  *
- * <p>实现方：InMemory（零依赖，不持久化）/ Sqlite（默认，重启可恢复）/
- * Mysql（MySQL 持久化）。实现必须保证线程安全。
+ * <p>实现方：InMemory（零依赖，不持久化）/ Mysql（默认，MySQL 持久化；
+ * ADR-016 起 sqlite 后端已移除）。实现必须保证线程安全。
  */
 public interface Checkpointer extends AutoCloseable {
 

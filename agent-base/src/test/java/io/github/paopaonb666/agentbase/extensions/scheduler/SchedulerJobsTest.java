@@ -382,7 +382,7 @@ class SchedulerJobsTest {
         for (String threadId : List.of("chat:old1", "chat:old2")) {
             verify(checkpointer).deleteThread(threadId);
             verify(fileStore).deleteForThread(threadId);
-            verify(memory).purgeThread(threadId);
+            verify(memory).purgeThread(threadId, false);
             verify(index).deleteNodesForThread(threadId);
             verify(index).deletePlan(threadId);
             verify(index).deleteThreadIndex(threadId);

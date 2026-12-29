@@ -15,8 +15,7 @@ import java.util.Objects;
  * {@code dataclasses.replace(info, thread_id=…)}）。
  *
  * <p>{@code createdAt} 是 epoch 秒（浮点，对齐 Python {@code time.time()}
- * 的默认值语义）；sqlite 后端落库时转为本地时间 "YYYY-MM-DD HH:MM:SS"
- * 字符串，与 Python 侧写法一致。
+ * 的默认值语义）；MySQL 后端落库为 TIMESTAMP，读回时还原为 epoch 秒。
  *
  * @param fileId        文件主键（上传时生成的随机 hex）
  * @param threadId      绑定的对话线程；空串 = 尚未被消息引用（孤儿候选）

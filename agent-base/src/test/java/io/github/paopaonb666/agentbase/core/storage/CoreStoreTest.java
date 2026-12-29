@@ -3,12 +3,7 @@ package io.github.paopaonb666.agentbase.core.storage;
 import io.github.paopaonb666.agentbase.core.AgentModule;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,13 +18,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 基座自有存储（thread_index + plan_snapshots）的往返测试：memory /
- * sqlite 两后端的生命周期、工厂降级语义与 PlanStoreAdapter 的契约形态。
- * sqlite 用临时目录文件；不依赖网络/MySQL。
+ * H2（MySQL 兼容模式，测试专用）两后端的生命周期、工厂降级语义与
+ * PlanStoreAdapter 的契约形态。不依赖网络/MySQL。
  */
 class CoreStoreTest {
-
-    @TempDir
-    Path tempDir;
 
     // ── 工厂 ─────────────────────────────────────────────────────────
 
@@ -41,12 +33,10 @@ class CoreStoreTest {
     }
 
     @Test
-    void factoryDegradesToNullOnSqliteFailure() {
+    void factoryDegradesToNullOnRemovedSqliteBackend() {
         Settings settings = new Settings();
         settings.checkpointer.backend = "sqlite";
-        settings.checkpointer.sqlitePath =
-                tempDir.resolve("missing-dir").resolve("core.db").toString();
-        // 建表/建库失败不抛出：只降级为 null（对应 Python 返回 None）。
+        // 已移除的后端按未知后端处理：不抛出，只降级为 null。
         assertNull(CoreStores.build(settings));
     }
 
@@ -67,8 +57,8 @@ class CoreStoreTest {
     }
 
     @Test
-    void sqliteThreadIndexLifecycle() {
-        try (SqliteCoreStore store = new SqliteCoreStore(tempDir.resolve("core.db").toString())) {
+    void h2ThreadIndexLifecycle() {
+        try (H2CoreStore store = new H2CoreStore()) {
             threadIndexLifecycle(store);
         }
     }
@@ -81,8 +71,8 @@ class CoreStoreTest {
     }
 
     @Test
-    void sqliteThreadClaimLifecycle() {
-        try (SqliteCoreStore store = new SqliteCoreStore(tempDir.resolve("claim.db").toString())) {
+    void h2ThreadClaimLifecycle() {
+        try (H2CoreStore store = new H2CoreStore()) {
             threadClaimLifecycle(store);
         }
     }
@@ -170,8 +160,8 @@ class CoreStoreTest {
     }
 
     @Test
-    void sqlitePlanLifecycle() {
-        try (SqliteCoreStore store = new SqliteCoreStore(tempDir.resolve("plan.db").toString())) {
+    void h2PlanLifecycle() {
+        try (H2CoreStore store = new H2CoreStore()) {
             planLifecycle(store);
         }
     }
@@ -242,22 +232,6 @@ class CoreStoreTest {
         task.put("id", id);
         task.put("goal", goal);
         return task;
-    }
-
-    @Test
-    void sqliteClaimThreadIndexThrowsWhenRowDisappears() throws Exception {
-        // T3：INSERT 与 SELECT 之间行被并发删除——重试一次仍空则抛错，
-        // 绝不返回调用方 entry 冒充权威行（属主校验被穿透）。
-        Path db = tempDir.resolve("claim-vanish.db");
-        try (SqliteCoreStore store = new SqliteCoreStore(db.toString())) {
-            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-                 Statement st = conn.createStatement()) {
-                st.execute("CREATE TRIGGER vanish AFTER INSERT ON thread_index BEGIN "
-                        + "DELETE FROM thread_index WHERE thread_id = NEW.thread_id; END");
-            }
-            assertThrows(IllegalStateException.class, () -> store.claimThreadIndex(
-                    ThreadIndexRecord.create("chat:vanish", "alice", "chat", "t")));
-        }
     }
 
     @Test

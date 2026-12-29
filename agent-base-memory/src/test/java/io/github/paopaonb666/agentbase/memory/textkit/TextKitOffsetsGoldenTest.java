@@ -5,11 +5,8 @@ import io.github.paopaonb666.agentbase.memory.embeddings.EmbeddingClient;
 import io.github.paopaonb666.agentbase.memory.service.MemoryService;
 import io.github.paopaonb666.agentbase.memory.store.InMemoryMemoryStore;
 import io.github.paopaonb666.agentbase.memory.store.Models;
-import io.github.paopaonb666.agentbase.memory.store.SqliteMemoryStore;
+import io.github.paopaonb666.agentbase.memory.store.H2MemoryStore;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
-import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -29,17 +26,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       拼接 == chunk.text。全局「拼接重建==原文」不成立——段间分隔空白与
  *       strip 掉的首尾空白不保留（设计而非缺陷：分块用于 embedding，
  *       空隙无语义；非空内容段落级全覆盖）。</li>
- *   <li><b>跨后端往返</b>：ingest → InMemory 与临时 sqlite 库的
- *       offsets_json 解码逐值相等（坐标不因持久化漂移）。</li>
+ *   <li><b>跨后端往返</b>：ingest → InMemory 与 H2 MySQL 兼容模式（测试
+ *       专用）的 offsets_json 解码逐值相等（坐标不因持久化漂移）。</li>
  * </ol>
  *
  * 语料覆盖现有用例未覆盖的形态：emoji 代理对/ZWJ、CRLF 分隔、NBSP 行首、
  * 首尾空白 strip 补偿、超长段滑窗与前后段落混合。
  */
 class TextKitOffsetsGoldenTest {
-
-    @TempDir
-    Path tempDir;
 
     /** 码点切片助手：把「码点区间」按单位契约切回文本（钉死坐标单位）。 */
     private static String codePointSlice(String text, long start, long end) {
@@ -152,9 +146,9 @@ class TextKitOffsetsGoldenTest {
     }
 
     @Test
-    void offsetsSurviveIngestAndSqliteRoundtrip() throws Exception {
-        // 恒等式 3：跨后端矩阵——同一文档 ingest 进 InMemory 与临时 sqlite，
-        // offsets_json 解码后逐值相等（坐标不因持久化漂移）。
+    void offsetsSurviveIngestAndSqlRoundtrip() {
+        // 恒等式 3：跨后端矩阵——同一文档 ingest 进 InMemory 与 H2（MySQL
+        // 兼容模式），offsets_json 解码后逐值相等（坐标不因持久化漂移）。
         String text = "持久化矩阵的第一段，含 emoji 🙂。\n\n第二段谈 数据库 备份。\r\n\r\n第三段收尾。";
         Settings settings = Settings.load(java.util.Map.of("ENV", "development"), null);
 
@@ -165,12 +159,11 @@ class TextKitOffsetsGoldenTest {
         List<Models.DocChunk> inMemory = memoryStore.listChunks("u1", null, "f1", 100);
         assertTrue(!inMemory.isEmpty());
 
-        Path db = tempDir.resolve("offsets-" + System.nanoTime() + ".db");
-        try (SqliteMemoryStore sqlite = new SqliteMemoryStore(db.toString())) {
-            MemoryService sqliteService = new MemoryService(sqlite, neverEmbedder(),
+        try (H2MemoryStore sql = new H2MemoryStore()) {
+            MemoryService sqlService = new MemoryService(sql, neverEmbedder(),
                     settings, null, null);
-            sqliteService.ingestDocument("f1", "u1", "chat", text, "chat:matrix");
-            List<Models.DocChunk> persisted = sqlite.listChunks("u1", null, "f1", 100);
+            sqlService.ingestDocument("f1", "u1", "chat", text, "chat:matrix");
+            List<Models.DocChunk> persisted = sql.listChunks("u1", null, "f1", 100);
 
             assertEquals(inMemory.size(), persisted.size());
             for (int i = 0; i < inMemory.size(); i++) {
@@ -187,7 +180,7 @@ class TextKitOffsetsGoldenTest {
                     assertEquals(a[0], b[0]);
                     assertEquals(a[1], b[1]);
                 }
-                // sqlite 读回的坐标仍满足重组恒等式（解码链不破坏语义）。
+                // SQL 读回的坐标仍满足重组恒等式（解码链不破坏语义）。
                 assertSegmentsReassemble(text, new TextKit.ChunkSpan(
                         persisted.get(i).text(), persisted.get(i).offsets()));
             }

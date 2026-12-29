@@ -20,17 +20,17 @@ import java.util.Map;
 import java.util.StringJoiner;
 
 /**
- * sqlite / MySQL 基座存储共享的 DML 与行编解码（对应 Python 侧
- * {@code sql_base.py} 的 {@code _CoreSqlStoreBase}）。
+ * MySQL 基座存储的 DML 与行编解码（对应 Python 侧 {@code sql_base.py} 的
+ * {@code _CoreSqlStoreBase}）。
  *
- * <p>所有 SQL 用 JDBC {@code ?} 占位符书写——sqlite 与 MySQL 的 JDBC 驱动
- * 都认 {@code ?}，无需 Python 侧 {@code ?} → {@code %s} 的执行前整体替换
- * （本项目语句不含字面问号的前提同样成立）。整行覆盖式写入沿用 sqlite 的
- * {@code INSERT OR REPLACE} / MySQL 的 {@code REPLACE INTO}——同为"遇冲突
- * 删旧插新"的原子语义，要求提供全列值。
+ * <p>所有 SQL 用 JDBC {@code ?} 占位符书写，无需 Python 侧 {@code ?} →
+ * {@code %s} 的执行前整体替换（本项目语句不含字面问号的前提同样成立）。
+ * 整行覆盖式写入用 MySQL 的 {@code REPLACE INTO}——"遇冲突删旧插新"的
+ * 原子语义，要求提供全列值；缺席才插入用 {@code INSERT IGNORE INTO}。
  *
  * <p>子类只需提供两个连接原语（{@link #execute} / {@link #fetchAll}）、
- * 时间戳互转与建表自举；高层仓储方法全部在此共享。
+ * 时间戳互转与建表自举；高层仓储方法全部在此共享。ADR-016 起 sqlite
+ * 后端已移除。
  */
 abstract class AbstractSqlCoreStore implements CoreStore {
 
@@ -56,23 +56,6 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     static final DateTimeFormatter TS_WRITE =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
 
-    /** 整行覆盖式 upsert 的动词：sqlite 与 MySQL 各有拼写。 */
-    private final String replaceVerb;
-
-    /** 缺席才插入的动词（claim 原语用）：sqlite 与 MySQL 各有拼写。 */
-    private final String ignoreVerb;
-
-    /**
-     * @param replaceVerb {@code "INSERT OR REPLACE"}（sqlite）或
-     *                    {@code "REPLACE"}（MySQL），SQL 里后接 {@code INTO}
-     * @param ignoreVerb  {@code "INSERT OR IGNORE"}（sqlite）或
-     *                    {@code "INSERT IGNORE"}（MySQL），SQL 里后接 {@code INTO}
-     */
-    protected AbstractSqlCoreStore(String replaceVerb, String ignoreVerb) {
-        this.replaceVerb = replaceVerb;
-        this.ignoreVerb = ignoreVerb;
-    }
-
     // ── 连接原语（子类实现） ────────────────────────────────────────
 
     /** 执行一条写语句，返回受影响行数；SQLException 由实现归一为运行时异常。 */
@@ -81,7 +64,7 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     /** 执行一条查询，返回按列顺序展开的行数组列表。 */
     protected abstract List<Object[]> fetchAll(String sql, Object... params);
 
-    /** epoch 秒 → 存储时间戳（sqlite 是微秒 ISO 文本；MySQL 是 LocalDateTime）。 */
+    /** epoch 秒 → 存储时间戳（MySQL 是 LocalDateTime）。 */
     protected abstract Object toSqlTs(double epochSeconds);
 
     /** 存储时间戳 → epoch 秒；解析失败按当前时间兜底并记 WARNING。 */
@@ -95,8 +78,8 @@ abstract class AbstractSqlCoreStore implements CoreStore {
         for (int i = 0; i < columns.length; i++) {
             marks.add("?");
         }
-        return "%s INTO %s (%s) VALUES (%s)".formatted(
-                replaceVerb, table, String.join(", ", columns), marks);
+        return "REPLACE INTO %s (%s) VALUES (%s)".formatted(
+                table, String.join(", ", columns), marks);
     }
 
     /** 缺席才插入的 SQL（claim 原语第一步；属主判定交给后面的条件 UPDATE）。 */
@@ -105,8 +88,8 @@ abstract class AbstractSqlCoreStore implements CoreStore {
         for (int i = 0; i < columns.length; i++) {
             marks.add("?");
         }
-        return "%s INTO %s (%s) VALUES (%s)".formatted(
-                ignoreVerb, table, String.join(", ", columns), marks);
+        return "INSERT IGNORE INTO %s (%s) VALUES (%s)".formatted(
+                table, String.join(", ", columns), marks);
     }
 
     /** 绑定参数（全部用 setObject：本仓储的参数只会是字符串/数值/时间）。 */
@@ -123,9 +106,10 @@ abstract class AbstractSqlCoreStore implements CoreStore {
         return LocalDateTime.ofInstant(Instant.ofEpochSecond(whole, nanos), ZoneId.systemDefault());
     }
 
-    /** LocalDateTime → epoch 秒（对应 Python datetime.timestamp()）。 */
+    /** LocalDateTime → epoch 秒（对应 Python datetime.timestamp()，微秒精度）。 */
     static double toEpochSeconds(LocalDateTime dateTime) {
-        return dateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() / 1000.0;
+        Instant instant = dateTime.atZone(ZoneId.systemDefault()).toInstant();
+        return instant.getEpochSecond() + instant.getNano() / 1_000_000_000.0;
     }
 
     /** 当前时刻的 epoch 秒（对应 Python time.time()）。 */
@@ -217,7 +201,7 @@ abstract class AbstractSqlCoreStore implements CoreStore {
     @Override
     public ThreadIndexRecord claimThreadIndex(ThreadIndexRecord entry) {
         // 三条单语句各自原子（连接原语每语句独立提交）：并发首发同一
-        // 线程时 INSERT [OR] IGNORE 只有一家生效，输家的 UPDATE 匹配
+        // 线程时 INSERT IGNORE 只有一家生效，输家的 UPDATE 匹配
         // 0 行、SELECT 读到赢家的行——属主永远不会被翻转。不用
         // ON DUPLICATE KEY UPDATE ... WHERE：MySQL 5.7 不支持条件写法。
         // T3：SELECT 读空（并发删除落在 INSERT 与 SELECT 之间）时重试一次
@@ -282,19 +266,24 @@ abstract class AbstractSqlCoreStore implements CoreStore {
 
     // ── 计划快照（plan_snapshots；M10 跨轮延续） ────────────────────
 
+    /** plan_snapshots 写入列清单：{@code cursor} 是 MySQL 8.0.3+ 保留字，必须反引号。 */
+    static final List<String> PLAN_SAVE_COLUMNS = List.of(
+            "thread_id", "module", "tasks_json", "`cursor`", "replans", "updated_at");
+
+    /** plan_snapshots 读取 SQL：{@code cursor} 反引号与 DDL/DML 保持一致。 */
+    static final String PLAN_SELECT_SQL =
+            "SELECT module, tasks_json, `cursor`, replans FROM plan_snapshots WHERE thread_id = ?";
+
     @Override
     public void savePlan(String threadId, String module, List<Map<String, Object>> tasks,
                          int cursor, int replans) {
-        execute(replaceInto("plan_snapshots",
-                        "thread_id", "module", "tasks_json", "cursor", "replans", "updated_at"),
+        execute(replaceInto("plan_snapshots", PLAN_SAVE_COLUMNS.toArray(String[]::new)),
                 threadId, module, writeTasksJson(tasks), cursor, replans, toSqlTs(epochNow()));
     }
 
     @Override
     public Map<String, Object> getPlan(String threadId) {
-        List<Object[]> rows = fetchAll(
-                "SELECT module, tasks_json, cursor, replans FROM plan_snapshots WHERE thread_id = ?",
-                threadId);
+        List<Object[]> rows = fetchAll(PLAN_SELECT_SQL, threadId);
         if (rows.isEmpty()) {
             return null;
         }
@@ -424,8 +413,7 @@ abstract class AbstractSqlCoreStore implements CoreStore {
             return 0;
         }
         // IN 子句逐节点展开占位符（对应 Python 实现）。节点数受树规模约束
-        // （一次删除的子树），sqlite 变量上限的旧驱动（999）对千节点子树
-        // 分批执行兜底。
+        // （一次删除的子树），分批执行兜底旧驱动的变量上限。
         int affected = 0;
         Object marker = deleted ? toSqlTs(epochNow()) : null;
         for (int from = 0; from < nodeIds.size(); from += 500) {

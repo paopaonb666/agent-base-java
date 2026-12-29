@@ -40,7 +40,6 @@ public final class MysqlCoreStore extends AbstractSqlCoreStore {
 
     /** 复用 CheckpointerSettings 的 MySQL 参数（与对话状态同一服务器）。 */
     public MysqlCoreStore(Settings.CheckpointerSettings s) {
-        super("REPLACE", "INSERT IGNORE");
         // A-5：URL 规范串单源 MySqlPools.jdbcUrl（此前内联同参串，杜绝漂移）。
         this.url = MySqlPools.jdbcUrl(s.mysqlHost, s.mysqlPort, s.mysqlDatabase);
         this.user = s.mysqlUser;
@@ -64,7 +63,58 @@ public final class MysqlCoreStore extends AbstractSqlCoreStore {
                 st.execute(ddl);
             }
         }
+        // 对齐 Python alembic 0011/0012：声明式迁移记录到 core_schema_versions，
+        // 已应用的跳过；语句幂等，全新库与存量库都能安全执行。
+        SchemaMigrations.apply("core", new MysqlMigrationExecutor(conn),
+                CoreStoreDdl.MYSQL_MIGRATIONS, LOG);
         tableReady = true;
+    }
+
+    /** MySQL 方言的迁移执行通道（连接为本次操作私有）。 */
+    private static final class MysqlMigrationExecutor implements SchemaMigrations.Executor {
+        private final Connection conn;
+
+        MysqlMigrationExecutor(Connection conn) {
+            this.conn = conn;
+        }
+
+        @Override
+        public void ensureVersionsTable(String table) throws SQLException {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE IF NOT EXISTS `" + table + "` ("
+                        + "`id` VARCHAR(128) NOT NULL, "
+                        + "`applied_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                        + "PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            }
+        }
+
+        @Override
+        public void recordVersion(String table, String id) throws SQLException {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT IGNORE INTO `" + table + "` (`id`) VALUES (?)")) {
+                ps.setString(1, id);
+                ps.executeUpdate();
+            }
+        }
+
+        @Override
+        public List<String> appliedVersions(String table) throws SQLException {
+            List<String> ids = new ArrayList<>();
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT `id` FROM `" + table + "`")) {
+                while (rs.next()) {
+                    ids.add(rs.getString(1));
+                }
+            }
+            return ids;
+        }
+
+        @Override
+        public void execute(String sql) throws SQLException {
+            try (Statement st = conn.createStatement()) {
+                st.execute(sql);
+            }
+        }
     }
 
     @Override
@@ -115,7 +165,9 @@ public final class MysqlCoreStore extends AbstractSqlCoreStore {
             return toEpochSeconds(dateTime);
         }
         if (value instanceof java.sql.Timestamp timestamp) {
-            return timestamp.getTime() / 1000.0;
+            // 与记忆包 MySQL 后端同口径：经 LocalDateTime 走微秒转换，
+            // 避免 Timestamp.getTime() 的毫秒截断（#301 同病）。
+            return toEpochSeconds(timestamp.toLocalDateTime());
         }
         try {
             return toEpochSeconds(LocalDateTime.parse(String.valueOf(value), FLEX_TS));

@@ -46,7 +46,7 @@ public final class Settings {
     /** 基座知道如何装配的 openai 兼容 provider（仅用于防止配置拼写错误）。 */
     public static final Set<String> KNOWN_PROVIDERS = Set.of("deepseek", "zhipu", "openai-compatible");
     /** 基座识别的 checkpointer 后端。 */
-    public static final Set<String> KNOWN_CHECKPOINTER_BACKENDS = Set.of("memory", "sqlite", "mysql");
+    public static final Set<String> KNOWN_CHECKPOINTER_BACKENDS = Set.of("memory", "mysql");
     /**
      * 注册表全部工具名（与 Python 注册表的键集一致，含未迁移条目）。
      * #103：名单单源下放到 Settings——TOOLKIT_ENABLED 在配置期即校验，
@@ -62,6 +62,18 @@ public final class Settings {
      */
     public static final Set<String> KNOWN_SEARCH_ENGINES = Set.of("tavily");
     public static final Set<String> KNOWN_ENVIRONMENTS = Set.of("development", "production");
+    /** 基座知道如何装配的日志外送队列后端（ADR-015）。 */
+    public static final Set<String> KNOWN_LOG_QUEUE_BACKENDS = Set.of("rabbitmq");
+    /** LOG_QUEUE_URL 的合法 scheme 白名单（对齐 Python KNOWN_LOG_QUEUE_URL_SCHEMES）。 */
+    public static final Set<String> KNOWN_LOG_QUEUE_URL_SCHEMES = Set.of("amqp", "amqps");
+    /** 交换机 / 队列名：AMQP 0-9-1 的合法字符集与长度上限。 */
+    private static final java.util.regex.Pattern LOG_QUEUE_NAME_RE =
+            java.util.regex.Pattern.compile("[A-Za-z0-9._-]{1,64}");
+    /** vhost 名：允许路径分隔符（默认 vhost 是 "/"），空串表示沿用 URL 内嵌的。 */
+    private static final java.util.regex.Pattern LOG_QUEUE_VHOST_RE =
+            java.util.regex.Pattern.compile("[A-Za-z0-9._/-]{1,64}");
+    /** ``amq.`` 前缀是 RabbitMQ 保留给预声明拓扑的命名空间，应用不得占用。 */
+    private static final String LOG_QUEUE_RESERVED_PREFIX = "amq.";
     /** 记忆形成管线的模型分派档位（MEMORY_PIPELINE_PROFILE 的合法取值）。 */
     public static final Set<String> KNOWN_PIPELINE_PROFILES = Set.of("split", "all_main", "all_fast");
     /** 常见 OpenAI 兼容 provider 的 host（#110：base_url 缺 /v1 的启动期提示用）。 */
@@ -135,6 +147,7 @@ public final class Settings {
     public final SchedulerSettings scheduler = new SchedulerSettings();
     public final RetentionSettings retention = new RetentionSettings();
     public final ObservabilitySettings observability = new ObservabilitySettings();
+    public final LogQueueSettings logQueue = new LogQueueSettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
 
@@ -222,8 +235,7 @@ public final class Settings {
 
     /** 对话状态（checkpointer）配置节：env 前缀 {@code CHECKPOINTER_}。 */
     public static final class CheckpointerSettings {
-        public String backend = "sqlite";
-        public String sqlitePath = "./agent_base_state.db";
+        public String backend = "mysql";
         public String mysqlHost = "127.0.0.1";
         public int mysqlPort = 3306;
         public String mysqlUser = "root";
@@ -333,6 +345,8 @@ public final class Settings {
         public int embeddingDims = 1024;
         public int embeddingBatchSize = 16;
         public double embeddingTimeoutSeconds = 10.0;
+        /** 单条查询向量的缓存条数上限（perf B3）：命中即省一次远端往返；0 = 关闭。 */
+        public int embeddingCacheSize = 2048;
         public int recallTopK = 6;
         /** 召回最低分阈值（0..1）：低于该分数的候选不召回。 */
         public double recallMinScore = 0.5;
@@ -410,14 +424,14 @@ public final class Settings {
         /**
          * 向量下推（#324/旧 #35）：启用后召回的混合打分候选池 = 向量 KNN
          * top-100 ∪ 无向量候选（检索容量天花板的结构性出口）。默认关闭
-         * ——全量打分语义不变；sqlite-vec 真下推（#323）就绪后按需打开。
+         * ——全量打分语义不变；外置向量库真下推（#323）就绪后按需打开。
          */
         public boolean vectorPushdown = false;
         /**
          * 关键词下推（#326/327/旧 #36）：启用后召回候选池先经
          * {@code MemoryStore.searchMemoryIds} 的关键词 top-200 收窄——
-         * sqlite 走 FTS5 bigram 表、MySQL 走 ngram FULLTEXT（Java 单边
-         * 增强，Python 侧无下推）。默认关闭——全量打分语义不变；与
+         * MySQL 走 ngram FULLTEXT（Java 单边增强，Python 侧无下推）。
+         * 默认关闭——全量打分语义不变；与
          * vectorPushdown 独立（可只开一个，都开时候选池 = 两者并集）。
          */
         public boolean bm25Pushdown = false;
@@ -600,6 +614,85 @@ public final class Settings {
         public boolean logJson = false;
         /** /health 是否真实探测 LLM 端点可达性（会打真实网络，默认关闭）。 */
         public boolean healthProbeModel = false;
+    }
+
+    /**
+     * 日志外送队列配置节：env 前缀 {@code LOG_QUEUE_}（ADR-015）。
+     *
+     * <p>队列只做日志外送——单向、尽力而为、默认关闭、不是任务系统（ADR-007
+     * 的进程内调度器不变）。与 Redis 的"启用即承诺"相反：启用后连不上
+     * RabbitMQ <b>不</b>阻塞启动，后台线程自动重连、{@code /health} 报
+     * {@code error}——日志是旁路数据，不应让它决定服务能否提供服务。
+     */
+    public static final class LogQueueSettings {
+        public boolean enabled = false;
+        public String backend = "rabbitmq";
+        /**
+         * 连接串（amqp:// | amqps:// TLS）。密码既可内嵌在 URL，也可用独立的
+         * LOG_QUEUE_PASSWORD（两者都配时 LOG_QUEUE_PASSWORD 优先）。类型是
+         * Secret 而不是 String：诊断导出与 toString 不泄露内嵌密码（护栏：
+         * 含密码的 URL 不进任何日志、错误信息或文档）。
+         */
+        public Secret url = Secret.of("amqp://agentbase:agentbase@127.0.0.1:5672/%2F");
+        public Secret password = Secret.of("");
+        public String exchange = "agent-base.logs";
+        public String queue = "agent-base.logs.app";
+        /** 非空时覆盖 URL 内嵌的 vhost（多环境隔离，见部署文档）。 */
+        public String vhost = "";
+        /** 进程内有界队列容量：满了之后新日志计数丢弃，绝不阻塞调用线程。 */
+        public int queueSize = 10_000;
+        public int batchSize = 200;
+        public double flushIntervalSeconds = 0.5;
+        public double reconnectMaxSeconds = 30.0;
+        public double drainTimeoutSeconds = 5.0;
+        /** 日志文件保留天数（WP3 条目 73）：0 = 关闭（默认）；>0 时清理早于该天数的文件。 */
+        public int retentionDays = 0;
+
+        /** 实际生效的密码：LOG_QUEUE_PASSWORD 非空时优先，否则取 URL 内嵌的。 */
+        public String effectivePassword() {
+            String explicit = password.value();
+            if (explicit != null && !explicit.isEmpty()) {
+                return explicit;
+            }
+            return urlPassword(url.value());
+        }
+    }
+
+    /** 取出连接串里内嵌的密码（无则空串）；只供占位密码校验比对用，绝不写进报错或日志。 */
+    private static String urlPassword(String url) {
+        try {
+            java.net.URI uri = java.net.URI.create(url);
+            String raw = uri.getRawUserInfo();
+            if (raw == null) {
+                return "";
+            }
+            int colon = raw.indexOf(':');
+            if (colon < 0) {
+                return "";
+            }
+            return percentDecode(raw.substring(colon + 1));
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static String percentDecode(String value) {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '%' && i + 2 < value.length()) {
+                int hi = Character.digit(value.charAt(i + 1), 16);
+                int lo = Character.digit(value.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    bytes.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            byte[] raw = String.valueOf(c).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            bytes.write(raw, 0, raw.length);
+        }
+        return bytes.toString(java.nio.charset.StandardCharsets.UTF_8);
     }
 
     /** MCP 工具来源配置节：env 前缀 {@code MCP_}（stdio 先行，见 toolkit/mcp）。 */
@@ -847,7 +940,7 @@ public final class Settings {
     private static final Set<String> SECTION_NAMES = Set.of(
             "llm", "llm_fast", "mcp", "checkpointer", "redis", "toolkit", "search",
             "doc_parse", "scheduler", "memory", "planner", "miner", "task_routing",
-            "observability", "retention");
+            "observability", "retention", "log_queue");
 
     static Map<String, Map<String, String>> liftLegacyFlatFields(Map<String, String> data) {
         // 有序：前缀匹配按声明顺序（llm_fast_ 先于 llm_）。
@@ -873,6 +966,7 @@ public final class Settings {
                 Map.entry("task_routing_", "task_routing"),
                 Map.entry("scheduler_", "scheduler"),
                 Map.entry("retention_", "retention"),
+                Map.entry("log_queue_", "log_queue"),
                 Map.entry("log_json", "observability"),
                 Map.entry("health_probe_model", "observability"));
         // TOOL_*/观测整键迁移到节内的新名字。
@@ -1011,6 +1105,7 @@ public final class Settings {
                 case "scheduler" -> applyScheduler(s, vals);
                 case "retention" -> applyRetention(s, vals);
                 case "observability" -> applyObservability(s, vals);
+                case "log_queue" -> applyLogQueue(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
                 default -> { /* 未知节忽略（extra=ignore） */ }
@@ -1317,17 +1412,17 @@ public final class Settings {
         if (v.containsKey("backend")) {
             String value = v.get("backend");
             if (!KNOWN_CHECKPOINTER_BACKENDS.contains(value)) {
+                if ("sqlite".equals(value)) {
+                    // 用户 .env 里留着旧值时的迁移指引（ADR-016，Breaking）。
+                    throw new SettingsError(
+                            "CHECKPOINTER_BACKEND='sqlite' was removed in ADR-016; "
+                                    + "set CHECKPOINTER_BACKEND=mysql and configure CHECKPOINTER_MYSQL_*, "
+                                    + "see docs/deployment.md (existing SQLite data is not migrated)");
+                }
                 throw new SettingsError("unknown CHECKPOINTER_BACKEND '%s'; expected one of %s"
                         .formatted(value, sorted(KNOWN_CHECKPOINTER_BACKENDS)));
             }
             t.backend = value;
-        }
-        if (v.containsKey("sqlite_path")) {
-            String value = v.get("sqlite_path");
-            if (value == null || value.strip().isEmpty()) {
-                throw new SettingsError("CHECKPOINTER_SQLITE_PATH must not be empty");
-            }
-            t.sqlitePath = value;
         }
         if (v.containsKey("mysql_host")) t.mysqlHost = v.get("mysql_host");
         if (v.containsKey("mysql_port")) t.mysqlPort = requireInt("mysql_port", v.get("mysql_port"));
@@ -1552,6 +1647,11 @@ public final class Settings {
             double value = requireFloat("embedding_timeout_seconds", v.get("embedding_timeout_seconds"));
             if (!(value > 0)) throw new SettingsError("embedding_timeout_seconds must be > 0, got %s".formatted(value));
             t.embeddingTimeoutSeconds = value;
+        }
+        if (v.containsKey("embedding_cache_size")) {
+            int value = requireInt("embedding_cache_size", v.get("embedding_cache_size"));
+            if (value < 0) throw new SettingsError("MEMORY_EMBEDDING_CACHE_SIZE must be >= 0, got %d".formatted(value));
+            t.embeddingCacheSize = value;
         }
         if (v.containsKey("recall_top_k")) {
             int value = requireInt("recall_top_k", v.get("recall_top_k"));
@@ -1894,6 +1994,95 @@ public final class Settings {
         if (v.containsKey("health_probe_model")) t.healthProbeModel = requireBool("health_probe_model", v.get("health_probe_model"));
     }
 
+    private static void applyLogQueue(Settings s, Map<String, String> v) {
+        LogQueueSettings t = s.logQueue;
+        if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
+        if (v.containsKey("backend")) {
+            String value = requireStr("backend", v.get("backend"));
+            if (!KNOWN_LOG_QUEUE_BACKENDS.contains(value)) {
+                throw new SettingsError("unknown LOG_QUEUE_BACKEND '%s'; expected one of %s"
+                        .formatted(value, sorted(KNOWN_LOG_QUEUE_BACKENDS)));
+            }
+            t.backend = value;
+        }
+        if (v.containsKey("url")) {
+            String raw = requireStr("url", v.get("url"));
+            String scheme = raw.contains("://")
+                    ? raw.substring(0, raw.indexOf("://")).toLowerCase(Locale.ROOT) : "";
+            if (!KNOWN_LOG_QUEUE_URL_SCHEMES.contains(scheme)) {
+                // 只报 scheme、不回显 URL：URL 可能内嵌密码（护栏）。
+                throw new SettingsError(
+                        "LOG_QUEUE_URL must start with one of %s://, got scheme '%s'"
+                                .formatted(sorted(KNOWN_LOG_QUEUE_URL_SCHEMES), scheme));
+            }
+            t.url = Secret.of(raw);
+        }
+        if (v.containsKey("password")) t.password = Secret.of(v.get("password"));
+        if (v.containsKey("exchange")) t.exchange = validateLogQueueName("LOG_QUEUE_EXCHANGE", v.get("exchange"));
+        if (v.containsKey("queue")) t.queue = validateLogQueueName("LOG_QUEUE_QUEUE", v.get("queue"));
+        if (v.containsKey("vhost")) {
+            String value = requireStr("vhost", v.get("vhost"));
+            if (!value.isEmpty() && !LOG_QUEUE_VHOST_RE.matcher(value).matches()) {
+                throw new SettingsError("LOG_QUEUE_VHOST must match '%s', got '%s'"
+                        .formatted(LOG_QUEUE_VHOST_RE.pattern(), value));
+            }
+            t.vhost = value;
+        }
+        if (v.containsKey("queue_size")) {
+            int value = requireInt("queue_size", v.get("queue_size"));
+            if (value < 1) throw new SettingsError("LOG_QUEUE_QUEUE_SIZE must be >= 1, got %d".formatted(value));
+            t.queueSize = value;
+        }
+        if (v.containsKey("batch_size")) {
+            int value = requireInt("batch_size", v.get("batch_size"));
+            if (value < 1) throw new SettingsError("LOG_QUEUE_BATCH_SIZE must be >= 1, got %d".formatted(value));
+            t.batchSize = value;
+        }
+        if (v.containsKey("flush_interval_seconds")) {
+            t.flushIntervalSeconds = requirePositiveSeconds("LOG_QUEUE_FLUSH_INTERVAL_SECONDS",
+                    v.get("flush_interval_seconds"));
+        }
+        if (v.containsKey("reconnect_max_seconds")) {
+            t.reconnectMaxSeconds = requirePositiveSeconds("LOG_QUEUE_RECONNECT_MAX_SECONDS",
+                    v.get("reconnect_max_seconds"));
+        }
+        if (v.containsKey("drain_timeout_seconds")) {
+            t.drainTimeoutSeconds = requirePositiveSeconds("LOG_QUEUE_DRAIN_TIMEOUT_SECONDS",
+                    v.get("drain_timeout_seconds"));
+        }
+        if (v.containsKey("retention_days")) {
+            int value = requireInt("retention_days", v.get("retention_days"));
+            if (value < 0) throw new SettingsError("LOG_QUEUE_RETENTION_DAYS must be >= 0, got %d".formatted(value));
+            t.retentionDays = value;
+        }
+    }
+
+    private static double requirePositiveSeconds(String envName, String value) {
+        double parsed;
+        try {
+            parsed = Double.parseDouble(value == null ? "" : value.trim());
+        } catch (NumberFormatException e) {
+            throw new SettingsError("%s must be a number, got '%s'".formatted(envName, value));
+        }
+        if (!(parsed > 0) || !Double.isFinite(parsed)) {
+            throw new SettingsError("%s must be finite and > 0".formatted(envName));
+        }
+        return parsed;
+    }
+
+    private static String validateLogQueueName(String envName, String value) {
+        String raw = requireStr(envName.toLowerCase(Locale.ROOT), value);
+        if (!LOG_QUEUE_NAME_RE.matcher(raw).matches()) {
+            throw new SettingsError("%s must match '%s', got '%s'"
+                    .formatted(envName, LOG_QUEUE_NAME_RE.pattern(), raw));
+        }
+        if (raw.startsWith(LOG_QUEUE_RESERVED_PREFIX)) {
+            throw new SettingsError("%s must not start with '%s' (reserved for RabbitMQ pre-declared entities)"
+                    .formatted(envName, LOG_QUEUE_RESERVED_PREFIX));
+        }
+        return raw;
+    }
+
     private static void applyMcp(Settings s, Map<String, String> v) {
         McpSettings t = s.mcp;
         if (v.containsKey("enabled")) t.enabled = requireBool("enabled", v.get("enabled"));
@@ -1997,6 +2186,15 @@ public final class Settings {
                 throw new SettingsError("%s required in production with CHECKPOINTER_BACKEND=mysql"
                         .formatted(String.join(", ", missing)));
             }
+        }
+        // 日志外送队列（ADR-015）：启用时不得沿用仓库自带的占位密码
+        // （有效密码 = LOG_QUEUE_PASSWORD，为空则取 URL 内嵌的）。比对结果
+        // 只决定通过与否，报错里不出现密码本身。
+        if (logQueue.enabled && "agentbase".equals(logQueue.effectivePassword())) {
+            throw new SettingsError(
+                    "LOG_QUEUE_PASSWORD must not be the placeholder value in production "
+                            + "(ENV=production) when LOG_QUEUE_ENABLED=true; set a real password "
+                            + "that matches the broker's");
         }
     }
 

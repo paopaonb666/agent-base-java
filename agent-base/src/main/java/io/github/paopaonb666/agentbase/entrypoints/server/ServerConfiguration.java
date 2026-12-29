@@ -42,9 +42,11 @@ public class ServerConfiguration {
 
     @Bean(destroyMethod = "close")
     public AgentRuntime agentRuntime(Settings settings) {
-        Observability.setupLogging(settings.observability.logJson);
+        AgentRuntime runtime = AgentRuntime.create(settings);
+        Observability.setupLogging(settings.observability.logJson,
+                runtime.logQueue() == null ? null : runtime.logQueue().appender());
         Observability.logTracingConfig();
-        return AgentRuntime.create(settings);
+        return runtime;
     }
 
     /**

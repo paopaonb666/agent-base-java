@@ -1,12 +1,7 @@
 package io.github.paopaonb666.agentbase.memory.store;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 
@@ -20,118 +15,52 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 记忆存储层后端的全协议往返测试：临时 sqlite 文件库与进程内字典后端跑
- * 同一套断言（六张表核心路径：upsert/get/list 过滤/touch/delete/version/
- * ops/chunks 计数/deleteForThread 保留 memories + deleteMemoriesForThread
- * 显式清理），对应 Python 侧三个后端实现的行为契约。
+ * 记忆存储层后端的全协议往返测试：H2 MySQL 兼容模式（测试专用）与进程内
+ * 字典后端跑同一套断言（六张表核心路径：upsert/get/list 过滤/touch/delete/
+ * version/ops/chunks 计数/deleteForThread 保留 memories +
+ * deleteMemoriesForThread 显式清理），对应 Python 侧后端实现的行为契约。
+ * ADR-016 移除 SQLite 后端后，SQL 层测试改用 H2 覆盖 AbstractSqlMemoryStore。
  */
 class MemoryStoreBackendTest {
 
     private static final String USER = "u1";
 
-    @TempDir
-    Path tempDir;
-
-    // ── 后端 ×1：sqlite（临时文件库） ────────────────────────────────
+    // ── 后端 ×1：H2（MySQL 兼容模式，测试专用） ──────────────────────
 
     @Test
-    void sqliteBackendFullProtocol() {
-        Path db = tempDir.resolve("memory-" + System.nanoTime() + ".db");
-        try (SqliteMemoryStore store = new SqliteMemoryStore(db.toString())) {
+    void h2BackendFullProtocol() {
+        try (H2MemoryStore store = new H2MemoryStore()) {
             runFullProtocol(store);
         }
     }
 
     @Test
-    void sqliteCreatesRetrievalIndexOnMemories() throws Exception {
-        // #159：检索主路径 WHERE user_id=? ORDER BY updated_at DESC 需要
-        // (user_id, updated_at) 索引——建库即建，且重开幂等（存量库下次
-        // 打开自动补齐）。
-        Path db = tempDir.resolve("idx-" + System.nanoTime() + ".db");
-        try (SqliteMemoryStore store = new SqliteMemoryStore(db.toString())) {
-            assertTrue(indexExists(db, "idx_mem_user_updated"));
-        }
-        try (SqliteMemoryStore store = new SqliteMemoryStore(db.toString())) {
-            assertTrue(indexExists(db, "idx_mem_user_updated"));
-        }
+    void mysqlDdlIncludesRetrievalIndexesAndOffsetsColumn() {
+        String all = String.join("\n", MemoryDdl.MYSQL_DDLS);
+        assertTrue(all.contains("idx_mem_user_updated"));
+        assertTrue(all.contains("idx_ops_user_created"));
+        assertTrue(all.contains("offsets_json"));
+        assertTrue(MemoryDdl.MYSQL_FULLTEXT_MEM_CONTENT.contains("WITH PARSER ngram"));
     }
 
     @Test
-    void sqliteCreatesOpsAuditIndexOnMemoryOps() throws Exception {
-        // #160：审计主路径 WHERE user_id=? ORDER BY created_at DESC 需要
-        // (user_id, created_at) 索引——索引清单与 002 迁移双路径幂等收敛，
-        // 重开不重复建。
-        Path db = tempDir.resolve("idx-ops-" + System.nanoTime() + ".db");
-        try (SqliteMemoryStore store = new SqliteMemoryStore(db.toString())) {
-            assertTrue(indexExists(db, "idx_ops_user_created"));
-        }
-        try (SqliteMemoryStore store = new SqliteMemoryStore(db.toString())) {
-            assertTrue(indexExists(db, "idx_ops_user_created"));
-        }
-    }
-
-    private static boolean indexExists(Path db, String name) throws Exception {
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-             Statement st = conn.createStatement();
-             var rs = st.executeQuery("SELECT COUNT(*) FROM sqlite_master "
-                     + "WHERE type='index' AND name='" + name + "'")) {
-            rs.next();
-            return rs.getInt(1) > 0;
-        }
-    }
-
-    @Test
-    void corruptedTagsColumnDegradesToEmptyWithRowIntact() throws Exception {
+    void corruptedTagsColumnDegradesToEmptyWithRowIntact() {
         // #169：畸形 tags_json 按空处理但行不丢——之前静默退化无告警，
         // 现在存储层 WARN（含 memory_id，日志侧验证）。
-        Path db = tempDir.resolve("tags-" + System.nanoTime() + ".db");
-        try (SqliteMemoryStore store = new SqliteMemoryStore(db.toString())) {
+        try (H2MemoryStore store = new H2MemoryStore()) {
             // 绕过写路径校验直接注入存量坏数据。
-            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-                 Statement st = conn.createStatement()) {
-                st.execute("""
-                        INSERT INTO memories (memory_id, user_id, agent_id, kind, content,
-                          tags_json, salience, status, source_thread_id, source_refs_json,
-                          created_at, updated_at, access_count)
-                        VALUES ('mbad', 'u1', 'chat', 'semantic', '坏标签行',
-                          'not-json', 0.5, 'active', '', '[{"ref":"a"}]', 1.0, 1.0, 0)
-                        """);
-            }
+            store.execute("""
+                    INSERT INTO memories (memory_id, user_id, agent_id, kind, content,
+                      tags_json, salience, status, source_thread_id, source_refs_json,
+                      created_at, updated_at, access_count)
+                    VALUES ('mbad', 'u1', 'chat', 'semantic', '坏标签行',
+                      'not-json', 0.5, 'active', '', '[{"ref":"a"}]', ?, ?, 0)
+                    """, new java.sql.Timestamp(1000L), new java.sql.Timestamp(1000L));
             Models.MemoryRecord got = store.getMemory("mbad");
             assertEquals("坏标签行", got.content());
             assertEquals(List.of(), got.tags(), "畸形 tags 按空处理，行不丢");
             // 源引用列合法 JSON 不受影响（同口径解析）。
             assertEquals(1, got.sourceRefs().size());
-        }
-    }
-
-    /** 旧库补列：缺 offsets_json 列的 doc_chunks 在打开时被补上（M7 自迁移）。 */
-    @Test
-    void sqliteLegacyDbAddsOffsetsColumn() throws Exception {
-        Path db = tempDir.resolve("legacy-" + System.nanoTime() + ".db");
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
-             Statement st = conn.createStatement()) {
-            // M7 之前的旧表形态：没有 offsets_json 列。
-            st.execute("""
-                    CREATE TABLE doc_chunks (
-                      chunk_id VARCHAR(40) PRIMARY KEY,
-                      file_id VARCHAR(32) NOT NULL,
-                      thread_id VARCHAR(190) NOT NULL DEFAULT '',
-                      user_id VARCHAR(64) NOT NULL,
-                      agent_id VARCHAR(64) NOT NULL DEFAULT '',
-                      ordinal INTEGER NOT NULL DEFAULT 0,
-                      text TEXT NOT NULL,
-                      embedding BLOB,
-                      embedding_dim INTEGER,
-                      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                    )""");
-        }
-        try (SqliteMemoryStore store = new SqliteMemoryStore(db.toString())) {
-            store.putChunks(List.of(new Models.DocChunk("c1", "f1", "t", USER, "chat", 0, "正文")));
-            List<Models.DocChunk> chunks = store.listChunks(USER, null, null, 10);
-            assertEquals(1, chunks.size());
-            // 补列后旧行 offsets 为 NULL → 解码为空表（前端降级纯卡片视图）。
-            assertTrue(chunks.get(0).offsets().isEmpty());
         }
     }
 
@@ -151,8 +80,10 @@ class MemoryStoreBackendTest {
         settings.checkpointer.backend = "memory";
         assertInstanceOf(InMemoryMemoryStore.class, MemoryStores.build(settings));
 
-        // 未知后端：不抛错，返回 null（memory store 禁用）。
+        // 未知后端（含已移除的 sqlite）：不抛错，返回 null（memory store 禁用）。
         settings.checkpointer.backend = "does-not-exist";
+        assertNull(MemoryStores.build(settings));
+        settings.checkpointer.backend = "sqlite";
         assertNull(MemoryStores.build(settings));
     }
 
@@ -537,7 +468,7 @@ class MemoryStoreBackendTest {
     }
 
     // ── 线程级联：#172 deleteMemoriesForThread 只删命中线程 ──────────
-    // sqlite 覆盖 AbstractSqlMemoryStore 共享 DML（MySQL 后端同语句无需
+    // H2 覆盖 AbstractSqlMemoryStore 共享 DML（MySQL 后端同语句无需
     // 另测）；InMemory 后端同语义独立断言——两个实现跑同一段。
 
     private static void deleteMemoriesForThreadPurgesOnlyThatThread(MemoryStore store) {

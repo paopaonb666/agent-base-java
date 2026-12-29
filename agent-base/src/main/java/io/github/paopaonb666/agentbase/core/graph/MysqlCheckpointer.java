@@ -115,9 +115,8 @@ public final class MysqlCheckpointer implements Checkpointer {
                         return null;
                     }
                     // 分类解析（#200/#235）：损坏/未知版本返回 null 当缺失，
-                    // 但 ERROR 可见（MySQL 侧隔离表随后续迁移机制一起做；
-                    // 与 sqlite quarantine 的口径分化已登记差异表 §一——
-                    // A-7/审查 P2-7）。
+                    // 但 ERROR 可见（MySQL 侧无隔离表，原行保留；sqlite 后端
+                    // 已按 ADR-016 移除，差异登记在差异表 §一）。
                     String raw = rs.getString(1);
                     GraphStateJson.ParseResult parsed = GraphStateJson.fromJsonDetail(raw);
                     if (GraphStateJson.ParseResult.OK.equals(parsed.kind())) {

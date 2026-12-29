@@ -19,6 +19,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -81,7 +82,7 @@ class ThreadDataPurgerTest {
         order.verify(index).listNodes("chat:t1", false);
         order.verify(index).deleteNodesForThread("chat:t1");
         order.verify(index).deletePlan("chat:t1");
-        order.verify(memory).purgeThread("chat:t1");
+        order.verify(memory).purgeThread("chat:t1", false);
         order.verify(index).deleteThreadIndex("chat:t1");
     }
 
@@ -114,7 +115,16 @@ class ThreadDataPurgerTest {
         verify(checkpointer, never()).deleteThread(anyString());
         verify(fileStore, never()).deleteForThread(anyString());
         verify(index, never()).deleteThreadIndex(anyString());
-        verify(memory, never()).purgeThread(anyString());
+        verify(memory, never()).purgeThread(anyString(), anyBoolean());
+    }
+
+    @Test
+    void purgeMemoriesFlagIsForwarded() throws Exception {
+        Checkpointer checkpointer = mock(Checkpointer.class);
+        AgentModule.MemoryServicePort memory = mock(AgentModule.MemoryServicePort.class);
+        AgentRuntime rt = runtime(Map.of(), checkpointer, null, memory, null, null);
+        ThreadDataPurger.purge(rt, "chat:t1", true);
+        verify(memory).purgeThread("chat:t1", true);
     }
 
     @Test

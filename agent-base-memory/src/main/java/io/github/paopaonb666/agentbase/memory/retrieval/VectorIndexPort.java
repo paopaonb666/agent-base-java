@@ -12,8 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ul>
  *   <li><b>默认实现</b> {@link BruteForceVectorIndex}：内存 Map + 全量
  *       余弦——与现实现语义等价（下推改造的基线）。</li>
- *   <li><b>可选实现</b>：sqlite-vec（#323：Maven Central 无 JDBC 构件，
- *       延后）/ 外置向量库（Qdrant/pgvector）。</li>
+ *   <li><b>可选实现</b>：外置向量库（Qdrant/pgvector；#323 延后）。</li>
  * </ul>
  *
  * <p>合并门槛（#325）：任何实现的 golden 召回回归

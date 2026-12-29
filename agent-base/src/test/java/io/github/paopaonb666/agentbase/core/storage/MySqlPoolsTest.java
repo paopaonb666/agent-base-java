@@ -42,7 +42,7 @@ class MySqlPoolsTest {
         // （迁移零行为变化）；四个连接参数齐全——裸 URL 在 MySQL 8 默认认证
         // （caching_sha2_password）下缺 allowPublicKeyRetrieval 会建连失败。
         assertEquals("jdbc:mysql://h:3306/db?useUnicode=true&characterEncoding=utf8"
-                        + "&allowPublicKeyRetrieval=true&useSSL=false",
+                        + "&allowPublicKeyRetrieval=true&useSSL=false&useAffectedRows=false",
                 MySqlPools.jdbcUrl("h", 3306, "db"));
     }
 }

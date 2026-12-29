@@ -23,18 +23,17 @@ import java.util.Map;
 import java.util.StringJoiner;
 
 /**
- * sqlite / MySQL 记忆后端共享的 DML 与行编解码（对应 Python 侧
+ * MySQL 记忆后端的 DML 与行编解码（对应 Python 侧
  * {@code agent_base_memory/store/sql_base.py} 的 {@code _SqlMemoryStoreBase}）。
  *
- * <p>所有 SQL 用 JDBC {@code ?} 占位符书写——sqlite 与 MySQL 的 JDBC 驱动
- * 都认 {@code ?}，无需 Python 侧 {@code ?} → {@code %s} 的执行前整体替换
- * （本项目语句不含字面问号的前提同样成立）。整行覆盖式写入沿用 sqlite 的
- * {@code INSERT OR REPLACE} / MySQL 的 {@code REPLACE INTO}——同为"遇冲突
- * 删旧插新"的原子语义，要求提供全列值。
+ * <p>所有 SQL 用 JDBC {@code ?} 占位符书写，无需 Python 侧 {@code ?} →
+ * {@code %s} 的执行前整体替换（本项目语句不含字面问号的前提同样成立）。
+ * 整行覆盖式写入用 MySQL 的 {@code REPLACE INTO}——"遇冲突删旧插新"的
+ * 原子语义，要求提供全列值。
  *
  * <p>子类只需提供四个连接原语（{@link #execute} / {@link #fetchAll} /
- * 时间戳互转 {@link #toSqlTs} / {@link #fromSqlTs}）、同秒并列的排序 tiebreak
- * 与建表自举；所有高层仓储方法全部在此共享。
+ * 时间戳互转 {@link #toSqlTs} / {@link #fromSqlTs}）与建表自举；所有高层
+ * 仓储方法全部在此共享。ADR-016 起 sqlite 后端已移除。
  *
  * <p><b>不移植 plan_snapshots</b>：Python 侧 sql_base.py 挂了
  * save_plan/get_plan/delete_plan 三个方法，Java 侧该表归基座
@@ -61,17 +60,6 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
     static final DateTimeFormatter TS_WRITE =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
 
-    /** 整行覆盖式 upsert 的动词：sqlite 与 MySQL 各有拼写。 */
-    private final String replaceVerb;
-
-    /**
-     * @param replaceVerb {@code "INSERT OR REPLACE"}（sqlite）或
-     *                    {@code "REPLACE"}（MySQL），SQL 里后接 {@code INTO}
-     */
-    protected AbstractSqlMemoryStore(String replaceVerb) {
-        this.replaceVerb = replaceVerb;
-    }
-
     // ── 连接原语（子类实现） ────────────────────────────────────────
 
     /** 执行一条写语句，返回受影响行数；SQLException 由实现归一为运行时异常。 */
@@ -80,29 +68,20 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
     /** 执行一条查询，返回按列顺序展开的行数组列表。 */
     protected abstract List<Object[]> fetchAll(String sql, Object... params);
 
-    /** epoch 秒 → 存储时间戳（sqlite 是微秒 ISO 文本；MySQL 是 LocalDateTime）。 */
+    /** epoch 秒 → 存储时间戳（MySQL 是 LocalDateTime）。 */
     protected abstract Object toSqlTs(double epochSeconds);
 
     /** 存储时间戳 → epoch 秒；解析失败按当前时间兜底并记 WARNING。 */
     protected abstract double fromSqlTs(Object value);
 
-    /**
-     * memory_ops 的同秒并列排序：sqlite 用 {@code rowid DESC}，MySQL 用
-     * 自增 {@code seq DESC}（同一秒内多条 op 的稳定次序）。
-     */
-    protected abstract String opsTiebreak();
+    /** memory_ops 的同秒并列排序：自增 {@code seq DESC}（同一秒内多条 op 的稳定次序）。 */
+    private static final String OPS_TIEBREAK = "seq DESC";
 
-    /**
-     * {@link #opsTiebreak()} 的裸列名（两实现均为 {@code "<col> DESC"}）：
-     * 游标的同秒并列下推要在 WHERE 里比较该列（#160）。
-     */
-    protected final String opsTiebreakColumn() {
-        String tiebreak = opsTiebreak();
-        return tiebreak.substring(0, tiebreak.indexOf(' '));
-    }
+    /** memory_versions 的同秒并列排序（同 {@link #OPS_TIEBREAK}）。 */
+    private static final String VERSIONS_TIEBREAK = "seq DESC";
 
-    /** memory_versions 的同秒并列排序（同 {@link #opsTiebreak()}）。 */
-    protected abstract String versionsTiebreak();
+    /** 游标同秒并列下推在 WHERE 里比较的裸列名（#160）。 */
+    private static final String OPS_TIEBREAK_COLUMN = "seq";
 
     // ── 共享小工具 ──────────────────────────────────────────────────
 
@@ -112,8 +91,8 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         for (int i = 0; i < columns.length; i++) {
             marks.add("?");
         }
-        return "%s INTO %s (%s) VALUES (%s)".formatted(
-                replaceVerb, table, String.join(", ", columns), marks);
+        return "REPLACE INTO %s (%s) VALUES (%s)".formatted(
+                table, String.join(", ", columns), marks);
     }
 
     /** 绑定参数（全部用 setObject：本仓储的参数只会是字符串/数值/BLOB/时间戳）。 */
@@ -179,7 +158,19 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
 
     /** BLOB 列读取；非字节值按缺失处理（空数组 = 未向量化）。 */
     private static byte[] toBlob(Object value) {
-        return value instanceof byte[] bytes ? bytes : null;
+        if (value instanceof byte[] bytes) {
+            return bytes;
+        }
+        if (value instanceof java.sql.Blob blob) {
+            try {
+                long length = blob.length();
+                return length == 0 ? new byte[0] : blob.getBytes(1, (int) length);
+            } catch (SQLException e) {
+                LOG.warn("memory store: BLOB 读取失败，按缺失处理", e);
+                return null;
+            }
+        }
+        return null;
     }
 
     private static final Logger LOG = LoggerFactory.getLogger(AbstractSqlMemoryStore.class);
@@ -463,24 +454,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
                         record.lastAccessedAt() == null ? null : toSqlTs(record.lastAccessedAt()),
                         record.accessCount(),
                 }));
-        // 关键词索引同步（#326）：sqlite 覆写同步 FTS 表；MySQL FULLTEXT
-        // 引擎自维护（默认 no-op）。
-        indexAfterUpsert(record);
-    }
-
-    /** 关键词索引同步钩子（#326）：REPLACE 覆盖写后重建该行的索引项。 */
-    protected void indexAfterUpsert(Models.MemoryRecord record) {
-    }
-
-    /** 关键词索引同步钩子（#326）：行删除后清索引项。 */
-    protected void indexAfterDelete(String memoryId) {
-    }
-
-    /**
-     * 关键词索引同步钩子（#326）：按线程清理前调用——sqlite 需在
-     * memories 行仍可见时按 source_thread_id 子查询定位索引项。
-     */
-    protected void indexBeforeThreadDelete(String threadId) {
+        // 关键词索引由 MySQL FULLTEXT 引擎随写入自维护，无需应用层同步。
     }
 
     /** 拼接两段参数（模拟 Python 的元组解包追加）。 */
@@ -500,11 +474,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
 
     @Override
     public boolean deleteMemory(String memoryId) {
-        boolean deleted = execute("DELETE FROM memories WHERE memory_id = ?", memoryId) > 0;
-        if (deleted) {
-            indexAfterDelete(memoryId);
-        }
-        return deleted;
+        return execute("DELETE FROM memories WHERE memory_id = ?", memoryId) > 0;
     }
 
     @Override
@@ -556,11 +526,10 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         }
         // 同刻并列的确定性次序键（review B-P3）：updated_at 是毫秒粒度
         // （Models.now()），一轮 capture 写出的多条记忆常同值；MySQL
-        // TIMESTAMP(0) 更把同秒全部压成同值——sqlite 的 INSERT OR REPLACE
-        // 翻 rowid，会让同刻并列组的返回序在两次查询间互换，RRF 通道排名/
-        // top-k 边界随之漂移（候选序是 sortByScoreDescending 与 RRF 并列
-        // 判定的底序）。追加 memory_id 作确定性 tiebreak（与 ops 的
-        // opsTiebreak 同款收口）。
+        // TIMESTAMP(0) 更把同秒全部压成同值——REPLACE INTO 删旧插新会让
+        // 同刻并列组的返回序在两次查询间互换，RRF 通道排名/top-k 边界随之
+        // 漂移（候选序是 sortByScoreDescending 与 RRF 并列判定的底序）。
+        // 追加 memory_id 作确定性 tiebreak（与 ops 的 seq 同款收口）。
         sql.append(" ORDER BY updated_at DESC, memory_id DESC LIMIT ?");
         params.add(Math.max(1, limit));
         List<Object[]> rows = fetchAll(sql.toString(), params.toArray());
@@ -758,9 +727,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
     /** #172：显式按线程清理跨会话记忆（purge_memories=true 才会走到）。 */
     @Override
     public int deleteMemoriesForThread(String threadId) {
-        // 索引清理先于行删除（#326）：sqlite 需按仍可见的 memories 行定位
-        // FTS 索引项；MySQL 无独立索引表（no-op）。
-        indexBeforeThreadDelete(threadId);
+        // MySQL FULLTEXT 引擎随 DELETE 自维护，无独立索引表需要清理。
         return execute("DELETE FROM memories WHERE source_thread_id = ?", threadId);
     }
 
@@ -789,7 +756,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
     /**
      * #160/#176：thread/since/游标全部在 SQL 层下推。游标 {@code before}
      * 的语义是严格早于边界行——{@code created_at < 边界} 或（同刻并列时）
-     * 按 opsTiebreak 前移；边界行的 rowid/seq 由其 op_id 反查（op_id 是
+     * 按 seq 前移；边界行的 seq 由其 op_id 反查（op_id 是
      * 主键，子查询恒单值；游标未带 op_id 时退化为纯时间戳截断，同刻并列
      * 行的余量不返回——API 侧 next_before 只有秒值的既有约束）。
      */
@@ -822,7 +789,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
             if (before.beforeOpId() != null && !before.beforeOpId().isEmpty()) {
                 // 带边界行 op_id：同刻并列按 tiebreak 前移（子查询恒单值，
                 // op_id 不存在时子查询为 NULL、整支不匹配——退化为纯截断）。
-                String column = opsTiebreakColumn();
+                String column = OPS_TIEBREAK_COLUMN;
                 sql.append(" AND (created_at < ? OR (created_at = ?");
                 params.add(boundary);
                 params.add(boundary);
@@ -837,7 +804,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
                 params.add(boundary);
             }
         }
-        sql.append(" ORDER BY created_at DESC, ").append(opsTiebreak()).append(" LIMIT ?");
+        sql.append(" ORDER BY created_at DESC, ").append(OPS_TIEBREAK).append(" LIMIT ?");
         params.add(Math.max(1, limit));
         List<Object[]> rows = fetchAll(sql.toString(), params.toArray());
         List<Models.MemoryOp> out = new ArrayList<>();
@@ -872,7 +839,7 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
     @Override
     public List<Models.MemoryVersion> listVersions(String memoryId, int limit) {
         List<Object[]> rows = fetchAll("SELECT " + VERSION_COLUMNS + " FROM memory_versions"
-                        + " WHERE memory_id = ? ORDER BY created_at DESC, " + versionsTiebreak()
+                        + " WHERE memory_id = ? ORDER BY created_at DESC, " + VERSIONS_TIEBREAK
                         + " LIMIT ?",
                 memoryId, Math.max(1, limit));
         List<Models.MemoryVersion> out = new ArrayList<>();

@@ -32,15 +32,20 @@ class SettingsW14Test {
     }
 
     @Test
-    void emptyCheckpointerSqlitePathIsRejected() {
-        for (String bad : new String[]{"", "   "}) {
-            Settings.SettingsError error = assertThrows(Settings.SettingsError.class,
-                    () -> Settings.load(Map.of(
-                            "ENV", "development",
-                            "CHECKPOINTER_SQLITE_PATH", bad), null));
-            assertTrue(error.getMessage().contains("CHECKPOINTER_SQLITE_PATH"),
-                    error.getMessage());
-        }
+    void defaultCheckpointerBackendIsMysql() {
+        Settings s = Settings.load(Map.of("ENV", "development"), null);
+        assertEquals("mysql", s.checkpointer.backend);
+    }
+
+    @Test
+    void sqliteBackendIsRejectedWithMigrationHint() {
+        Settings.SettingsError error = assertThrows(Settings.SettingsError.class,
+                () -> Settings.load(Map.of(
+                        "ENV", "development",
+                        "CHECKPOINTER_BACKEND", "sqlite"), null));
+        assertTrue(error.getMessage().contains("removed in ADR-016"), error.getMessage());
+        assertTrue(error.getMessage().contains("CHECKPOINTER_BACKEND=mysql"), error.getMessage());
+        assertTrue(error.getMessage().contains("not migrated"), error.getMessage());
     }
 
     @Test

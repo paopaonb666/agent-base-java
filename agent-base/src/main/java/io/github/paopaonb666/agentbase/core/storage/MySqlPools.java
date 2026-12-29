@@ -44,7 +44,8 @@ public final class MySqlPools {
      */
     public static String jdbcUrl(String host, int port, String database) {
         return ("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=utf8"
-                + "&allowPublicKeyRetrieval=true&useSSL=false").formatted(host, port, database);
+                + "&allowPublicKeyRetrieval=true&useSSL=false&useAffectedRows=false")
+                .formatted(host, port, database);
     }
 
     /** 取（或建）共享池；连接由调用方用完即还（try-with-resources 语义）。 */
