@@ -1,0 +1,1969 @@
+openapi: 3.1.0
+info:
+  title: agent-base-java HTTP API
+  version: 0.5.0
+  description: '本文件为规范源契约（手工台账 + 路由反射测试校验；变更须与实现、测试同 PR）。
+
+    W0 锁定：path / method / path+query 参数名 / x-produces（SSE 标 text/event-stream）/ 既有响应状态码集合。
+
+    字段级 request/response schema 于 W4 补齐（核心资源 Run/RunList/RunEvent/Usage 届时做严格 lint）。
+
+    状态码取自各路由方法体中的 HttpError 与统一鉴权入口（401）；GlobalExceptionHandler 兜底 500 未逐条列出。
+
+    x-produces 为 OpenAPI 3.1 扩展键（规范无 operation 级 produces 字段）：SSE 端点 text/event-stream，其余默认 application/json；/metrics 与文件
+    raw 按实际响应类型标注。'
+servers:
+- url: http://127.0.0.1:8000
+  description: 本地默认端口（application.properties server.port=8000）
+tags:
+- name: agents
+  description: 对话/线程/审批/插话/恢复（AgentsRoutes）
+- name: files
+  description: 附件与知识库（FilesRoutes）
+- name: system
+  description: 模块/工具/配置发现（SystemRoutes）
+- name: ops
+  description: 健康检查/指标/运维状态（ops 类）
+- name: tree
+  description: 会话消息树（TreeRoutes）
+- name: triggers
+  description: 事件触发器（TriggersRoutes）
+- name: memory
+  description: 记忆子系统（agent-base-memory MemoryApiController）
+paths:
+  /v1/agents/{module}/invoke:
+    post:
+      operationId: invokeAgent
+      tags:
+      - agents
+      summary: 对话/任务入口（attached SSE 实时流；断连即取消）
+      x-produces:
+      - text/event-stream
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        description: InvokeRequest（message/thread_id/attachments/mode/profile/...；字段级 schema 于 W4 补齐）
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: SSE 事件流（text/event-stream；W0 无 id 行）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态冲突/线程忙/幂等冲突
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '429':
+          description: 限流或并发/订阅配额超限（rate_limited / run_gate_saturated）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads:
+    get:
+      operationId: listThreads
+      tags:
+      - agents
+      summary: 列出当前用户在某模块下的线程（limit/offset 分页）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 50
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 0
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}:
+    get:
+      operationId: getThreadHistory
+      tags:
+      - agents
+      summary: 读取线程历史消息（include_system/after_seq/limit）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: include_system
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: after_seq
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 0
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 0
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      operationId: deleteThread
+      tags:
+      - agents
+      summary: 删除线程（默认保留长期记忆；purge_memories=true 才彻底清理）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: purge_memories
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/events:
+    get:
+      operationId: observeThreadEvents
+      tags:
+      - agents
+      summary: 观察线程 SSE 事件镜像（需 Redis；未启用 503）
+      x-produces:
+      - text/event-stream
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: SSE 事件流（text/event-stream；W0 无 id 行）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '429':
+          description: 限流或并发/订阅配额超限（rate_limited / run_gate_saturated）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/steer:
+    post:
+      operationId: steerThread
+      tags:
+      - agents
+      summary: 运行中插话（进入在途 run 的 steering 队列）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        description: content/kind（kind ∈ user|system）
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '429':
+          description: 限流或并发/订阅配额超限（rate_limited / run_gate_saturated）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/resume:
+    post:
+      operationId: resumeThread
+      tags:
+      - agents
+      summary: 从暂停/中断态恢复续跑（attached SSE）
+      x-produces:
+      - text/event-stream
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: SSE 事件流（text/event-stream；W0 无 id 行）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态冲突/线程忙/幂等冲突
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/continue:
+    post:
+      operationId: continueThread
+      tags:
+      - agents
+      summary: 断点续跑（仅 miner 真续跑；其他模块完成态空转）
+      x-produces:
+      - text/event-stream
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: SSE 事件流（text/event-stream；W0 无 id 行）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态冲突/线程忙/幂等冲突
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/approvals/{call_id}:
+    post:
+      operationId: approveToolCall
+      tags:
+      - agents
+      summary: 工具/计划审批决定（approve|reject）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: call_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        description: decision/...（字段级 schema 于 W4 补齐）
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态冲突/线程忙/幂等冲突
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/tool-calls:
+    get:
+      operationId: listToolCalls
+      tags:
+      - agents
+      summary: 查询线程工具调用审计（limit/offset/since/until）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 100
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 0
+      - name: since
+        in: query
+        required: false
+        schema:
+          type: number
+      - name: until
+        in: query
+        required: false
+        schema:
+          type: number
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/plan:
+    get:
+      operationId: getThreadPlan
+      tags:
+      - agents
+      summary: 只读计划状态（planner 未启用 503）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/files:
+    post:
+      operationId: uploadFile
+      tags:
+      - files
+      summary: 上传附件（multipart/form-data；体积超限 413）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+              - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '413':
+          description: 上传体积超限
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/files/{file_id}:
+    delete:
+      operationId: revokeFile
+      tags:
+      - files
+      summary: 撤销附件并清理其知识分块
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: file_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/files/{file_id}/preview:
+    get:
+      operationId: previewFile
+      tags:
+      - files
+      summary: 文档预览（元信息 + 提取正文）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: file_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/files/{file_id}/chunks:
+    get:
+      operationId: getFileChunks
+      tags:
+      - files
+      summary: 切片存储视图（limit 默认 200，上限 2000）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: file_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 200
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/files/{file_id}/raw:
+    get:
+      operationId: getRawFile
+      tags:
+      - files
+      summary: 原始字节下载/图片直出（Content-Type 按格式动态决定）
+      x-produces:
+      - application/octet-stream
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: file_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 原始字节（图片为 image/<format>，文档为 application/octet-stream）
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/knowledge/search:
+    get:
+      operationId: searchKnowledge
+      tags:
+      - files
+      summary: 知识库零 LLM 检索直出（q 必填）
+      x-produces:
+      - application/json
+      parameters:
+      - name: q
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: file_id
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 5
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/knowledge/files:
+    get:
+      operationId: listKnowledgeFiles
+      tags:
+      - files
+      summary: 当前用户可见知识库文件列表
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/modules:
+    get:
+      operationId: listModules
+      tags:
+      - system
+      summary: 已注册模块清单（含 modes/profiles 发现面）
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/tools:
+    get:
+      operationId: listTools
+      tags:
+      - system
+      summary: 工具自描述清单
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/system/config:
+    get:
+      operationId: getSystemConfig
+      tags:
+      - system
+      summary: 诊断配置导出（敏感键掩码；统一鉴权）
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/ops/status:
+    get:
+      operationId: getOpsStatus
+      tags:
+      - ops
+      summary: 运维只读状态（队列深度/outbox/缓存/锁）
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+  /health:
+    get:
+      operationId: health
+      tags:
+      - ops
+      summary: 组件健康检查（degraded 表示部分失败）
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+  /metrics:
+    get:
+      operationId: metrics
+      tags:
+      - ops
+      summary: Prometheus 指标文本（可选 METRICS_TOKEN Bearer 鉴权）
+      x-produces:
+      - text/plain; version=0.0.4; charset=utf-8
+      responses:
+        '200':
+          description: Prometheus 文本格式
+          content:
+            text/plain; version=0.0.4; charset=utf-8:
+              schema:
+                type: string
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/tree:
+    get:
+      operationId: getThreadTree
+      tags:
+      - tree
+      summary: 读取会话消息树（with_content 控制节点正文）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: with_content
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/nodes/{node_id}:
+    patch:
+      operationId: patchNode
+      tags:
+      - tree
+      summary: 更新节点维护元数据（label/starred/archived）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        description: label/starred/archived
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      operationId: deleteSubtree
+      tags:
+      - tree
+      summary: 软删节点子树（cascade 控制级联）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: cascade
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态冲突/线程忙/幂等冲突
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/nodes/{node_id}/restore:
+    post:
+      operationId: restoreSubtree
+      tags:
+      - tree
+      summary: 恢复已软删节点子树
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/jump:
+    post:
+      operationId: jumpBranch
+      tags:
+      - tree
+      summary: 切换活跃分支并物化消息状态
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        description: 目标节点/分支参数（字段级 schema 于 W4 补齐）
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/agents/{module}/threads/{thread_id}/export:
+    get:
+      operationId: exportTree
+      tags:
+      - tree
+      summary: 导出会话树（format 默认 md）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: thread_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: format
+        in: query
+        required: false
+        schema:
+          type: string
+          default: md
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/triggers/{job_name}:
+    post:
+      operationId: triggerJob
+      tags:
+      - triggers
+      summary: 手动触发已声明的调度任务（调度器未启用 503）
+      x-produces:
+      - application/json
+      parameters:
+      - name: job_name
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory:
+    post:
+      operationId: createMemory
+      tags:
+      - memory
+      summary: 写入一条记忆（content 1..20000；kind 白名单）
+      x-produces:
+      - application/json
+      requestBody:
+        required: true
+        description: content/kind/tags/salience/agent_id
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+    get:
+      operationId: listMemories
+      tags:
+      - memory
+      summary: 记忆检索/浏览（q 有则混合检索；无则按状态浏览）
+      x-produces:
+      - application/json
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: module
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: kind
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 20
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/{memory_id}:
+    patch:
+      operationId: patchMemory
+      tags:
+      - memory
+      summary: 更新记忆内容/标签/显著度/状态
+      x-produces:
+      - application/json
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        description: content/tags/salience/status
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      operationId: deleteMemory
+      tags:
+      - memory
+      summary: 硬删记忆（版本墓碑与审计保留）
+      x-produces:
+      - application/json
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/{memory_id}/versions:
+    get:
+      operationId: listMemoryVersions
+      tags:
+      - memory
+      summary: 记忆内容版本史
+      x-produces:
+      - application/json
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 50
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/{memory_id}/versions/{version_id}/restore:
+    post:
+      operationId: restoreMemoryVersion
+      tags:
+      - memory
+      summary: 恢复到指定记忆版本
+      x-produces:
+      - application/json
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: version_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/blocks:
+    get:
+      operationId: listMemoryBlocks
+      tags:
+      - memory
+      summary: 列出常驻记忆块（module 过滤）
+      x-produces:
+      - application/json
+      parameters:
+      - name: module
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/blocks/{label}:
+    put:
+      operationId: putMemoryBlock
+      tags:
+      - memory
+      summary: 手工写块（覆盖式，版本递增）
+      x-produces:
+      - application/json
+      parameters:
+      - name: label
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        description: content/module/charLimit
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      operationId: deleteMemoryBlock
+      tags:
+      - memory
+      summary: 删除常驻记忆块
+      x-produces:
+      - application/json
+      parameters:
+      - name: label
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: module
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/profile:
+    get:
+      operationId: getMemoryProfile
+      tags:
+      - memory
+      summary: 结构化用户画像
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/audit:
+    get:
+      operationId: getMemoryAudit
+      tags:
+      - memory
+      summary: 记忆操作审计（limit/thread/since/until/before/offset）
+      x-produces:
+      - application/json
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 50
+      - name: thread
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: since
+        in: query
+        required: false
+        schema:
+          type: number
+      - name: until
+        in: query
+        required: false
+        schema:
+          type: number
+      - name: before
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 0
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/backfill:
+    post:
+      operationId: startMemoryBackfill
+      tags:
+      - memory
+      summary: 启动异步向量回填（重复启动 409）
+      x-produces:
+      - application/json
+      parameters:
+      - name: batch
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态冲突/线程忙/幂等冲突
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/memory/backfill/status:
+    get:
+      operationId: getMemoryBackfillStatus
+      tags:
+      - memory
+      summary: 回填进度查询
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object

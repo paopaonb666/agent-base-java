@@ -84,6 +84,19 @@
       <artifactId>spring-boot-starter-test</artifactId>
       <scope>test</scope>
     </dependency>
+    <!-- 契约门禁（W0）：events.schema.json 严格校验（JSON Schema draft 2020-12）。 -->
+    <dependency>
+      <groupId>com.networknt</groupId>
+      <artifactId>json-schema-validator</artifactId>
+      <version>1.5.6</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- 契约门禁（W0）：读取 contracts/openapi.yaml（版本随 Spring Boot BOM）。 -->
+    <dependency>
+      <groupId>org.yaml</groupId>
+      <artifactId>snakeyaml</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
