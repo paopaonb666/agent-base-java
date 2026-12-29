@@ -56,6 +56,28 @@ public interface CoreStore extends AutoCloseable {
      */
     ThreadIndexRecord claimThreadIndex(ThreadIndexRecord entry);
 
+    /** 认领结果：权威行 + 是否本次新建（WP2 条目 9）。 */
+    record ClaimResult(ThreadIndexRecord entry, boolean created) {}
+
+    /** 支持一次往返认领的后端标记（MySQL/内存实现；测试替身走默认两步）。 */
+    interface ClaimOrGetAware {
+        ClaimResult claimOrGetThreadIndex(ThreadIndexRecord entry);
+    }
+
+    /**
+     * 原子认领并返回权威行 + 是否新建（WP2 条目 9）：一次往返合并
+     * {@code get_thread_index} + {@code claim_thread_index}。未实现
+     * {@link ClaimOrGetAware} 的后端/测试替身回退旧两原语。
+     */
+    static ClaimResult claimOrGet(CoreStore store, ThreadIndexRecord entry) {
+        if (store instanceof ClaimOrGetAware aware) {
+            return aware.claimOrGetThreadIndex(entry);
+        }
+        boolean existed = store.getThreadIndex(entry.threadId()) != null;
+        ThreadIndexRecord row = store.claimThreadIndex(entry);
+        return new ClaimResult(row, !existed);
+    }
+
     // ── 计划快照（plan_snapshots；M10 跨轮延续的数据面） ────────────
 
     /** upsert 计划快照；{@code tasks} 是任务 dict 清单（实现方自行 JSON 化）。 */
@@ -93,6 +115,25 @@ public interface CoreStore extends AutoCloseable {
     List<MessageNodeRecord> listNodes(String threadId, boolean includeDeleted);
 
     /**
+     * 分页列出节点（WP2 条目 11）：{@code afterSeq} 为游标（只返回 seq 更大的
+     * 节点），{@code limit <= 0} 表示不限制。默认实现过滤全量结果。
+     */
+    default List<MessageNodeRecord> listNodes(String threadId, boolean includeDeleted,
+                                              int afterSeq, int limit) {
+        List<MessageNodeRecord> all = listNodes(threadId, includeDeleted);
+        List<MessageNodeRecord> out = new java.util.ArrayList<>();
+        for (MessageNodeRecord node : all) {
+            if (node.seq() > afterSeq) {
+                out.add(node);
+                if (limit > 0 && out.size() >= limit) {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
      * 按需更新维护元数据（重命名/星标/归档）；null 的字段不动。
      * 返回是否存在该节点。
      */
@@ -113,6 +154,57 @@ public interface CoreStore extends AutoCloseable {
 
     /** 删除线程的全部树节点与指针（会话删除级联）。 */
     void deleteNodesForThread(String threadId);
+
+    // ── 事务性发件箱 / 任务幂等（WP2 条目 23/24，WP3 消费幂等） ──────
+
+    /** outbox_events 行（payload 为 JSON 字符串）。 */
+    record OutboxEvent(String eventId, String eventType, String payloadJson,
+                       String status, int attempts, double createdAt, Double publishedAt) {}
+
+    /** task_idempotency 行。 */
+    record TaskIdempotency(String taskId, String status, String resultRef,
+                           double createdAt, double updatedAt) {}
+
+    /** 写入一条待发布 outbox 事件（status=pending）。 */
+    default void insertOutboxEvent(OutboxEvent event) {
+        throw new UnsupportedOperationException("outbox not supported");
+    }
+
+    /** 列出待发布 outbox 事件（按创建时间升序，最多 limit 条）。 */
+    default List<OutboxEvent> listPendingOutbox(int limit) {
+        return List.of();
+    }
+
+    /** 待发布 outbox 事件数（运维只读状态用）；不支持的后端返回 -1。 */
+    default long countPendingOutboxEvents() {
+        return -1;
+    }
+
+    /** 标记 outbox 事件已发布（published_at=now）。 */
+    default void markOutboxPublished(String eventId) {
+    }
+
+    /** 累加 outbox 发布尝试次数。 */
+    default void incrementOutboxAttempts(String eventId) {
+    }
+
+    /** 消费端幂等占位：INSERT IGNORE，返回 true 表示本次抢到（首次处理）。 */
+    default boolean claimTaskIdempotency(String taskId) {
+        return true;
+    }
+
+    /** 完成消费幂等记录（status=done/failed，result_ref 可空）。 */
+    default void completeTaskIdempotency(String taskId, String status, String resultRef) {
+    }
+
+    /** 释放消费幂等占位（失败重试时允许重新认领）。 */
+    default void releaseTaskIdempotency(String taskId) {
+    }
+
+    /** 读取消费幂等记录；缺席返回 null。 */
+    default TaskIdempotency getTaskIdempotency(String taskId) {
+        return null;
+    }
 
     /** 释放底层资源（连接/池；字典实现清空缓存）。 */
     @Override

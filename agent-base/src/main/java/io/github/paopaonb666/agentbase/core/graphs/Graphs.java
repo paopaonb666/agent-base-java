@@ -257,7 +257,7 @@ public final class Graphs {
                                 Map.of(), null);
         // 压缩终态钩子（#328）随 ModuleContext 带入（null = 未装配，零行为
         // 变化）；只动 compile 调用段——tools 节点段归并行批次。
-        return builder.compile(ctx.checkpointer(), name, toolPool, ctx.compactionHook());
+        return builder.compile(ctx.checkpointer(), name, toolPool, ctx.compactionHook(), ctx.redis());
     }
 
     private static List<dev.langchain4j.agent.tool.ToolSpecification> specs(List<AgentTool> pool) {

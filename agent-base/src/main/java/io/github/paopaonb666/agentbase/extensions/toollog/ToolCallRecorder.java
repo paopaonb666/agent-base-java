@@ -28,6 +28,25 @@ public interface ToolCallRecorder {
     }
 
     /**
+     * WP4 时间窗形态：{@code since}/{@code until} 为 epoch 秒（含边界）。
+     * 默认委托 3 参旧形态（忽略时间窗——兼容垫片）；实现覆写为下推。
+     */
+    default List<Map<String, Object>> listForThread(String threadId, int limit, int offset,
+                                                    Double sinceEpochSeconds,
+                                                    Double untilEpochSeconds) {
+        return listForThread(threadId, limit, offset);
+    }
+
+    /**
+     * 某线程在时间窗内的记录总数（WP4 条目 106）；不支持的后端返回 -1
+     * （调用方按未知处理，响应 total=null）。
+     */
+    default long countForThread(String threadId, Double sinceEpochSeconds,
+                                Double untilEpochSeconds) {
+        return -1;
+    }
+
+    /**
      * 删除早于 {@code cutoffEpochSeconds}（epoch 秒）的审计记录，返回删除
      * 行数（WP2 条目 19 保留期清理）。默认 0 = 后端不支持（调用方按跳过处理）。
      */

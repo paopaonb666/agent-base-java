@@ -119,39 +119,43 @@ public final class MysqlCoreStore extends AbstractSqlCoreStore {
 
     @Override
     protected int execute(String sql, Object... params) {
-        try (Connection conn = open()) {
-            ensureTables(conn);
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                bind(ps, params);
-                return ps.executeUpdate();
+        return MySqlPools.runWithRetry(true, () -> {
+            try (Connection conn = open()) {
+                ensureTables(conn);
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    bind(ps, params);
+                    return ps.executeUpdate();
+                }
+            } catch (SQLException e) {
+                throw new IllegalStateException("mysql core store: 语句执行失败", e);
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException("mysql core store: 语句执行失败", e);
-        }
+        });
     }
 
     @Override
     protected List<Object[]> fetchAll(String sql, Object... params) {
-        try (Connection conn = open()) {
-            ensureTables(conn);
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                bind(ps, params);
-                try (ResultSet rs = ps.executeQuery()) {
-                    int columns = rs.getMetaData().getColumnCount();
-                    List<Object[]> rows = new ArrayList<>();
-                    while (rs.next()) {
-                        Object[] row = new Object[columns];
-                        for (int i = 0; i < columns; i++) {
-                            row[i] = rs.getObject(i + 1);
+        return MySqlPools.runWithRetry(false, () -> {
+            try (Connection conn = open()) {
+                ensureTables(conn);
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    bind(ps, params);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        int columns = rs.getMetaData().getColumnCount();
+                        List<Object[]> rows = new ArrayList<>();
+                        while (rs.next()) {
+                            Object[] row = new Object[columns];
+                            for (int i = 0; i < columns; i++) {
+                                row[i] = rs.getObject(i + 1);
+                            }
+                            rows.add(row);
                         }
-                        rows.add(row);
+                        return rows;
                     }
-                    return rows;
                 }
+            } catch (SQLException e) {
+                throw new IllegalStateException("mysql core store: 查询失败", e);
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException("mysql core store: 查询失败", e);
-        }
+        });
     }
 
     @Override

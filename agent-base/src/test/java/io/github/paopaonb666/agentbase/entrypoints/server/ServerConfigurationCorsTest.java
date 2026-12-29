@@ -24,6 +24,7 @@ class ServerConfigurationCorsTest {
         when(registry.addMapping("/**")).thenReturn(registration);
         when(registration.allowedOrigins(any(String[].class))).thenReturn(registration);
         when(registration.allowedMethods(any(String[].class))).thenReturn(registration);
+        when(registration.allowedHeaders(any(String[].class))).thenReturn(registration);
         when(registration.exposedHeaders(any(String[].class))).thenReturn(registration);
         when(registration.allowCredentials(anyBoolean())).thenReturn(registration);
 
@@ -32,6 +33,10 @@ class ServerConfigurationCorsTest {
         verify(registration).allowedMethods("GET", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS");
         // #227：暴露给前端消费面的响应头（限流/闸门 429 与忙 409 都带
         // Retry-After；X-Request-ID 用于排障关联）。
+        verify(registration).allowedHeaders("Authorization", "Content-Type", "Accept",
+                "X-Request-ID", "X-User-Id", "X-User-Sig",
+                "X-User-Timestamp", "X-User-Nonce", "Idempotency-Key",
+                "Last-Event-ID");
         verify(registration).exposedHeaders("X-Request-ID", "Retry-After");
         verify(registration).allowCredentials(false);
     }

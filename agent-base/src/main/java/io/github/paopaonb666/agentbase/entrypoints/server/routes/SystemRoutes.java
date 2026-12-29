@@ -8,6 +8,8 @@ import java.util.Map;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.llm.LlmFactory;
 import io.github.paopaonb666.agentbase.entrypoints.server.Background;
+import io.github.paopaonb666.agentbase.entrypoints.server.ErrorCode;
+import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.extensions.Metrics;
 
@@ -199,6 +201,67 @@ public class SystemRoutes {
         return runtime.settings().exportForDiagnostics();
     }
 
+    // ── GET /v1/ops/status：运维只读状态（WP4 条目 117） ────────────────
+
+    /**
+     * 运维只读状态：队列深度、outbox 积压、缓存/锁指标。需要身份鉴权
+     * （与其它用户作用域端点一致）；只读、不触发任何写操作。
+     */
+    @GetMapping("/v1/ops/status")
+    public Map<String, Object> opsStatus(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false)
+            String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false)
+            String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false)
+            String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false)
+            String nonceHeader) {
+        String userId = auth.authenticate(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                runtime.settings());
+        Map<String, Object> queues = new LinkedHashMap<>();
+        var taskQueue = runtime.taskQueue();
+        queues.put("enabled", taskQueue != null);
+        Map<String, Object> depths = new LinkedHashMap<>();
+        if (taskQueue != null) {
+            try {
+                for (Map.Entry<String, io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue.Depth> e
+                        : taskQueue.refreshDepths().entrySet()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("ready", e.getValue().ready());
+                    row.put("consumers", e.getValue().consumers());
+                    depths.put(e.getKey(), row);
+                }
+            } catch (Exception exc) {
+                queues.put("error", exc.getClass().getSimpleName() + ": " + exc.getMessage());
+            }
+        }
+        queues.put("depths", depths);
+        Map<String, Object> outbox = new LinkedHashMap<>();
+        outbox.put("pending", null);
+        var store = runtime.threadIndex();
+        if (store != null) {
+            try {
+                long pending = store.countPendingOutboxEvents();
+                if (pending >= 0) {
+                    outbox.put("pending", pending);
+                }
+            } catch (Exception exc) {
+                outbox.put("error", exc.getClass().getSimpleName() + ": " + exc.getMessage());
+            }
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", "ok");
+        body.put("user_id", userId);
+        body.put("queues", queues);
+        body.put("outbox", outbox);
+        body.put("cache", Metrics.cache().snapshot());
+        body.put("locks", Metrics.locks().snapshot());
+        body.put("redis", Map.of("enabled", runtime.redis() != null));
+        body.put("task_queue", Map.of("enabled", taskQueue != null));
+        return body;
+    }
+
     // ── GET /health：组件健康；degraded 表示部分失败 ────────────────────
 
     @GetMapping("/health")
@@ -210,6 +273,15 @@ public class SystemRoutes {
             components.put("checkpointer", runtime.checkpointer().healthy() ? "ok" : "error");
         }
         Settings settings = runtime.settings();
+        // MySQL 共享池探活（WP4 条目 113）：mysql 后端时出现；池未建立时
+        // 回退 checkpointer 状态（对齐 Python rt.mysql_pool is None 分支）。
+        if ("mysql".equals(settings.checkpointer.backend)) {
+            if (io.github.paopaonb666.agentbase.core.storage.MySqlPools.hasPool(settings)) {
+                components.put("mysql", io.github.paopaonb666.agentbase.core.storage.MySqlPools.probe(settings));
+            } else {
+                components.put("mysql", components.getOrDefault("checkpointer", "error"));
+            }
+        }
         String key = settings.llm.apiKey.value().strip();
         if (key.isEmpty()) {
             components.put("model", "unconfigured");
@@ -245,6 +317,11 @@ public class SystemRoutes {
             } catch (Exception e) {
                 components.put("redis", "error");
             }
+        }
+        // 任务队列（ADR-017）：未启用即缺席；启用时最近一次连接/发布失败 → error。
+        var taskQueue = runtime.taskQueue();
+        if (taskQueue != null) {
+            components.put("rabbitmq", taskQueue.health());
         }
         // 日志外送队列（ADR-015）：未启用即缺席（同 Redis 口径）；启用时最近
         // 一次连接/发布失败 → error → degraded。队列不可达不阻塞请求，HTTP 仍 200。
@@ -300,6 +377,22 @@ public class SystemRoutes {
     // ── GET /metrics：Prometheus 文本（HTTP + tool + memory + llm + events + context） ─
 
     @GetMapping(value = "/metrics", produces = "text/plain; version=0.0.4; charset=utf-8")
+    public ResponseEntity<String> metrics(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "Authorization", required = false)
+            String authorization) {
+        String token = runtime == null ? "" : runtime.settings().observability.metricsToken.value().strip();
+        if (!token.isEmpty()) {
+            String expected = "Bearer " + token;
+            if (authorization == null || !java.security.MessageDigest.isEqual(
+                    authorization.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    expected.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                throw new HttpError(401, ErrorCode.UNAUTHORIZED, "metrics 需要 Bearer 令牌");
+            }
+        }
+        return metrics();
+    }
+
+    /** 无参形态（测试直调/内部复用）：不校验 metrics token。 */
     public ResponseEntity<String> metrics() {
         String body = Metrics.http().render()
                 + Metrics.tool().renderToolMetrics()
@@ -307,10 +400,23 @@ public class SystemRoutes {
                 + Metrics.llm().renderLlmMetrics()
                 + Metrics.events().renderEventDropMetrics()
                 + Metrics.context().renderContextMetrics()
-                + Metrics.renderEmbeddingCooldownMetrics();
+                + Metrics.renderEmbeddingCooldownMetrics()
+                + Metrics.server().render()
+                + Metrics.redis().render()
+                + Metrics.cache().render()
+                + Metrics.locks().render()
+                + io.github.paopaonb666.agentbase.core.storage.MySqlPools.renderMetrics();
         if (runtime != null && runtime.logQueue() != null) {
             runtime.logQueue().refreshDepth();
             body += runtime.logQueue().renderMetrics(false);
+        }
+        if (runtime != null && runtime.taskQueue() != null) {
+            try {
+                runtime.taskQueue().refreshDepths();
+            } catch (RuntimeException ignored) {
+                // 深度查询失败不阻塞 /metrics；health 已报 error。
+            }
+            body += runtime.taskQueue().renderMetrics();
         }
         return ResponseEntity.ok().contentType(MediaType.parseMediaType(
                 "text/plain; version=0.0.4; charset=utf-8")).body(body);

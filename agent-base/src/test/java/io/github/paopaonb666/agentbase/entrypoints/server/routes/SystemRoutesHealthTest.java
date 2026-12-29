@@ -162,7 +162,7 @@ class SystemRoutesHealthTest {
                 Mockito.mock(AgentModule.MemoryServicePort.class);
         Mockito.when(memory.healthProbe()).thenReturn("ok");
         Map<String, String> c = components(healthOf(buildRuntime(s, checkpointer, memory)));
-        assertEquals("[checkpointer, model, memory, pools, sse, threads]",
+        assertEquals("[checkpointer, mysql, model, memory, pools, sse, threads]",
                 c.keySet().toString());
         assertTrue(c.containsKey("memory"));
     }

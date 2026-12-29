@@ -55,6 +55,16 @@ public final class InMemoryMemoryStore implements MemoryStore {
     }
 
     @Override
+    public void upsertMemories(List<Models.MemoryRecord> records) {
+        if (records == null) {
+            return;
+        }
+        for (Models.MemoryRecord record : records) {
+            upsertMemory(record);
+        }
+    }
+
+    @Override
     public Models.MemoryRecord getMemory(String memoryId) {
         synchronized (lock) {
             return memories.get(memoryId);
@@ -242,6 +252,13 @@ public final class InMemoryMemoryStore implements MemoryStore {
     }
 
     @Override
+    public List<Models.MemoryBlock> listBlocksFor(String userId, String agentId) {
+        List<Models.MemoryBlock> out = new ArrayList<>(listBlocks(userId, "*"));
+        out.addAll(listBlocks(userId, agentId));
+        return out;
+    }
+
+    @Override
     public boolean deleteBlock(String userId, String agentId, String label) {
         synchronized (lock) {
             return blocks.remove(new BlockKey(userId, agentId, label)) != null;
@@ -378,6 +395,16 @@ public final class InMemoryMemoryStore implements MemoryStore {
     }
 
     @Override
+    public void recordOps(List<Models.MemoryOp> ops) {
+        if (ops == null) {
+            return;
+        }
+        for (Models.MemoryOp op : ops) {
+            recordOp(op);
+        }
+    }
+
+    @Override
     public List<Models.MemoryOp> listOps(String userId, int limit) {
         return listOps(userId, null, null, null, limit);
     }
@@ -437,6 +464,39 @@ public final class InMemoryMemoryStore implements MemoryStore {
         }
         return op.createdAt() == before.beforeEpochSeconds()
                 && cursorSeq != null && seq < cursorSeq;
+    }
+
+    @Override
+    public List<Models.MemoryOp> listOps(String userId, String threadId,
+                                         Double sinceEpochSeconds, Double untilEpochSeconds,
+                                         int offset, int limit) {
+        synchronized (lock) {
+            List<OpEntry> pairs = new ArrayList<>();
+            for (OpEntry entry : ops) {
+                Models.MemoryOp op = entry.op();
+                if (userId != null && !op.userId().equals(userId)) {
+                    continue;
+                }
+                if (threadId != null && !op.threadId().equals(threadId)) {
+                    continue;
+                }
+                if (sinceEpochSeconds != null && op.createdAt() < sinceEpochSeconds) {
+                    continue;
+                }
+                if (untilEpochSeconds != null && op.createdAt() > untilEpochSeconds) {
+                    continue;
+                }
+                pairs.add(entry);
+            }
+            pairs.sort(OP_ORDER);
+            int start = Math.min(pairs.size(), Math.max(0, offset));
+            int end = Math.min(pairs.size(), start + Math.max(1, limit));
+            List<Models.MemoryOp> out = new ArrayList<>();
+            for (int i = start; i < end; i++) {
+                out.add(pairs.get(i).op());
+            }
+            return out;
+        }
     }
 
     @Override

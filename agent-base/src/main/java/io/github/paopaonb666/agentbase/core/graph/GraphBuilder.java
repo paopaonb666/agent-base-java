@@ -122,6 +122,14 @@ public final class GraphBuilder {
     public CompiledGraph compile(Checkpointer checkpointer, String name,
                                  io.github.paopaonb666.agentbase.core.tools.ToolPool toolPool,
                                  CompiledGraph.CompactionHook compactionHook) {
+        return compile(checkpointer, name, toolPool, compactionHook, null);
+    }
+
+    /** 编译并绑定 Redis（WP1 分布式 run lock；null = 进程内锁）。 */
+    public CompiledGraph compile(Checkpointer checkpointer, String name,
+                                 io.github.paopaonb666.agentbase.core.tools.ToolPool toolPool,
+                                 CompiledGraph.CompactionHook compactionHook,
+                                 io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         if (entry == null || START.equals(entry) || END.equals(entry)) {
             throw new IllegalStateException("必须设置入口节点（builder.entry(...)）");
         }
@@ -150,7 +158,7 @@ public final class GraphBuilder {
             }
         }
         return new CompiledGraph(name, Map.copyOf(nodes), Map.copyOf(edges), entry, checkpointer,
-                toolPool, compactionHook);
+                toolPool, compactionHook, redis);
     }
 
     /** 可用目标提示（#202 错误文案）：已注册节点 + END。 */

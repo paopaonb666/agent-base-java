@@ -21,6 +21,10 @@ services:
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
+      # 慢查询基线（WP2 条目 20）：>200ms 记入 slow.log，部署文档有审计步骤。
+      - --slow_query_log=1
+      - --long_query_time=0.2
+      - --slow_query_log_file=/var/lib/mysql/slow.log
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_base}
@@ -40,7 +44,8 @@ services:
   redis:
     image: redis:7.4
     # AOF 持久化：治理状态跨重启保留（每秒 fsync，够用且轻）。
-    command: ["redis-server", "--appendonly", "yes"]
+    # noeviction：volatile-lru 会淘汰带 TTL 的锁/nonce（ADR-012 决策 8）。
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
     volumes:
@@ -92,6 +97,12 @@ services:
       # 日志外送队列容器间地址（ADR-015）：覆盖 .env 里指向 127.0.0.1 的开发
       # 地址。密码含特殊字符时需在 URL 里做百分号编码，或改用 LOG_QUEUE_PASSWORD。
       LOG_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+      # 异步任务队列容器间地址（ADR-017，WP3）：与日志外送共用 RabbitMQ，
+      # 但使用独立交换机/队列；TASK_QUEUE_ENABLED 仍由 .env 控制（默认 false）。
+      # D1=A 默认单机单进程：API 进程内嵌任务消费者；需要独立 worker 扩容时
+      # 在 .env 设 TASK_QUEUE_EMBEDDED_WORKER=false 并启用 worker profile。
+      TASK_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+      TASK_QUEUE_EMBEDDED_WORKER: "${TASK_QUEUE_EMBEDDED_WORKER:-true}"
     ports:
       - "${APP_PORT:-8000}:8000"
     volumes:
@@ -105,6 +116,50 @@ services:
       # 启动（app 连不上会后台重连，/health 报 log_queue=error）。
       logqueue:
         condition: service_started
+    restart: unless-stopped
+
+  worker:
+    # 异步任务队列 worker（ADR-017，WP3 条目 124）：与 app 同镜像，消费
+    # tasks.* 队列。D1=A 默认由 API 进程内嵌 worker 消费；本服务是可选扩容
+    # 形态，默认不随 `docker compose up` 启动。启用方式：
+    #   .env 设 TASK_QUEUE_ENABLED=true、TASK_QUEUE_EMBEDDED_WORKER=false
+    #   docker compose --profile worker up -d --build
+    profiles: ["worker"]
+    build:
+      context: .
+    image: agent-base-java:local
+    env_file:
+      - .env
+    environment:
+      CHECKPOINTER_BACKEND: mysql
+      CHECKPOINTER_MYSQL_HOST: mysql
+      CHECKPOINTER_MYSQL_PORT: "3306"
+      CHECKPOINTER_MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_base}
+      CHECKPOINTER_MYSQL_USER: ${MYSQL_USER:-agent}
+      CHECKPOINTER_MYSQL_PASSWORD: ${MYSQL_PASSWORD:-agent}
+      REDIS_URL: redis://redis:6379/0
+      LOG_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+      TASK_QUEUE_ENABLED: "true"
+      TASK_QUEUE_URL: amqp://${LOG_QUEUE_USER:-agentbase}:${LOG_QUEUE_PASSWORD:-agentbase}@logqueue:5672/%2F
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      logqueue:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >-
+        exec java
+        -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain
+        -cp /app/agent-base-memory-*-exec.jar
+        org.springframework.boot.loader.launch.PropertiesLauncher
+    # 镜像默认 HEALTHCHECK 探 HTTP :8000/health；worker 不起 HTTP 服务，
+    # 继承该检查会永远 unhealthy，显式禁用。
+    healthcheck:
+      disable: true
     restart: unless-stopped
 
 volumes:

@@ -74,6 +74,8 @@ public final class AgentRuntime {
      * 线程、不挂 appender）；非 null 时是进程级资源，不随快档视图复制。
      */
     private final io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue;
+    /** 异步任务队列（ADR-017）：null = TASK_QUEUE_ENABLED=false。 */
+    private final io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue;
     // 惰性缓存被并发 HTTP 请求线程读写（Python dict 有事件循环串行化 +
     // GIL 兜底；Java 侧必须自己保证并发安全——LinkedHashMap 并发 put 可
     // 能丢条目甚至损坏结构）。
@@ -127,6 +129,19 @@ public final class AgentRuntime {
                  CompactionService compaction,
                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
                  io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue) {
+        this(settings, llm, modules, tools, checkpointer, toolRecorder, fileStore, memory,
+                threadIndex, planStore, mcpAssembly, compaction, redis, logQueue, null);
+    }
+
+    AgentRuntime(Settings settings, ModelRuntime llm, Map<String, AgentModule> modules,
+                 ToolPool tools, Checkpointer checkpointer, ToolCallRecorder toolRecorder,
+                 UploadedFileStore fileStore, AgentModule.MemoryServicePort memory,
+                 CoreStore threadIndex, AgentModule.PlanStorePort planStore,
+                 io.github.paopaonb666.agentbase.toolkit.mcp.McpSources.McpAssembly mcpAssembly,
+                 CompactionService compaction,
+                 io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
+                 io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue,
+                 io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue) {
         this.settings = settings;
         this.llm = llm;
         this.modules = modules;
@@ -141,6 +156,7 @@ public final class AgentRuntime {
         this.compaction = compaction;
         this.redis = redis;
         this.logQueue = logQueue;
+        this.taskQueue = taskQueue;
     }
 
     /** 请求的模块不在 AGENT_MODULES 清单中（入口层据此给出友好报错）。 */
@@ -183,6 +199,11 @@ public final class AgentRuntime {
      */
     public io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue() {
         return logQueue;
+    }
+
+    /** 异步任务队列句柄（ADR-017）：null = TASK_QUEUE_ENABLED=false。 */
+    public io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue() {
+        return taskQueue;
     }
 
     /**
@@ -244,7 +265,7 @@ public final class AgentRuntime {
                 compaction == null ? null : compaction::onRunTerminated,
                 // 工具结果外置通道（条目 6）：store 未装配（未知 checkpointer
                 // 后端）为 null——外置停用，行为退回原样。
-                fileStore);
+                fileStore, redis);
     }
 
     /**
@@ -354,6 +375,9 @@ public final class AgentRuntime {
         if (redis != null) {
             redis.close();
         }
+        if (taskQueue != null) {
+            taskQueue.close();
+        }
         // 日志外送队列放最后关：其他组件关闭时打的日志仍能被外送。
         if (logQueue != null) {
             logQueue.close();
@@ -372,6 +396,7 @@ public final class AgentRuntime {
 
     public static AgentRuntime create(Settings resolved) {
         resolved.ensureProductionReady();
+        io.github.paopaonb666.agentbase.core.storage.MySqlPools.configure(resolved);
         // 无鉴权部署横幅（#196）：secret 空时 HMAC 整层跳过、全部请求落
         // default 用户——development 默认配置就是如此，必须醒目提示而不是
         // 让暴露面静默存在（production 已被 ensureProductionReady 拦下）。
@@ -407,9 +432,11 @@ public final class AgentRuntime {
                 io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"))) {
             chain.add(breakered(fallback, resolved));
         }
+        int effectiveMainConcurrency = Math.min(resolved.llm.mainConcurrency,
+                resolved.llm.maxConcurrency);
         llm = new io.github.paopaonb666.agentbase.core.llm.ResilientModelRuntime(
                 chain.get(0), chain.subList(1, chain.size()),
-                resolved.llm.mainRetries, resolved.llm.mainConcurrency);
+                resolved.llm.mainRetries, effectiveMainConcurrency);
         Map<String, AgentModule> modules = ModuleRegistry.loadModules(
                 resolved.agentModules, null,
                 resolved.agentModulePackages.stream().map(ModuleRegistry::normalizePackage).toList());
@@ -466,7 +493,7 @@ public final class AgentRuntime {
                     LlmFactory.buildLlm(resolved, "fast",
                             io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("fast")),
                     llm,
-                    resolved.llmFast.concurrency);
+                    Math.min(resolved.llmFast.concurrency, resolved.llm.maxConcurrency));
         }
         // 记忆服务经 ServiceLoader SPI 发现（对应 Python entry point 0.3.0
         // 拆分）：基座源码不 import 记忆包；MEMORY_ENABLED=true 而发行包
@@ -524,10 +551,14 @@ public final class AgentRuntime {
         // 启用后连不上 RabbitMQ 不阻塞启动——后台线程自动重连。
         io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue =
                 io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarders.build(resolved.logQueue);
+        io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue taskQueue =
+                resolved.taskQueue.enabled
+                        ? new io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue(resolved.taskQueue)
+                        : null;
         return new AgentRuntime(resolved, llm, modules, pool, checkpointer, recorder,
                 fileStore, memoryService, coreStore,
                 coreStore == null ? null : new io.github.paopaonb666.agentbase.core.storage.PlanStoreAdapter(coreStore),
-                mcp, compaction, redis, logQueue);
+                mcp, compaction, redis, logQueue, taskQueue);
     }
 
     private static java.util.List<AgentTool> moduleTools(Map<String, AgentModule> modules) {

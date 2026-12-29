@@ -28,16 +28,6 @@ public final class CompiledGraph {
 
     private static final Logger LOG = LoggerFactory.getLogger(CompiledGraph.class);
 
-    /**
-     * per-thread 执行互斥（#197）：同 thread 并发 run 会各自 loadState
-     * 起步、每步整行覆盖写快照——last-writer-wins 让历史错乱且无法诊断。
-     * 第二个 run 以 {@link ThreadBusyError} 快速失败（路由层转 409）。
-     * 锁对象按 threadId 常驻（不回收：ReentrantLock 很小，换取无竞态的
-     * 正确性——回收 map 条目会在 unlock/remove 窗口放进两个持有者）。
-     */
-    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>
-            THREAD_LOCKS = new java.util.concurrent.ConcurrentHashMap<>();
-
     /** 同 thread 已有进行中的 run（数据完整性保护，非暂时性错误）。 */
     public static final class ThreadBusyError extends IllegalStateException {
         public ThreadBusyError(String threadId) {
@@ -67,11 +57,21 @@ public final class CompiledGraph {
     private final Checkpointer checkpointer;
     /** 运行终态钩子（#328）：null = 未挂（开关关/端口缺席，零行为变化）。 */
     private final CompactionHook compactionHook;
+    /** Redis 治理状态（WP1 分布式 run lock）：null = 进程内锁。 */
+    private final io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis;
 
     CompiledGraph(String name, Map<String, GraphBuilder.Node> nodes,
                   Map<String, GraphBuilder.Edge> edges, String entry, Checkpointer checkpointer,
                   io.github.paopaonb666.agentbase.core.tools.ToolPool toolPool,
                   CompactionHook compactionHook) {
+        this(name, nodes, edges, entry, checkpointer, toolPool, compactionHook, null);
+    }
+
+    CompiledGraph(String name, Map<String, GraphBuilder.Node> nodes,
+                  Map<String, GraphBuilder.Edge> edges, String entry, Checkpointer checkpointer,
+                  io.github.paopaonb666.agentbase.core.tools.ToolPool toolPool,
+                  CompactionHook compactionHook,
+                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         this.name = name;
         this.nodes = nodes;
         this.edges = edges;
@@ -79,6 +79,7 @@ public final class CompiledGraph {
         this.checkpointer = checkpointer;
         this.toolPoolRef = toolPool;
         this.compactionHook = compactionHook;
+        this.redis = redis;
     }
 
     public String name() {
@@ -95,8 +96,7 @@ public final class CompiledGraph {
      * 权威判定在 {@link #run} 的 tryLock——探针只优化报错时机。
      */
     public boolean isThreadBusy(String threadId) {
-        java.util.concurrent.locks.ReentrantLock lock = THREAD_LOCKS.get(threadId);
-        return lock != null && lock.isLocked();
+        return RunLocks.isBusy(threadId, redis);
     }
 
     /**
@@ -171,9 +171,8 @@ public final class CompiledGraph {
         // per-thread 互斥（#197）：拿不到锁说明同 thread 已有 run 在途——
         // 快速失败（last-writer-wins 的快照互踩从根上消除）。THREAD_BUSY
         // 的 run 根本没执行，不触发终态钩子。
-        java.util.concurrent.locks.ReentrantLock lock =
-                THREAD_LOCKS.computeIfAbsent(config.threadId(), k -> new java.util.concurrent.locks.ReentrantLock());
-        if (!lock.tryLock()) {
+        RunLocks.Handle lock = RunLocks.tryAcquire(config.threadId(), redis);
+        if (lock == null) {
             throw new ThreadBusyError(config.threadId());
         }
         // #7 run 生命周期注册（steering/resume 的共享地基）：per-thread 锁内
@@ -194,7 +193,7 @@ public final class CompiledGraph {
                 RunRegistry.recordLastRun(config.threadId(), handle.userId(), handle.runId(),
                         terminationLabel(outcome, failure, sink));
             }
-            lock.unlock();
+            lock.release();
         }
         // 压缩触发挂点（#328）：锁释放之后调用（hook 实现内部异步，绝不阻塞
         // 运行线程）。仅 CANCELLED 跳过——done/failed/partial 都触发；节点
@@ -635,7 +634,7 @@ public final class CompiledGraph {
      */
     public boolean compactThread(String threadId,
                                  java.util.function.Function<GraphState, java.util.Optional<GraphState>> rewrite) {
-        return compactThread(checkpointer, threadId, rewrite);
+        return compactThread(checkpointer, threadId, rewrite, redis);
     }
 
     /**
@@ -645,12 +644,18 @@ public final class CompiledGraph {
      */
     public static boolean compactThread(Checkpointer checkpointer, String threadId,
                                         java.util.function.Function<GraphState, java.util.Optional<GraphState>> rewrite) {
+        return compactThread(checkpointer, threadId, rewrite, null);
+    }
+
+    /** 带 Redis 的压缩写回入口（与 run 共用 {@link RunLocks} 互斥）。 */
+    public static boolean compactThread(Checkpointer checkpointer, String threadId,
+                                        java.util.function.Function<GraphState, java.util.Optional<GraphState>> rewrite,
+                                        io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis) {
         if (checkpointer == null) {
             return false;
         }
-        java.util.concurrent.locks.ReentrantLock lock =
-                THREAD_LOCKS.computeIfAbsent(threadId, k -> new java.util.concurrent.locks.ReentrantLock());
-        if (!lock.tryLock()) {
+        RunLocks.Handle lock = RunLocks.tryAcquire(threadId, redis);
+        if (lock == null) {
             return false;
         }
         try {
@@ -666,7 +671,7 @@ public final class CompiledGraph {
             persistSnapshot(checkpointer, threadId, rewritten.get());
             return true;
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 

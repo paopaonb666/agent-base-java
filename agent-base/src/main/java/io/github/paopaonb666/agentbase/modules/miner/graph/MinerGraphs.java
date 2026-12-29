@@ -49,6 +49,6 @@ public final class MinerGraphs {
                 .addEdge("extract", "merge")
                 .addEdge("merge", "report")
                 .addEdge("report", GraphBuilder.END)
-                .compile(ctx.checkpointer(), "miner", ctx.toolPool());
+                .compile(ctx.checkpointer(), "miner", ctx.toolPool(), null, ctx.redis());
     }
 }

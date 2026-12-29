@@ -12,7 +12,7 @@ Python 版共用同一个 MySQL 库（对话状态快照表 `ab_thread_states` �
 | CLI | `java -jar agent-base/target/agent-base-0.3.0-exec.jar --message "你好"` | 单轮 / 交互式 / 恢复会话（`--module`、`--thread-id`、`--version`） |
 | SSE 服务 | `java -jar agent-base-memory/target/agent-base-memory-0.3.0-exec.jar --server` | 默认 8000 端口；完整部署形态（基座 + 记忆包） |
 | 容器 | `docker build -t agent-base-java .` | 多阶段构建，非 root（uid/gid 10001），HEALTHCHECK `/health` |
-| Compose | `docker compose up --build` | MySQL 8.0 + Redis 7.4 + RabbitMQ（`logqueue`，可选）+ app（读取 `.env`） |
+| Compose | `docker compose up --build` | MySQL 8.0 + Redis 7.4 + RabbitMQ（`logqueue`，可选）+ app（读取 `.env`）；`--profile worker` 起独立任务 worker |
 
 > 只装基座（`agent-base-0.3.0-exec.jar`）时 `/v1/memory` 返回 404，对应
 > Python「只装基座」语义；日常部署使用 `agent-base-memory` 的 exec jar。
@@ -26,8 +26,9 @@ Python 版共用同一个 MySQL 库（对话状态快照表 `ab_thread_states` �
 - **MySQL 8.0**（生产持久化推荐；`CHECKPOINTER_BACKEND=mysql` 时必需）。
 - **Redis 7.4**（默认开启，承载 nonce 防重放、分布式锁、SSE 镜像等治理状态；
   `REDIS_ENABLED=false` 时回退进程内实现，单进程行为不变）。
-- **RabbitMQ 4.x**（可选，仅日志外送队列 ADR-015 使用；`LOG_QUEUE_ENABLED=false`
-  默认关闭时不连接、不起线程、不挂 appender）。
+- **RabbitMQ 4.x**（可选，日志外送队列 ADR-015 与任务队列 ADR-017 共用；
+  `LOG_QUEUE_ENABLED=false` / `TASK_QUEUE_ENABLED=false` 默认关闭时不连接、
+  不起线程、不挂 appender）。
 
 Windows Git Bash 下若 `mvn` 脚本因路径问题启动失败，请显式设置 `JAVA_HOME`
 指向 JDK 21 并改用 `mvn.cmd`：
@@ -65,6 +66,17 @@ cp .env.example .env
 - **日志外送**：`LOG_QUEUE_ENABLED`（默认 `false`）、`LOG_QUEUE_URL`、
   `LOG_QUEUE_PASSWORD`、`LOG_QUEUE_VHOST`、`LOG_QUEUE_RETENTION_DAYS` 等，
   见 §4c。
+- **限流 / 幂等**：`RATE_LIMIT_ENABLED`（默认 `false`）、
+  `RATE_LIMIT_REQUESTS_PER_MINUTE`、`RATE_LIMIT_BURST`、`RATE_LIMIT_FAIL_OPEN`、
+  `RATE_LIMIT_PROTECTED_PREFIXES`；`IDEMPOTENCY_ENABLED`（默认 `false`）、
+  `IDEMPOTENCY_TTL_SECONDS`、`IDEMPOTENCY_PROTECTED_PREFIXES`，见 §4b。
+- **任务队列**：`TASK_QUEUE_ENABLED`（默认 `false`）、`TASK_QUEUE_URL`、
+  `TASK_QUEUE_TASK_TYPES`、`TASK_QUEUE_EMBEDDED_WORKER`（默认 `true`）等，
+  见 §4g。
+- **保留期**：`RETENTION_*`（线程与审计/版本表清理，默认关闭、默认 dry-run），
+  见 §4d / §4e。
+- **可观测与安全**：`METRICS_TOKEN`、`SLOW_REQUEST_THRESHOLD_SECONDS`、
+  `MEMORY_AUTH_SECRET`（支持逗号分隔多密钥轮换），见 §4h。
 
 ### 生产环境快速失败
 
@@ -92,6 +104,47 @@ cp .env.example .env
   LangGraph checkpoint 表各自独立管理。
 - 数据库账号建议最小权限：应用账号只需业务表的读写权限；审计/账本表
   （如 `tool_call_records`）为只追加表，可收紧 UPDATE/DELETE 权限。
+
+## 4b. Redis 共享层（ADR-012，默认开启）
+
+`REDIS_ENABLED=true`（默认）时，治理状态跨 worker 共享：
+
+| 能力 | Redis 承载 | 语义 |
+| --- | --- | --- |
+| nonce 防重放 | `nonce:{user_id}:{nonce}`（`SET NX EX 2×窗口`） | 跨 worker 重放被拒；Redis 故障回退进程内 LRU |
+| 同线程运行互斥 | `lock:run:{thread_id}`（`SET NX PX` + token + Lua 安全释放 + TTL/3 续租） | 多 worker 下同线程并发 invoke 第二个得 409；Redis 故障拒绝请求（503），不静默降级 |
+| 记忆捕获锁 | `lock:capture:{user_id}`（`SET NX PX` + token + Lua 安全释放） | 同用户捕获跨进程串行；等待超时跳过本轮（下一轮补上），不死等 |
+| 注入快照缓存 | `snap:{thread_id}/{user_id}/{agent_id}`（TTL 限界，±10% 抖动） | 冻结注入段跨 worker 逐字节一致；命中/未命中/错误进指标 |
+| embedding 查询缓存 | `emb:{model}:{sha256}`（TTL 3600s ±10% 抖动；重建锁 `lock:emb:{sha256}`） | 多 worker 共享命中；Redis 故障回退本地 LRU；防击穿 |
+| 限流（默认关闭） | `rl:{route_template}:{user_id}`（Lua 令牌桶） | 按认证主体 + 路由模板限流；超限 429 + `Retry-After`；Redis 故障按 `RATE_LIMIT_FAIL_OPEN` 回退进程内或放行 |
+| 幂等键（默认关闭） | `idem:{user_id}:{key}`（`SET NX EX` 占位 + owner token 条件写回/释放） | 按认证主体隔离；重复键 409；5xx/429/异常释放占位；Redis 故障 fail-open 且不写回 |
+| 夜间捕获批 / 保留期 | `lock:nightly_capture` / `lock:miner_batch` / `lock:thread_retention` / `lock:audit_retention` | 多实例只跑一份，其余让位 |
+| SSE 事件镜像 | Pub/Sub 频道 `sse:{thread_id}` | invoke/resume 事件 best-effort 双写；只读观察端点跨实例订阅（at-most-once，主链路不受影响） |
+
+启用即承诺：连接失败即拒绝启动（不静默降级成"假共享"）。键统一拼
+`REDIS_KEY_PREFIX`（默认 `agent_base:`）。`/health` 出现 `components["redis"]`。
+
+部署要点：
+
+1. **maxmemory-policy 用 `noeviction`**（compose 已配置）：`volatile-lru`
+   会淘汰带 TTL 的锁/nonce，导致互斥失效或重放窗口被绕过；内存不足时
+   宁可写入报错并告警，也不要静默丢治理状态。缓存与治理状态如需隔离，
+   拆到不同实例/DB。
+2. **ACL（生产建议）**：为应用创建受限用户，只允许 `~agent_base:*` 键前缀
+   与所需命令（`get/set/del/expire/eval/evalsha/script|load/scan/publish/subscribe/ping`），
+   禁用 `flushall/keys/config` 等管理命令；示例：
+   `ACL SETUSER agent_app on >密码 ~agent_base:* +@read +@write +@pubsub +eval +evalsha +script|load +ping -@dangerous`。
+3. **巡检**：定期执行 `redis-cli --bigkeys` 与 `redis-cli --hotkeys`
+   （需 `maxmemory-policy` 非 `noeviction` 时 hotkeys 才可用，可临时在从库
+   或维护窗口执行）；关注大 key（>1 MB）与热 key（QPS 显著高于均值）。
+4. **限流 / 幂等**（默认关闭，开启即纳入测试矩阵）：
+   - `RATE_LIMIT_ENABLED=true`、`RATE_LIMIT_REQUESTS_PER_MINUTE`（默认 60）、
+     `RATE_LIMIT_BURST`（默认 10）、`RATE_LIMIT_FAIL_OPEN`（默认 true）、
+     `RATE_LIMIT_PROTECTED_PREFIXES`（默认 `/v1/agents/`）。
+   - `IDEMPOTENCY_ENABLED=true`、`IDEMPOTENCY_TTL_SECONDS`（默认 300）、
+     `IDEMPOTENCY_PROTECTED_PREFIXES`（默认 `/v1/agents/`）；客户端在
+     写请求上带 `Idempotency-Key` 头。
+   - 分级降级口径见 `docs/adr/012-redis-shared-state.md` 决策 8（Python 仓库）。
 
 ## 4c. 日志外送队列（ADR-015，可选，默认关闭）
 
@@ -156,6 +209,155 @@ cp .env.example .env
    app 通过容器内地址覆盖 `LOG_QUEUE_URL`；app 对它只依赖"已启动"，不等
    健康检查——队列没起来不挡服务启动。
 
+## 4d. 对话保留期清理（perf B2，默认关闭）
+
+调度任务 `thread_retention` 按 `thread_index.updated_at` 找出超过
+`RETENTION_MAX_IDLE_DAYS` 天未活跃的线程，删除其全部数据——与
+`DELETE /v1/agents/{module}/threads/{id}` 同一个收口（对话状态、消息树、
+附件、计划快照、线程级记忆摘要与分块；**跨会话记忆保留**）。
+
+| 开关 | 默认 | 含义 |
+| --- | --- | --- |
+| `RETENTION_ENABLED` | `false` | 总闸。声明了任务也不执行，除非显式打开 |
+| `RETENTION_DRY_RUN` | `true` | 只读演练：逐条打日志，不删任何东西 |
+| `RETENTION_MAX_IDLE_DAYS` | `90` | 闲置多少天算过期 |
+| `RETENTION_BATCH_SIZE` | `50` | 单次运行的线程数上限（最久未活跃的先处理） |
+
+启用步骤：`RETENTION_ENABLED=true` 且保持 `RETENTION_DRY_RUN=true`，在
+`SCHEDULER_JOBS_JSON` 声明
+`{"name":"retention","type":"thread_retention","schedule":{"daily_at":"03:30"},"params":{}}`；
+确认日志 `thread_retention: [dry-run] 将删除线程 …` 后，再设
+`RETENTION_DRY_RUN=false`。多实例经 Redis 全局锁 `lock:thread_retention`
+去重；单条失败不中断批次，正有在途写的线程（树锁争用）本轮跳过。
+
+## 4e. 审计/版本表保留期清理（WP2 条目 19，默认关闭）
+
+工具调用审计（`tool_call_records`）与记忆操作/版本史（`memory_ops`、
+`memory_versions`）按 `created_at` 删除超过 `RETENTION_AUDIT_DAYS` 天的记录：
+
+| 开关 | 默认 | 含义 |
+| --- | --- | --- |
+| `RETENTION_AUDIT_ENABLED` | `false` | 总闸；关闭时任务只打 warning 不执行 |
+| `RETENTION_AUDIT_DAYS` | `90` | 保留天数（必须 ≥ 1） |
+| `RETENTION_DRY_RUN` | `true` | 与线程保留期共用：只打日志确认范围，不删数据 |
+
+启用步骤：`RETENTION_AUDIT_ENABLED=true` 并保持 `RETENTION_DRY_RUN=true`，
+在 `SCHEDULER_JOBS_JSON` 声明
+`{"name":"audit_retention","type":"audit_retention","schedule":{"daily_at":"03:45"},"params":{}}`；
+确认日志后设 `RETENTION_DRY_RUN=false`。多实例经 Redis 全局锁
+`lock:audit_retention` 去重；工具审计与记忆审计各自独立失败，不互相阻塞。
+
+## 4f. 慢查询与备份恢复（WP2 条目 20/25）
+
+**慢查询**：`docker-compose.yml` 的 `mysql` 服务已开启
+`--slow_query_log=1 --long_query_time=0.2`，日志写入容器内
+`/var/lib/mysql/slow.log`。排查步骤：
+
+```bash
+docker compose exec mysql cat /var/lib/mysql/slow.log
+docker compose exec mysql mysql -uroot -p -e "SHOW GLOBAL STATUS LIKE 'Slow_queries'"
+```
+
+对慢查询用 `EXPLAIN` 复核执行计划。非 compose 部署可在 `my.cnf` 加同样的
+`slow_query_log` / `long_query_time` 参数。
+
+**备份**：每日全量逻辑备份（RPO 24h；需要更低 RPO 时开启 binlog 并保留
+binlog 归档）：
+
+```bash
+MYSQL_HOST=127.0.0.1 MYSQL_USER=root MYSQL_PASSWORD=... MYSQL_DATABASE=agent_base \
+  scripts/backup_mysql.sh
+```
+
+脚本使用 `--single-transaction` 做 InnoDB 一致性快照（不锁表），凭据写入
+临时 defaults 文件（600 权限、退出即删），先写临时文件并 `gzip -t` 校验后
+原子 rename；`BACKUP_DIR`（默认 `./backups/mysql`）与 `BACKUP_KEEP_DAYS`
+（默认 7）可调。恢复：
+
+```bash
+gunzip -c backups/mysql/agent_base-YYYYMMDD-HHMMSS.sql.gz | \
+  mysql -h 127.0.0.1 -u root -p agent_base
+```
+
+建议每季度做一次恢复演练（恢复到临时库并核对表行数）。
+
+## 4g. 任务队列与 worker（ADR-017，可选，默认关闭）
+
+`TASK_QUEUE_ENABLED=true` 时，RabbitMQ 从"仅日志外送"升级为任务 + 领域
+事件总线：`agent-base.tasks`（direct）、`agent-base.events`（topic）、
+`agent-base.dlx`、四个任务队列（`tasks.memory_capture` / `tasks.ingest` /
+`tasks.scheduler` / `tasks.retention`）、`dlq.*` 与
+`retry.<task_type>.<delay>s`（TTL + DLX 回主交换机）。任务类型白名单由
+`TASK_QUEUE_TASK_TYPES` 控制；payload 只带引用并脱敏/截断（16 KB 上限）；
+入队失败回退进程内执行。
+
+**D1=A 内嵌 worker（默认）**：`TASK_QUEUE_EMBEDDED_WORKER=true` 时 API
+进程在 Spring 生命周期内启动内嵌任务消费者，关停时先停 worker 再关闭运行时；
+`TASK_QUEUE_ENABLED=false` 时不连 broker、不起线程。
+
+**独立 worker（扩容形态）**：
+
+```bash
+java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain \
+  -cp agent-base-memory/target/agent-base-memory-0.3.0-exec.jar \
+  org.springframework.boot.loader.launch.PropertiesLauncher --once 10
+```
+
+参数：`--once N`（处理满 N 条后退出）、`--queues q1,q2`（只消费指定队列）、
+`--help`。worker 使用 `task_idempotency` 消费幂等、单任务超时、TTL 重试/
+死信、断线重连与优雅停机。**若运行独立 worker，请显式设
+`TASK_QUEUE_EMBEDDED_WORKER=false`**，避免 API 内嵌 worker 与独立 worker
+重复消费（幂等表会兜底，但会浪费吞吐）。
+
+**compose**：`docker compose --profile worker up -d --build` 启动 `worker`
+服务（与 app 同镜像，`TASK_QUEUE_ENABLED=true`，消费 `tasks.*` 队列）；
+默认 `docker compose up` 不启动它。
+
+**可观测**：`/health` 出现 `components["rabbitmq"]`（启用时探活，失败
+degraded 但不阻塞请求）；`/metrics` 追加 `task_queue_*` 与
+`rabbitmq_queue_ready{queue}` / `rabbitmq_queue_consumers{queue}`（任务队列
++ DLQ）；`GET /v1/ops/status` 返回队列深度、outbox 积压、缓存/锁指标。
+
+**运维要点**：vhost 隔离建议为任务队列与日志外送使用独立 vhost/账号；
+积压告警看 `rabbitmq_queue_ready` 与 `/v1/ops/status` 的 `queues.depths`；
+DLQ 积压需人工排查后重放（当前无重放 API）；集群 HA 依赖 RabbitMQ 队列
+镜像/quorum 配置。
+
+## 4h. 可观测性、安全与运维收口（WP4）
+
+- **健康与指标**：`/health` 在 MySQL 后端下新增 `components["mysql"]`
+  （共享池 `SELECT 1`，池缺席回退 checkpointer）；`/metrics` 支持
+  `METRICS_TOKEN` Bearer 鉴权（未配置保持开放）；`MemoryMetrics` 使用封闭
+  `MEMORY_OPS` 集合；`CacheMetrics`/`LockMetrics` 提供 `snapshot()` 供
+  `/v1/ops/status` 使用；慢请求（非 SSE）超过
+  `SLOW_REQUEST_THRESHOLD_SECONDS`（默认 1.0s）打 WARNING 日志；
+  `MemoryService.healthProbe` 结果缓存 5s。
+- **请求链路**：CORS 收紧为方法/请求头白名单；gzip 响应压缩（文本/JSON
+  ≥1024 字节，SSE 明确不压缩）；W3C `traceparent` 解析并写入响应
+  `X-Trace-ID`、日志 `trace_id/thread_id/user_id` 字段与任务/事件消息
+  headers；worker 处理任务时恢复 request/trace 上下文。
+- **审计与运维 API**：`GET /threads/{tid}/tool-calls` 与
+  `GET /v1/memory/audit` 支持 `offset`/`since`/`until` 分页与时间窗并返回
+  `next_offset`（tool-calls 另返回 `total`）；新增只读
+  `GET /v1/ops/status`（队列深度、outbox 积压、缓存/锁指标，需身份鉴权）；
+  `CoreStore` 新增 `countPendingOutboxEvents`。
+- **缓存与安全**：记忆/知识库检索工具增加 30s 进程内结果缓存（容量 512，
+  写操作与 `MemoryService.searchCacheVersion()` 变化时失效）；
+  `MEMORY_AUTH_SECRET` 支持逗号分隔多密钥轮换（新密钥放首位、旧密钥保留
+  至窗口结束）；`scripts/audit_sql_injection.py` 静态审计 Java SQL 拼接；
+  上传路由可注入扫描钩子（异常拒绝 400 且不落库）；production 启动检查
+  拒绝 MySQL 占位密码 `agent`。
+- **最小权限账号**：应用账号只需业务表读写权限；`tool_call_records` /
+  `memory_ops` / `memory_versions` 为只追加表，可收紧 UPDATE/DELETE 权限
+  （保留期任务需要 DELETE 时单独授权）。
+- **密钥轮换**：`MEMORY_AUTH_SECRET=new,old` 平滑轮换；客户端切换新密钥后
+  从配置移除旧密钥并重启。
+- **依赖健康**：CI 的 `java-dependency-check` 在未配置 `NVD_API_KEY` 时
+  跳过；生产发布前应配置 `NVD_API_KEY` 并执行完整依赖审计。
+- **降级演练**：停 Redis 验证限流/幂等 fail-open 与锁回退；停 RabbitMQ
+  验证 `/health` degraded、任务入队回退进程内、日志外送不阻塞请求；停
+  MySQL 验证 `/health` degraded 与就绪探针摘流。
+
 ## 5. 容器与 Compose
 
 ```bash
@@ -172,20 +374,30 @@ docker compose up --build
   `logqueue_data`；日志外送默认关闭，app 只等它"已启动"不等健康检查）
 - `app`：本仓库镜像（`Dockerfile`），默认映射 `${APP_PORT:-8000}:8000`，
   容器内通过 `CHECKPOINTER_MYSQL_HOST=mysql`、`REDIS_URL=redis://redis:6379/0`、
-  `LOG_QUEUE_URL=amqp://…@logqueue:5672/%2F` 覆盖 `.env` 中的本机地址
+  `LOG_QUEUE_URL=amqp://…@logqueue:5672/%2F`、
+  `TASK_QUEUE_URL=amqp://…@logqueue:5672/%2F` 覆盖 `.env` 中的本机地址；
+  `TASK_QUEUE_EMBEDDED_WORKER` 默认 `true`
+- `worker`（`profiles: ["worker"]`）：独立任务 worker，与 app 同镜像，
+  `TASK_QUEUE_ENABLED=true`，消费 `tasks.*` 队列；默认不随 `docker compose up`
+  启动，启用方式见 §4g
 
 容器内 `/app/data` 为可写数据目录（上传文件等），挂载 `app_data` 卷。
 
 ## 6. 健康检查与可观测
 
-- `GET /health`：组件化健康状态（checkpointer / model / memory / redis /
-  log_queue 等）；降级时 HTTP 仍返回 200，响应体 `status` 为 `degraded`。
-- `GET /metrics`：Prometheus 文本格式指标（请求、工具、LLM、记忆检索等；
-  `LOG_QUEUE_ENABLED=true` 时追加 `log_queue_*`，含 `log_queue_ready` 队列深度）。
+- `GET /health`：组件化健康状态（checkpointer / mysql / model / memory /
+  redis / log_queue / rabbitmq / scheduler 等）；降级时 HTTP 仍返回 200，
+  响应体 `status` 为 `degraded`。
+- `GET /metrics`：Prometheus 文本格式指标（请求、工具、LLM、记忆检索、
+  缓存/锁/Redis/池/任务队列等；`LOG_QUEUE_ENABLED=true` 时追加
+  `log_queue_*`，含 `log_queue_ready` 队列深度）；`METRICS_TOKEN` 非空时
+  要求 `Authorization: Bearer <token>`。
+- `GET /v1/ops/status`：只读运维状态（队列深度、outbox 积压、缓存/锁
+  快照、redis/task_queue 启用状态），需身份鉴权。
 - `GET /v1/system/config`：统一鉴权 + 字段级脱敏后的运行配置视图。
 - 日志：`LOG_JSON=true` 输出与 Python 版同字段的 JSON 行
-  （`ts/level/logger/request_id/message`）；人类可读行毫秒分隔符差异见
-  `docs/java-differences.md`。
+  （`ts/level/logger/request_id/trace_id/thread_id/user_id/message`）；
+  人类可读行毫秒分隔符差异见 `docs/java-differences.md`。
 
 ## 7. 安全要点
 
@@ -194,7 +406,9 @@ docker compose up --build
   默认 300s，窗口内 nonce 重放返回 401。
 - `ENV=production` 且防重放窗口 > 0 时强制携带 `X-User-Nonce`。
 - CORS 方法集为显式清单（`GET/POST/PATCH/DELETE/HEAD/OPTIONS`），
-  `exposedHeaders` 含 `X-Request-ID` / `Retry-After`。
+  `exposedHeaders` 含 `X-Request-ID` / `X-Trace-ID` / `Retry-After`。
+- `MEMORY_AUTH_SECRET` 支持逗号分隔多密钥轮换；production 拒绝 MySQL 占位
+  密码 `agent`；上传路由可注入扫描钩子（异常拒绝 400 不落库）。
 - 日志、指标、错误信息中不得出现 API key、密码或完整 prompt。
 - 漏洞报告请按 [SECURITY.md](../SECURITY.md) 私下提交，不要开公开 issue。
 

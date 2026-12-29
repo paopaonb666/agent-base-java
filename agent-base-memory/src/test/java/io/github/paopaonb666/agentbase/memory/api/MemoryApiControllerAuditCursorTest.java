@@ -204,4 +204,34 @@ class MemoryApiControllerAuditCursorTest {
                 controller.audit(50, null, null, "abc:op1", "alice", null, null, null));
         assertEquals(422, composite.status());
     }
+
+    // ── WP4：offset 分页 + since/until 时间窗 ───────────────────────────
+
+    @Test
+    void auditOffsetAndUntilWindow() {
+        seedOp(store, "a", "chat:t1", T - 2);
+        seedOp(store, "b", "chat:t1", T - 1);
+        seedOp(store, "c", "chat:t1", T);
+        seedOp(store, "d", "chat:t1", T + 1);
+
+        Map<String, Object> window = controller.audit(2, null, T - 2, T, null, 0,
+                "alice", null, null, null);
+        assertEquals(List.of("c", "b"), opIds(window));
+        assertEquals(2, window.get("next_offset"));
+
+        Map<String, Object> tail = controller.audit(2, null, T - 2, T, null, 2,
+                "alice", null, null, null);
+        assertEquals(List.of("a"), opIds(tail));
+        assertTrue(tail.containsKey("next_offset"));
+        assertNull(tail.get("next_offset"));
+
+        Map<String, Object> bounded = controller.audit(2, null, T - 1, T, null, 0,
+                "alice", null, null, null);
+        assertEquals(List.of("c", "b"), opIds(bounded));
+        assertNull(bounded.get("next_offset"), "窗口内仅 2 条，无更多");
+
+        HttpError bad = assertThrows(HttpError.class, () -> controller.audit(10, null, T, T - 1,
+                null, 0, "alice", null, null, null));
+        assertEquals(400, bad.status());
+    }
 }

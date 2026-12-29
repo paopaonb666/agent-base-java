@@ -319,9 +319,20 @@ public class AgentsRoutes {
         // 顺序注入；任何一段失败都静默降级。
         var memory = runtime.memory();
         if (memory != null) {
-            String contextBlock = memory.composeContext(userId, module, fullThreadId);
-            String summaryBlock = memory.summaryContext(userId, module, fullThreadId);
-            String recallBlock = memory.recallContext(userId, rawMessage);
+            // WP2 条目 78：三段上下文并行组装（保持注入顺序 compose→summary→recall，
+            // 各自失败降级 null——与串行口径逐字节一致）。
+            java.util.concurrent.CompletableFuture<String> contextFuture =
+                    java.util.concurrent.CompletableFuture.supplyAsync(
+                            () -> safeContext(() -> memory.composeContext(userId, module, fullThreadId)));
+            java.util.concurrent.CompletableFuture<String> summaryFuture =
+                    java.util.concurrent.CompletableFuture.supplyAsync(
+                            () -> safeContext(() -> memory.summaryContext(userId, module, fullThreadId)));
+            java.util.concurrent.CompletableFuture<String> recallFuture =
+                    java.util.concurrent.CompletableFuture.supplyAsync(
+                            () -> safeContext(() -> memory.recallContext(userId, rawMessage)));
+            String contextBlock = contextFuture.join();
+            String summaryBlock = summaryFuture.join();
+            String recallBlock = recallFuture.join();
             // 条目 13（PromptComposer）：注入层只在日志侧标注层 id/版本——
             // composeContext/recallContext 返回值与下方 SystemMessage 消息
             // 构造逐字节不动（冻结段快照缓存语义不受影响）。graph 字段=发起
@@ -349,7 +360,7 @@ public class AgentsRoutes {
             if (fileStore == null) {
                 throw new HttpError(503, ErrorCode.STORAGE_UNAVAILABLE, "附件存储未启用（存储后端不可用）");
             }
-            List<UploadedFileInfo> attachmentInfos = fileStore.getMany(effectiveAttachments);
+            List<UploadedFileInfo> attachmentInfos = UploadedFileStore.getMany(fileStore, effectiveAttachments, UploadedFileStore.Mode.FULL);
             List<String> missingOrUnauthorized = new ArrayList<>();
             for (String fileId : effectiveAttachments) {
                 boolean exists = attachmentInfos.stream().anyMatch(i -> i.fileId().equals(fileId));
@@ -450,6 +461,16 @@ public class AgentsRoutes {
                 response, effectiveAttachments.isEmpty() ? null : effectiveAttachments, treeHooks);
     }
 
+    /** 记忆上下文段的安全求值：异常降级 null（不打断其余段）。 */
+    private static String safeContext(java.util.function.Supplier<String> supplier) {
+        try {
+            return supplier.get();
+        } catch (RuntimeException e) {
+            LOG.warn("memory: 上下文段组装失败（本轮不注入该段）", e);
+            return null;
+        }
+    }
+
     /** 附件 id 去重（保序，账本 C8）：重复 id 只注入一次。 */
     private static List<String> dedupeAttachments(List<String> attachments) {
         if (attachments == null || attachments.isEmpty()) {
@@ -537,15 +558,15 @@ public class AgentsRoutes {
         String rawMessage = body.message() == null ? "" : body.message();
         String title = regenerate || rawMessage.isEmpty() ? userThreadId
                 : rawMessage.substring(0, Math.min(60, rawMessage.length()));
-        boolean preexisting = treeStore.getThreadIndex(fullThreadId) != null;
-        var claimed = treeStore.claimThreadIndex(
+        var claim = io.github.paopaonb666.agentbase.core.storage.CoreStore.claimOrGet(treeStore,
                 io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord.create(
                         fullThreadId, userId, module, title));
+        var claimed = claim.entry();
         if (!claimed.userId().equals(userId)) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
         }
         // C7：本次新插的索引行在树写失败时回滚（刷新型认领不回滚）。
-        boolean claimedFresh = !preexisting;
+        boolean claimedFresh = claim.created();
         // 树写用请求模块图（消息面与线程命名空间一致；mode=plan 的轮也挂
         // 在请求模块名下——决策 5）。
         CompiledGraph messageGraph = runtime.graph(module);
@@ -864,7 +885,7 @@ public class AgentsRoutes {
         if (memory == null || !memory.captureReady()) {
             return null;
         }
-        return wrapContext(() -> {
+        Runnable localCapture = wrapContext(() -> {
             try {
                 GraphState snapshot = graph.getState(config);
                 List<ChatMessage> messages = snapshot == null ? List.of() : snapshot.messages();
@@ -884,6 +905,24 @@ public class AgentsRoutes {
                         .warn("memory: 后台记忆形成失败（不影响对话）", e);
             }
         });
+        var taskQueue = runtime.taskQueue();
+        if (taskQueue == null || !taskQueue.supports("memory_capture")) {
+            return localCapture;
+        }
+        return wrapContext(() -> {
+            try {
+                String userId = config.userId() == null || config.userId().isEmpty()
+                        ? "default" : config.userId();
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("user_id", userId);
+                payload.put("agent_id", module);
+                payload.put("thread_id", new ThreadId(module, userThreadId).toString());
+                taskQueue.publish("memory_capture", payload, taskHeaders());
+            } catch (Exception e) {
+                LOG.warn("memory: 任务队列入队失败，回退进程内记忆形成", e);
+                localCapture.run();
+            }
+        });
     }
 
     /**
@@ -901,6 +940,20 @@ public class AgentsRoutes {
             return 0;
         }
         return Math.max(0, folded.intValue());
+    }
+
+    /** 任务消息 headers：透传 request_id/trace_id（WP4 条目 94）。 */
+    private static Map<String, String> taskHeaders() {
+        Map<String, String> headers = new LinkedHashMap<>();
+        String rid = io.github.paopaonb666.agentbase.extensions.Observability.requestId();
+        String trace = io.github.paopaonb666.agentbase.extensions.Observability.traceId();
+        if (!rid.isEmpty()) {
+            headers.put("request_id", rid);
+        }
+        if (!trace.isEmpty()) {
+            headers.put("trace_id", trace);
+        }
+        return headers;
     }
 
     private static Runnable wrapContext(Runnable body) {
@@ -1029,11 +1082,14 @@ public class AgentsRoutes {
                                              @RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
                                              @RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
                                              @RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader,
-                                             @RequestParam(value = "include_system", required = false) String includeSystem) {
+                                             @RequestParam(value = "include_system", required = false) String includeSystem,
+                                             @RequestParam(value = "after_seq", defaultValue = "0") int afterSeq,
+                                             @RequestParam(value = "limit", defaultValue = "0") int limit) {
         // 缺省/非 true 值一律视为 false（system 不上屏）；"1" 是惯用简写。
         // 与 deleteThread 的 purge_memories 解析同款。
         boolean withSystem = "true".equalsIgnoreCase(includeSystem) || "1".equals(includeSystem);
-        return threadHistory(module, threadId, userIdHeader, sigHeader, tsHeader, nonceHeader, withSystem);
+        return threadHistory(module, threadId, userIdHeader, sigHeader, tsHeader, nonceHeader,
+                withSystem, afterSeq, limit);
     }
 
     /** 六参形态（include_system 缺省 false）：既有调用方/测试的兼容入口。 */
@@ -1043,10 +1099,28 @@ public class AgentsRoutes {
         return threadHistory(module, threadId, userIdHeader, sigHeader, tsHeader, nonceHeader, false);
     }
 
+    /** 七参字符串形态（include_system 原始查询参数）：既有测试直调兼容。 */
+    public Map<String, Object> threadHistory(String module, String threadId,
+                                             String userIdHeader, String sigHeader,
+                                             String tsHeader, String nonceHeader,
+                                             String includeSystem) {
+        boolean withSystem = "true".equalsIgnoreCase(includeSystem) || "1".equals(includeSystem);
+        return threadHistory(module, threadId, userIdHeader, sigHeader, tsHeader, nonceHeader,
+                withSystem, 0, 0);
+    }
+
     public Map<String, Object> threadHistory(String module, String threadId,
                                              String userIdHeader, String sigHeader,
                                              String tsHeader, String nonceHeader,
                                              boolean includeSystem) {
+        return threadHistory(module, threadId, userIdHeader, sigHeader, tsHeader, nonceHeader,
+                includeSystem, 0, 0);
+    }
+
+    public Map<String, Object> threadHistory(String module, String threadId,
+                                             String userIdHeader, String sigHeader,
+                                             String tsHeader, String nonceHeader,
+                                             boolean includeSystem, int afterSeq, int limit) {
         // 鉴权先行（对应 Python get_current_user 依赖先于一切处理逻辑）。
         String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
         validateThreadId(threadId);
@@ -1077,15 +1151,30 @@ public class AgentsRoutes {
                         path = List.of(); // 指针漂移：空历史（下轮物化自愈）
                     }
                 }
-                messages = TreeNodes.historyNodes(path);
+                List<MessageNodeRecord> page = new ArrayList<>();
+                int nextCursor = 0;
+                for (MessageNodeRecord node : path) {
+                    if (node.seq() <= afterSeq) {
+                        continue;
+                    }
+                    if (limit > 0 && page.size() >= limit) {
+                        nextCursor = page.get(page.size() - 1).seq();
+                        break;
+                    }
+                    page.add(node);
+                }
+                messages = TreeNodes.historyNodes(page);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("thread_id", threadId);
+                out.put("module", module);
+                out.put("messages", messages);
+                if (limit > 0 && nextCursor > 0) {
+                    out.put("next_cursor", nextCursor);
+                }
+                return out;
             } catch (TreeService.TreeBusyError e) {
                 throw new HttpError(503, ErrorCode.THREAD_BUSY, e.getMessage());
             }
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("thread_id", threadId);
-            out.put("module", module);
-            out.put("messages", messages);
-            return out;
         }
         GraphState snapshot = graph.getState(config);
         List<Map<String, Object>> messages = new ArrayList<>();
@@ -1575,11 +1664,21 @@ public class AgentsRoutes {
         return toolCalls(module, threadId, limit, 0, userIdHeader, sigHeader, tsHeader, nonceHeader);
     }
 
+    /** 八参形态（A-#217 offset 缺省 0；无 mapping 注解，兼容旧调用方/测试）。 */
+    public Map<String, Object> toolCalls(String module, String threadId, int limit, int offset,
+                                         String userIdHeader, String sigHeader,
+                                         String tsHeader, String nonceHeader) {
+        return toolCalls(module, threadId, limit, offset, null, null,
+                userIdHeader, sigHeader, tsHeader, nonceHeader);
+    }
+
     @GetMapping("/{module}/threads/{thread_id}/tool-calls")
     public Map<String, Object> toolCalls(@PathVariable("module") String module,
                                          @PathVariable("thread_id") String threadId,
                                          @RequestParam(value = "limit", defaultValue = "100") int limit,
                                          @RequestParam(value = "offset", defaultValue = "0") int offset,
+                                         @RequestParam(value = "since", required = false) Double since,
+                                         @RequestParam(value = "until", required = false) Double until,
                                          @RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
                                          @RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
                                          @RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
@@ -1590,27 +1689,42 @@ public class AgentsRoutes {
         if (!knownModule(module)) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "unknown module '" + module + "'");
         }
+        if (since != null && until != null && until < since) {
+            throw new HttpError(400, ErrorCode.BAD_REQUEST, "until must be >= since");
+        }
         threadOwnerOr404(module, threadId, userId);
         var recorder = runtime.toolRecorder();
         if (recorder == null) {
             return Map.of("tool_calls", List.of());
         }
         // A-#217 分页（#204 探针行先例）：offset 从最新一端跳过，取
-        // limit+1 探针行——多出 1 行即还有更旧记录，回 next_offset；无更多
-        // 时不发键（旧 wire 逐字节）。列表是时间升序（SQL DESC 查询已反转
-        // ——两实现同口径），探针窗超限裁剪取**尾部** limit 条（窗口内最新
-        // 段），升序进升序出。
+        // limit+1 探针行——多出 1 行即还有更旧记录。WP4 条目 106 起响应
+        // 附 total 与 next_offset（无更多时为 null，对齐 Python）。
         int effLimit = Math.max(1, Math.min(limit, 500));
         int effOffset = Math.max(0, offset);
-        List<Map<String, Object>> page = recorder.listForThread(
-                new ThreadId(module, threadId).toString(), effLimit + 1, effOffset);
-        Map<String, Object> out = new LinkedHashMap<>();
+        String fullThreadId = new ThreadId(module, threadId).toString();
+        List<Map<String, Object>> page = (since == null && until == null)
+                ? recorder.listForThread(fullThreadId, effLimit + 1, effOffset)
+                : recorder.listForThread(fullThreadId, effLimit + 1, effOffset, since, until);
         boolean hasMore = page.size() > effLimit;
-        out.put("tool_calls", hasMore
-                ? page.subList(page.size() - effLimit, page.size()) : page);
-        if (hasMore) {
-            out.put("next_offset", effOffset + effLimit);
+        List<Map<String, Object>> records = hasMore
+                ? page.subList(page.size() - effLimit, page.size()) : page;
+        long total;
+        try {
+            total = recorder.countForThread(fullThreadId, since, until);
+        } catch (RuntimeException e) {
+            total = -1;
         }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("tool_calls", records);
+        out.put("total", total >= 0 ? total : null);
+        Integer nextOffset;
+        if (total >= 0) {
+            nextOffset = effOffset + effLimit < total ? effOffset + effLimit : null;
+        } else {
+            nextOffset = hasMore ? effOffset + effLimit : null;
+        }
+        out.put("next_offset", nextOffset);
         return out;
     }
 

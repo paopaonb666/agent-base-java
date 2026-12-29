@@ -229,6 +229,80 @@ public class FakeRedisService implements RedisService {
     }
 
     @Override
+    public boolean rateLimitAllow(String key, double ratePerSecond, int burst,
+                                  double nowSeconds, long ttlSeconds) {
+        String tokensKey = k(key) + ":tokens";
+        String tsKey = k(key) + ":ts";
+        double tokens;
+        double ts;
+        if (alive(tokensKey) && alive(tsKey)) {
+            tokens = Double.parseDouble(data.get(tokensKey));
+            ts = Double.parseDouble(data.get(tsKey));
+        } else {
+            tokens = burst;
+            ts = nowSeconds;
+        }
+        double delta = Math.max(0.0, nowSeconds - ts);
+        tokens = Math.min(burst, tokens + delta * ratePerSecond);
+        boolean allowed = tokens >= 1.0;
+        if (allowed) {
+            tokens -= 1.0;
+        }
+        data.put(tokensKey, Double.toString(tokens));
+        data.put(tsKey, Double.toString(nowSeconds));
+        expiry.put(tokensKey, System.nanoTime() / 1_000_000L + Math.max(ttlSeconds, 0) * 1000L);
+        expiry.put(tsKey, System.nanoTime() / 1_000_000L + Math.max(ttlSeconds, 0) * 1000L);
+        return allowed;
+    }
+
+    @Override
+    public RedisPipeline pipeline() {
+        return new RedisPipeline() {
+            private final List<Runnable> ops = new ArrayList<>();
+            private final List<java.util.function.Supplier<Object>> results = new ArrayList<>();
+
+            @Override
+            public RedisPipeline get(String key) {
+                ops.add(() -> results.add(() -> FakeRedisService.this.get(key)));
+                return this;
+            }
+
+            @Override
+            public RedisPipeline setEx(String key, String value, long ttlSeconds) {
+                ops.add(() -> results.add(() -> {
+                    FakeRedisService.this.setEx(key, value, ttlSeconds);
+                    return null;
+                }));
+                return this;
+            }
+
+            @Override
+            public RedisPipeline setNx(String key, String value, long ttlSeconds) {
+                ops.add(() -> results.add(() -> FakeRedisService.this.setNx(key, value, ttlSeconds)));
+                return this;
+            }
+
+            @Override
+            public RedisPipeline delete(String... keys) {
+                ops.add(() -> results.add(() -> FakeRedisService.this.delete(keys)));
+                return this;
+            }
+
+            @Override
+            public java.util.List<Object> execute() {
+                for (Runnable op : ops) {
+                    op.run();
+                }
+                List<Object> out = new ArrayList<>();
+                for (var supplier : results) {
+                    out.add(supplier.get());
+                }
+                return out;
+            }
+        };
+    }
+
+    @Override
     public void close() {
         closed = true;
     }

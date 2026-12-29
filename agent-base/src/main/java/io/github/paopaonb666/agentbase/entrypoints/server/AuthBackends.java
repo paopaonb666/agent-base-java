@@ -156,7 +156,15 @@ public final class AuthBackends {
                 userId = userIdHeader;
             }
             String secret = settings.memory.authSecret.value().strip();
-            if (!secret.isEmpty()) {
+            // 密钥轮换窗口（WP4 条目 126）：MEMORY_AUTH_SECRET 支持逗号分隔多个
+            // 密钥，任一匹配即通过；新密钥放首位、旧密钥保留至窗口结束。
+            java.util.List<String> secrets = new java.util.ArrayList<>();
+            for (String part : secret.split(",")) {
+                if (!part.strip().isEmpty()) {
+                    secrets.add(part.strip());
+                }
+            }
+            if (!secrets.isEmpty()) {
                 long window = settings.memory.authReplayWindowSeconds;
                 String timestamp = "";
                 String nonce = "";
@@ -194,24 +202,31 @@ public final class AuthBackends {
                                 "缺少 X-User-Nonce：生产环境已启用防重放（时间窗内必须携带一次性 nonce）");
                     }
                     String message = userId + "\n" + timestamp + "\n" + nonce;
-                    verifySignature(sigHeader, secret, message);
+                    verifySignature(sigHeader, secrets, message);
                     if (!nonce.isEmpty()) {
                         // 通过了签名校验才记账/查账：错签名的 nonce 不占用缓存。
                         rejectReplay(userId, nonce, ts + 2.0 * window, nowSeconds);
                     }
                 } else {
-                    verifySignature(sigHeader, secret, userId);
+                    verifySignature(sigHeader, secrets, userId);
                 }
             }
             return userId;
         }
 
-        private static void verifySignature(String sigHeader, String secret, String message) {
+        private static void verifySignature(String sigHeader, java.util.List<String> secrets, String message) {
             String sig = sigHeader == null ? "" : sigHeader;
-            String expected = hmacSha256Hex(secret, message);
-            // 常量时间比较（对应 hmac.compare_digest 的防时序语义）。
-            if (!java.security.MessageDigest.isEqual(
-                    sig.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8))) {
+            boolean matched = false;
+            for (String candidate : secrets) {
+                String expected = hmacSha256Hex(candidate, message);
+                // 常量时间比较（对应 hmac.compare_digest 的防时序语义）。
+                if (java.security.MessageDigest.isEqual(
+                        sig.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8))) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
                 throw new HttpError(401, ErrorCode.UNAUTHORIZED, "X-User-Sig 缺失或不正确：该部署已启用记忆身份鉴权");
             }
         }
@@ -226,7 +241,7 @@ public final class AuthBackends {
         private void rejectReplay(String userId, String nonce, double expiresAt, double nowSeconds) {
             if (redis != null) {
                 try {
-                    boolean claimed = redis.setNx("nonce:" + userId + ":" + nonce, "1",
+                    boolean claimed = redis.setNx(io.github.paopaonb666.agentbase.core.RedisKeys.nonce(userId, nonce), "1",
                             (long) (2 * (expiresAt - nowSeconds)));
                     if (!claimed) {
                         throw new HttpError(401, ErrorCode.UNAUTHORIZED, "X-User-Nonce 已使用：重放被拒绝");

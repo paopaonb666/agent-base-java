@@ -72,6 +72,24 @@ public final class UploadedFileStores {
             "file_id, thread_id, module, user_id, filename, format, pages, paragraphs,"
                     + " truncated, text_len, warning, extracted_text, content, created_at";
 
+    /** 列裁剪（WP2 条目 16）：META 不取正文/原始字节。 */
+    private static final String MYSQL_SELECT_META =
+            "file_id, thread_id, module, user_id, filename, format, pages, paragraphs,"
+                    + " truncated, text_len, warning, created_at";
+
+    /** 列裁剪：TEXT 取 extracted_text，不取 content。 */
+    private static final String MYSQL_SELECT_TEXT =
+            "file_id, thread_id, module, user_id, filename, format, pages, paragraphs,"
+                    + " truncated, text_len, warning, extracted_text, created_at";
+
+    private static String selectColumns(UploadedFileStore.Mode mode) {
+        return switch (mode) {
+            case META -> MYSQL_SELECT_META;
+            case TEXT -> MYSQL_SELECT_TEXT;
+            case FULL -> MYSQL_SELECT_COLUMNS;
+        };
+    }
+
     private static final String MYSQL_INSERT_SQL =
             "INSERT INTO uploaded_files (file_id, thread_id, module, user_id,"
                     + " filename, format, pages, paragraphs, truncated, text_len, warning,"
@@ -241,7 +259,7 @@ public final class UploadedFileStores {
      * 漏改点，审查只点了 toollog 本处同病；对应 aiomysql 按操作连接）。
      * 建表 DDL 首写时执行（幂等，alembic 0003 + 0006 的合并形态）。
      */
-    public static final class MySqlUploadedFileStore implements UploadedFileStore {
+    public static final class MySqlUploadedFileStore implements UploadedFileStore, UploadedFileStore.ModeAware {
 
         private final Settings settings;
         private volatile boolean tableReady = false;
@@ -281,18 +299,23 @@ public final class UploadedFileStores {
 
         @Override
         public List<UploadedFileInfo> getMany(List<String> fileIds) {
+            return getMany(fileIds, UploadedFileStore.Mode.FULL);
+        }
+
+        @Override
+        public List<UploadedFileInfo> getMany(List<String> fileIds, UploadedFileStore.Mode mode) {
             if (fileIds.isEmpty()) {
                 return List.of();
             }
             String placeholders = String.join(",", Collections.nCopies(fileIds.size(), "?"));
             try (Connection conn = connect();
                  PreparedStatement ps = conn.prepareStatement(
-                         "SELECT " + MYSQL_SELECT_COLUMNS + " FROM uploaded_files"
+                         "SELECT " + selectColumns(mode) + " FROM uploaded_files"
                                  + " WHERE file_id IN (" + placeholders + ")")) {
                 for (int i = 0; i < fileIds.size(); i++) {
                     ps.setString(i + 1, fileIds.get(i));
                 }
-                return readInRequestOrder(ps, fileIds);
+                return readInRequestOrder(ps, fileIds, mode);
             } catch (SQLException e) {
                 throw new IllegalStateException("filestore: mysql get_many failed: " + e.getMessage(), e);
             }
@@ -396,7 +419,7 @@ public final class UploadedFileStores {
         /** listForUser 的查询体：module=等值过滤；excludeModule=排除哨兵行（L92）。 */
         private List<UploadedFileInfo> listForUserInternal(
                 String userId, String module, String excludeModule, int limit) {
-            StringBuilder sql = new StringBuilder("SELECT " + MYSQL_SELECT_COLUMNS
+            StringBuilder sql = new StringBuilder("SELECT " + MYSQL_SELECT_META
                     + " FROM uploaded_files WHERE user_id = ?");
             if (module != null) {
                 sql.append(" AND module = ?");
@@ -419,7 +442,7 @@ public final class UploadedFileStores {
                 List<UploadedFileInfo> out = new ArrayList<>();
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        out.add(toInfo(rs));
+                        out.add(toInfo(rs, UploadedFileStore.Mode.META));
                     }
                 }
                 return out;
@@ -429,12 +452,13 @@ public final class UploadedFileStores {
         }
 
         /** 按请求顺序整理命中行（get_many 的保序语义，与 Python 侧一致）。 */
-        private static List<UploadedFileInfo> readInRequestOrder(PreparedStatement ps, List<String> fileIds)
+        private static List<UploadedFileInfo> readInRequestOrder(PreparedStatement ps, List<String> fileIds,
+                                                                 UploadedFileStore.Mode mode)
                 throws SQLException {
             Map<String, UploadedFileInfo> infos = new LinkedHashMap<>();
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    UploadedFileInfo info = toInfo(rs);
+                    UploadedFileInfo info = toInfo(rs, mode);
                     infos.put(info.fileId(), info);
                 }
             }
@@ -448,10 +472,17 @@ public final class UploadedFileStores {
             return found;
         }
 
-        /** 行 → record（列序即 MYSQL_SELECT_COLUMNS 列序，created_at 由 TIMESTAMP 反推 epoch 秒）。 */
-        private static UploadedFileInfo toInfo(ResultSet rs) throws SQLException {
-            Timestamp created = rs.getTimestamp(14);
-            byte[] content = rs.getBytes(13);
+        /** 行 → record（按模式列序映射；created_at 由 TIMESTAMP 反推 epoch 秒）。 */
+        private static UploadedFileInfo toInfo(ResultSet rs, UploadedFileStore.Mode mode) throws SQLException {
+            int createdIndex = switch (mode) {
+                case META -> 12;
+                case TEXT -> 13;
+                case FULL -> 14;
+            };
+            Timestamp created = rs.getTimestamp(createdIndex);
+            String extractedText = mode == UploadedFileStore.Mode.META
+                    ? "" : textOrEmpty(rs.getString(12));
+            byte[] content = mode == UploadedFileStore.Mode.FULL ? rs.getBytes(13) : null;
             return new UploadedFileInfo(
                     rs.getString(1),
                     rs.getString(2),
@@ -464,7 +495,7 @@ public final class UploadedFileStores {
                     rs.getInt(9) != 0,
                     rs.getInt(10),
                     textOrEmpty(rs.getString(11)),
-                    textOrEmpty(rs.getString(12)),
+                    extractedText,
                     content == null ? new byte[0] : content,
                     created != null ? created.getTime() / 1000.0 : nowSeconds());
         }
