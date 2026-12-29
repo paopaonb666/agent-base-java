@@ -13,6 +13,9 @@ import io.lettuce.core.ScanArgs;
 import io.lettuce.core.ScanIterator;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.SetArgs;
+import io.lettuce.core.StreamMessage;
+import io.lettuce.core.XAddArgs;
+import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.pubsub.RedisPubSubAdapter;
@@ -320,6 +323,35 @@ final class LettuceRedisService implements RedisService {
                 new String[]{k(key)}, String.valueOf(ratePerSecond), String.valueOf(burst),
                 String.valueOf(nowSeconds), String.valueOf(ttlSeconds)));
         return result != null && result == 1;
+    }
+
+    @Override
+    public String xadd(String key, java.util.Map<String, String> fields, int maxLen,
+                       long expireSeconds) {
+        return timed("xadd", () -> {
+            String id = sync.xadd(k(key), fields,
+                    XAddArgs.Builder.maxlen(Math.max(1, maxLen)).approximateTrimming());
+            sync.expire(k(key), Math.max(1, expireSeconds));
+            return id;
+        });
+    }
+
+    @Override
+    public java.util.List<StreamEntry> xread(String key, String afterId, int count,
+                                             long blockMillis) {
+        return timed("xread", () -> {
+            java.util.List<StreamMessage<String, String>> messages = sync.xread(
+                    XReadArgs.Builder.count(Math.max(1, count)).block(Math.max(0, blockMillis)),
+                    XReadArgs.StreamOffset.from(k(key), afterId == null ? "0-0" : afterId));
+            java.util.List<StreamEntry> out = new java.util.ArrayList<>();
+            if (messages != null) {
+                for (StreamMessage<String, String> message : messages) {
+                    out.add(new StreamEntry(message.getId(),
+                            new java.util.LinkedHashMap<>(message.getBody())));
+                }
+            }
+            return out;
+        });
     }
 
     @Override

@@ -28,6 +28,8 @@ tags:
   description: 会话消息树（TreeRoutes）
 - name: triggers
   description: 事件触发器（TriggersRoutes）
+- name: runs
+  description: Run 协议面与用量（RunsRoutes）
 - name: memory
   description: 记忆子系统（agent-base-memory MemoryApiController）
 paths:
@@ -1357,6 +1359,526 @@ paths:
             application/json:
               schema:
                 type: object
+  /v1/runs:
+    post:
+      operationId: createRun
+      tags:
+      - runs
+      summary: 创建 detached run（202；graph_module 建前算好；同线程独占 409）
+      x-produces:
+      - application/json
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunCreateRequest'
+      responses:
+        '202':
+          description: 已创建（queued；inline 模式由 app 进程内异步执行，queue 模式经 outbox 投递）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunCreateResponse'
+        '400':
+          description: 请求语义错误（bad_request）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 模块/线程不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 线程已有 occupying run（run_conflict）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '429':
+          description: 用户 occupying run 配额超限（rate_limited）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+    get:
+      operationId: listRuns
+      tags:
+      - runs
+      summary: 当前用户 run 列表（created_at,run_id 降序键集游标）
+      x-produces:
+      - application/json
+      parameters:
+      - name: thread_id
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 20
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunList'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}:
+    get:
+      operationId: getRun
+      tags:
+      - runs
+      summary: run 详情（非属主/不存在 404 掩蔽）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/events:
+    get:
+      operationId: streamRunEvents
+      tags:
+      - runs
+      summary: 提交视图 SSE（after_seq/Last-Event-ID 断线续传；410 events_expired；静默巡检）
+      x-produces:
+      - text/event-stream
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: after_seq
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+      - name: Last-Event-ID
+        in: header
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: SSE 事件流（持久事件带 id 字段；ping 无 id）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: after_seq 非法（invalid_after_seq）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '410':
+          description: 事件已裁剪（events_expired；返回 pruned_before_seq）
+          content:
+            application/json:
+              schema:
+                type: object
+        '429':
+          description: 每用户 SSE 订阅配额超限（rate_limited + Retry-After）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/cancel:
+    post:
+      operationId: cancelRun
+      tags:
+      - runs
+      summary: 请求取消 run（终态 409）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunCancelResponse'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态冲突（run_conflict）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/steer:
+    post:
+      operationId: steerRun
+      tags:
+      - runs
+      summary: 向 running run 插入用户消息（队列满 429）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SteerRequest'
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunSteerResponse'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: run 非 running（run_conflict）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '429':
+          description: steering 队列已满（rate_limited）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/resume:
+    post:
+      operationId: resumeRun
+      tags:
+      - runs
+      summary: 恢复 paused/interrupted run（202；paused 新建 run，interrupted 同 run 重排）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '202':
+          description: 已恢复/已重排
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunResumeResponse'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 状态不可恢复或 attempt 耗尽（run_conflict）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/retry:
+    post:
+      operationId: retryRun
+      tags:
+      - runs
+      summary: 重试 interrupted run（仅 interrupted，否则 409）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '202':
+          description: 已重排
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunResumeResponse'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 非 interrupted 或 attempt 耗尽（run_conflict）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/usage:
+    get:
+      operationId: getRunUsage
+      tags:
+      - runs
+      summary: 某 run 的用量明细（仅当前用户口径）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunUsage'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 资源不存在或属主掩蔽（not_found）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/usage:
+    get:
+      operationId: getUsage
+      tags:
+      - runs
+      summary: 当前用户用量（since/until ISO-8601 UTC；group_by=day 按 tz 聚合）
+      x-produces:
+      - application/json
+      parameters:
+      - name: since
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date-time
+      - name: until
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date-time
+      - name: group_by
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - day
+      - name: tz
+        in: query
+        required: false
+        schema:
+          type: string
+          default: UTC
+      responses:
+        '200':
+          description: 成功响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageList'
+        '401':
+          description: 未认证（unauthorized；统一鉴权入口）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 请求校验失败（validation）
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: 依赖能力未启用或存储降级（module_unavailable / storage_unavailable）
+          content:
+            application/json:
+              schema:
+                type: object
   /v1/triggers/{job_name}:
     post:
       operationId: triggerJob
@@ -1967,3 +2489,419 @@ paths:
             application/json:
               schema:
                 type: object
+
+components:
+  schemas:
+    RunCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - module
+      - thread_id
+      - message
+      - attachments
+      - mode
+      - profile
+      - parent_node_id
+      - regenerate
+      properties:
+        module:
+          type: string
+        thread_id:
+          type:
+          - string
+          - 'null'
+        message:
+          type: string
+        attachments:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        mode:
+          type:
+          - string
+          - 'null'
+        profile:
+          type:
+          - string
+          - 'null'
+        parent_node_id:
+          type:
+          - string
+          - 'null'
+        regenerate:
+          type:
+          - boolean
+          - 'null'
+    RunCreateResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - thread_id
+      - status
+      - attempt
+      properties:
+        run_id:
+          type: string
+        thread_id:
+          type: string
+        status:
+          type: string
+          enum:
+          - queued
+          - running
+          - paused
+          - interrupted
+          - succeeded
+          - failed
+          - cancelled
+          - resumed
+        attempt:
+          type: integer
+    Run:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - thread_id
+      - module
+      - graph_module
+      - kind
+      - mode
+      - profile
+      - status
+      - attempt
+      - outcome
+      - error_code
+      - error_message
+      - resume_of
+      - created_at
+      - started_at
+      - ended_at
+      - queued_at
+      - cancel_requested_at
+      - finalized_at
+      - duration_ms
+      - llm_calls
+      - prompt_tokens
+      - completion_tokens
+      - events_pruned_before_seq
+      properties:
+        run_id:
+          type: string
+        thread_id:
+          type: string
+        module:
+          type: string
+        graph_module:
+          type: string
+        kind:
+          type: string
+          enum:
+          - invoke
+          - continue
+          - resume
+        mode:
+          type: string
+        profile:
+          type: string
+        status:
+          type: string
+          enum:
+          - queued
+          - running
+          - paused
+          - interrupted
+          - succeeded
+          - failed
+          - cancelled
+          - resumed
+        attempt:
+          type: integer
+        outcome:
+          type:
+          - string
+          - 'null'
+        error_code:
+          type:
+          - string
+          - 'null'
+        error_message:
+          type:
+          - string
+          - 'null'
+        resume_of:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type:
+          - string
+          - 'null'
+        started_at:
+          type:
+          - string
+          - 'null'
+        ended_at:
+          type:
+          - string
+          - 'null'
+        queued_at:
+          type:
+          - string
+          - 'null'
+        cancel_requested_at:
+          type:
+          - string
+          - 'null'
+        finalized_at:
+          type:
+          - string
+          - 'null'
+        duration_ms:
+          type:
+          - integer
+          - 'null'
+        llm_calls:
+          type: integer
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        events_pruned_before_seq:
+          type: integer
+    RunList:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Run'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+    RunEvent:
+      type: object
+      additionalProperties: false
+      required:
+      - type
+      - run_id
+      - attempt
+      - started_at
+      properties:
+        type:
+          type: string
+          enum:
+          - run
+        run_id:
+          type: string
+        attempt:
+          type: integer
+        started_at:
+          type: string
+    RunCancelResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - status
+      - cancel_requested
+      properties:
+        run_id:
+          type: string
+        status:
+          type: string
+        cancel_requested:
+          type: boolean
+    SteerRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - content
+      - kind
+      properties:
+        content:
+          type: string
+        kind:
+          type:
+          - string
+          - 'null'
+    RunSteerResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - steer_id
+      - kind
+      - queued
+      properties:
+        run_id:
+          type: string
+        steer_id:
+          type: integer
+        kind:
+          type: string
+        queued:
+          type: boolean
+    RunResumeResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - thread_id
+      - status
+      - created_new_run
+      - resume_of
+      properties:
+        run_id:
+          type: string
+        thread_id:
+          type: string
+        status:
+          type: string
+        created_new_run:
+          type: boolean
+        resume_of:
+          type:
+          - string
+          - 'null'
+    Usage:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - run_id
+      - module
+      - thread_id
+      - source
+      - profile
+      - model
+      - prompt_tokens
+      - completion_tokens
+      - total_tokens
+      - duration_ms
+      - ok
+      - fallback_index
+      - error_kind
+      - attempt
+      - created_at
+      properties:
+        id:
+          type: integer
+        run_id:
+          type:
+          - string
+          - 'null'
+        module:
+          type:
+          - string
+          - 'null'
+        thread_id:
+          type:
+          - string
+          - 'null'
+        source:
+          type: string
+        profile:
+          type: string
+        model:
+          type: string
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+        duration_ms:
+          type: integer
+        ok:
+          type: boolean
+        fallback_index:
+          type: integer
+        error_kind:
+          type:
+          - string
+          - 'null'
+        attempt:
+          type: integer
+        created_at:
+          type:
+          - string
+          - 'null'
+    RunUsage:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - items
+      properties:
+        run_id:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Usage'
+    UsageDaily:
+      type: object
+      additionalProperties: false
+      required:
+      - day
+      - prompt_tokens
+      - completion_tokens
+      - total_tokens
+      - llm_calls
+      properties:
+        day:
+          type: string
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+        llm_calls:
+          type: integer
+    UsageList:
+      type: object
+      additionalProperties: false
+      required:
+      - user_id
+      - since
+      - until
+      - group_by
+      - tz
+      - items
+      - daily
+      properties:
+        user_id:
+          type: string
+        since:
+          type:
+          - string
+          - 'null'
+        until:
+          type:
+          - string
+          - 'null'
+        group_by:
+          type:
+          - string
+          - 'null'
+        tz:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Usage'
+        daily:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsageDaily'

@@ -5,6 +5,7 @@ import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.AgentsRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.FilesRoutes;
+import io.github.paopaonb666.agentbase.entrypoints.server.routes.RunsRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.SystemRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.TreeRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.TriggersRoutes;
@@ -50,7 +51,7 @@ import static org.mockito.Mockito.when;
  * <p>统计规则：只统计 {@code io.github.paopaonb666.agentbase} 包下
  * {@code @RestController/@Controller} 的 handler（本测试注册
  * {@link AgentsRoutes}、{@link FilesRoutes}、{@link SystemRoutes}、
- * {@link TreeRoutes}、{@link TriggersRoutes} 五个基座控制器）；排除
+ * {@link TreeRoutes}、{@link TriggersRoutes}、{@link RunsRoutes} 六个基座控制器）；排除
  * {@code GlobalExceptionHandler}（{@code @RestControllerAdvice}）与 Spring 内部
  * 错误页/handler。完整双向覆盖（含 {@code agent-base-memory} 的
  * {@code /v1/memory*} 全部 13 个端点）由 memory 模块的
@@ -135,6 +136,7 @@ class ContractsOpenApiCoverageTest {
         ctx.registerBean("systemRoutes", SystemRoutes.class, () -> new SystemRoutes(runtime, auth, null));
         ctx.registerBean("treeRoutes", TreeRoutes.class, () -> new TreeRoutes(runtime, auth));
         ctx.registerBean("triggersRoutes", TriggersRoutes.class, () -> new TriggersRoutes(runtime, auth, null));
+        ctx.registerBean("runsRoutes", RunsRoutes.class, () -> new RunsRoutes(runtime, auth));
         ctx.refresh();
         try {
             RequestMappingHandlerMapping mapping = ctx.getBean(RequestMappingHandlerMapping.class);

@@ -84,7 +84,7 @@ class MysqlSchemaIntegrationTest {
         assertEquals(List.of("status", "available_at"),
                 indexColumns("outbox_events", "idx_outbox_available"));
 
-        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger",
+        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger,0015_run_inputs",
                 versions());
     }
 
@@ -95,7 +95,7 @@ class MysqlSchemaIntegrationTest {
             st.execute("ALTER TABLE outbox_events DROP COLUMN claimed_by");
             st.execute("ALTER TABLE outbox_events DROP INDEX idx_outbox_available");
             st.execute("ALTER TABLE usage_records DROP COLUMN attempt");
-            st.execute("DELETE FROM core_schema_versions WHERE id IN ('0013_run_engine','0014_usage_ledger')");
+            st.execute("DELETE FROM core_schema_versions WHERE id IN ('0013_run_engine','0014_usage_ledger','0015_run_inputs')");
         }
         assertFalse(columnsOf("outbox_events").contains("claimed_by"));
         assertFalse(indexesOf("outbox_events").contains("idx_outbox_available"));
@@ -106,7 +106,7 @@ class MysqlSchemaIntegrationTest {
         assertTrue(columnsOf("outbox_events").contains("claimed_by"));
         assertTrue(indexesOf("outbox_events").contains("idx_outbox_available"));
         assertTrue(columnsOf("usage_records").contains("attempt"));
-        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger",
+        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger,0015_run_inputs",
                 versions());
     }
 
@@ -140,8 +140,8 @@ class MysqlSchemaIntegrationTest {
         } finally {
             pool.shutdownNow();
         }
-        assertEquals(4L, MysqlTestSupport.queryLong("SELECT COUNT(*) FROM core_schema_versions"));
-        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger",
+        assertEquals(5L, MysqlTestSupport.queryLong("SELECT COUNT(*) FROM core_schema_versions"));
+        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger,0015_run_inputs",
                 versions());
         assertTrue(MysqlTestSupport.tableExists("runs"));
     }

@@ -2,6 +2,7 @@ package io.github.paopaonb666.agentbase.memory.contracts;
 
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.AgentsRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.FilesRoutes;
+import io.github.paopaonb666.agentbase.entrypoints.server.routes.RunsRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.SystemRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.TreeRoutes;
 import io.github.paopaonb666.agentbase.entrypoints.server.routes.TriggersRoutes;
@@ -42,8 +43,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 契约门禁（W0，全量）：{@code contracts/openapi.yaml} 与全部 6 个控制器
- * （基座 5 个 + {@link MemoryApiController} 的 {@code /v1/memory*} 13 个端点）
+ * 契约门禁（W0，全量）：{@code contracts/openapi.yaml} 与全部 7 个控制器
+ * （基座 6 个含 W4 {@link RunsRoutes} + {@link MemoryApiController} 的 {@code /v1/memory*} 13 个端点）
  * 的双向覆盖。
  *
  * <p>本模块（agent-base-memory）同时能看到基座与记忆控制器，因此在此做
@@ -66,7 +67,7 @@ class MemoryContractsOpenApiCoverageTest {
 
     private static final List<Class<?>> CONTROLLERS = List.of(
             AgentsRoutes.class, FilesRoutes.class, SystemRoutes.class,
-            TreeRoutes.class, TriggersRoutes.class, MemoryApiController.class);
+            TreeRoutes.class, TriggersRoutes.class, RunsRoutes.class, MemoryApiController.class);
 
     @Test
     void openApiMatchesAllControllersIncludingMemoryBidirectionally() throws Exception {

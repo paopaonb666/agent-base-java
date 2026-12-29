@@ -53,7 +53,19 @@ public final class RunService {
      * （FOR UPDATE 读最新已提交行），避免与 resume/finish 死锁。
      */
     public RunRecord createRun(NewRunRequest request) {
+        return createRun(request, null);
+    }
+
+    /**
+     * 创建 queued run 并同事务保存输入快照（W4 {@code POST /v1/runs}）。
+     * {@code input} 为 null 时与 {@link #createRun(NewRunRequest)} 等价。
+     */
+    public RunRecord createRun(NewRunRequest request, RunInput input) {
         Objects.requireNonNull(request, "request");
+        if (input != null && !input.runId().equals(request.runId())) {
+            throw new IllegalArgumentException("RunInput.runId 与请求不一致: "
+                    + input.runId() + " != " + request.runId());
+        }
         return store.inTransaction(tx -> {
             tx.lockUserGuard(request.userId());
             tx.lockThreadIndex(request.threadId());
@@ -77,6 +89,9 @@ public final class RunService {
             tx.insertRun(new RunInsert(request.runId(), request.userId(), request.module(),
                     request.graphModule(), request.threadId(), request.kind(), request.mode(),
                     request.profile(), null, request.turnNodeId()));
+            if (input != null) {
+                tx.insertRunInput(input);
+            }
             RunDispatch.enqueue(tx, request.runId(), 0L);
             return tx.findRun(request.runId());
         });
@@ -278,6 +293,10 @@ public final class RunService {
                     updated = RunRecord.builder(updated).lastSeq(seqs.get(seqs.size() - 1)).build();
                 }
             }
+            int pruned = tx.pruneRunEvents(lease.runId(), settings.run.eventsPruneKeep);
+            if (pruned > updated.eventsPrunedBeforeSeq()) {
+                updated = RunRecord.builder(updated).eventsPrunedBeforeSeq(pruned).build();
+            }
             tx.updateRun(updated);
             if (enqueue) {
                 RunDispatch.enqueue(tx, lease.runId(), delaySeconds);
@@ -318,6 +337,10 @@ public final class RunService {
                     updated = RunRecord.builder(updated).lastSeq(seqs.get(seqs.size() - 1)).build();
                 }
             }
+            int pruned = tx.pruneRunEvents(lease.runId(), settings.run.eventsPruneKeep);
+            if (pruned > updated.eventsPrunedBeforeSeq()) {
+                updated = RunRecord.builder(updated).eventsPrunedBeforeSeq(pruned).build();
+            }
             tx.updateRun(updated);
             return tx.findRun(lease.runId());
         });
@@ -339,10 +362,10 @@ public final class RunService {
                     ? message : (after.errorCode() == null ? after.outcome() : after.errorCode());
             String code = after.errorCode();
             out.add(new RunEventDraft("error",
-                    Events.dataJson(new Events.ErrorEvent(text, code))));
+                    Events.dataJson(new Events.ErrorEvent(text, code, after.runId()))));
         }
         out.add(new RunEventDraft("done",
-                Events.dataJson(new Events.DoneEvent(after.threadId(), termination))));
+                Events.dataJson(new Events.DoneEvent(after.threadId(), termination, after.runId()))));
         return out;
     }
 

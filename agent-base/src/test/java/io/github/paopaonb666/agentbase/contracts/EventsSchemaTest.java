@@ -82,6 +82,9 @@ class EventsSchemaTest {
 
         events.add(new Events.PingEvent());
 
+        events.add(new Events.RunEvent("run-1", 1, "2026-12-29T00:00:00Z"));
+        events.add(new Events.RunEvent("run-2", 3, "2026-12-29T01:02:03.456Z"));
+
         events.add(new Events.StepEvent("chat", "running", null));
         events.add(new Events.StepEvent("chat", "completed", null));
         events.add(new Events.StepEvent("chat", "error", "node failed"));
@@ -99,13 +102,18 @@ class EventsSchemaTest {
             events.add(new Events.DoneEvent("chat:thread-1", termination));
         }
         events.add(new Events.DoneEvent("chat:thread-1"));
+        for (Events.RunTermination termination : Events.RunTermination.values()) {
+            events.add(new Events.DoneEvent("chat:thread-1", termination, "run-1"));
+        }
 
         events.add(new Events.ErrorEvent("boom"));
         events.add(new Events.ErrorEvent("boom", ErrorCode.INTERNAL_ERROR.wire()));
         events.add(new Events.ErrorEvent("llm down", ErrorCode.LLM_UNAVAILABLE.wire()));
         for (ErrorCode code : ErrorCode.values()) {
             events.add(new Events.ErrorEvent("code=" + code.wire(), code.wire()));
+            events.add(new Events.ErrorEvent("code=" + code.wire(), code.wire(), "run-1"));
         }
+        events.add(new Events.ErrorEvent("boom", null, "run-1"));
 
         events.add(new Events.ToolCallEvent("call-1", "web_search", "start", args(), null, null, null, null));
         events.add(new Events.ToolCallEvent("call-1", "web_search", "end", args(), "结果", "ok", 12, null));
@@ -148,5 +156,9 @@ class EventsSchemaTest {
         assertInvalid(schema, "{\"type\":\"sources\"}");
         assertInvalid(schema, "{\"type\":\"done\",\"termination\":\"done\"}");
         assertInvalid(schema, "{\"type\":\"error\"}");
+        assertInvalid(schema, "{\"type\":\"run\",\"run_id\":\"r\",\"attempt\":0,\"started_at\":\"t\"}");
+        assertInvalid(schema, "{\"type\":\"run\",\"run_id\":\"r\",\"attempt\":1}");
+        assertInvalid(schema, "{\"type\":\"run\",\"run_id\":\"r\",\"attempt\":1,\"started_at\":\"t\",\"extra\":1}");
+        assertInvalid(schema, "{\"type\":\"done\",\"thread_id\":\"t\",\"run_id\":1}");
     }
 }

@@ -53,6 +53,15 @@ public class GlobalExceptionHandler {
         return ResponseEntity.unprocessableEntity().body(body);
     }
 
+    @ExceptionHandler(RunEventsExpiredException.class)
+    public ResponseEntity<Map<String, Object>> eventsExpired(RunEventsExpiredException e) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("detail", e.getMessage());
+        body.put("code", "events_expired");
+        body.put("pruned_before_seq", e.prunedBeforeSeq());
+        return ResponseEntity.status(410).body(body);
+    }
+
     @ExceptionHandler(org.springframework.web.multipart.MaxUploadSizeExceededException.class)
     public ResponseEntity<Map<String, Object>> tooLarge(Exception e) {
         return ResponseEntity.status(413)

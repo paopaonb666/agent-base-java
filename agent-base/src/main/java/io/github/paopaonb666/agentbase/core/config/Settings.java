@@ -726,7 +726,7 @@ public final class Settings {
         public int requestsPerMinute = 60;
         public int burst = 10;
         public boolean failOpen = true;
-        public List<String> protectedPrefixes = List.of("/v1/agents/");
+        public List<String> protectedPrefixes = List.of("/v1/agents/", "/v1/runs", "/v1/usage");
     }
 
     /**
@@ -740,7 +740,7 @@ public final class Settings {
     public static final class IdempotencySettings {
         public boolean enabled = false;
         public int ttlSeconds = 300;
-        public List<String> protectedPrefixes = List.of("/v1/agents/");
+        public List<String> protectedPrefixes = List.of("/v1/agents/", "/v1/runs", "/v1/usage");
     }
 
     /**
@@ -832,6 +832,16 @@ public final class Settings {
         public int eventsRetentionDays = 30;
         /** interrupted 超过该秒数未处理 → failed/interrupted_expired（默认 24h）。 */
         public int interruptedTtlSeconds = 86400;
+        /** queue 模式 attached 实时流传输（W4）：redis-stream（默认）/ off（提交视图降级）。 */
+        public String liveStream = "redis-stream";
+        /** /v1/runs/{id}/events 静默巡检间隔（毫秒，默认 2000）。 */
+        public int sseIdleProbeMs = 2000;
+        /** 每用户并发 /events 订阅上限（默认 3）。 */
+        public int sseMaxPerUser = 3;
+        /** /events 回放分页大小（默认 200）。 */
+        public int sseReplayBatch = 200;
+        /** 单 run 事件裁剪水位阈值（默认 2000；超限按 seq 最旧成批删除）。 */
+        public int eventsPruneKeep = 2000;
     }
 
     /**
@@ -2275,6 +2285,33 @@ public final class Settings {
             int value = requireInt("interrupted_ttl_seconds", v.get("interrupted_ttl_seconds"));
             if (value < 1) throw new SettingsError("RUN_INTERRUPTED_TTL_SECONDS must be >= 1, got %d".formatted(value));
             t.interruptedTtlSeconds = value;
+        }
+        if (v.containsKey("live_stream")) {
+            String mode = v.get("live_stream").trim().toLowerCase(java.util.Locale.ROOT);
+            if (!mode.equals("redis-stream") && !mode.equals("off")) {
+                throw new SettingsError("RUN_LIVE_STREAM must be redis-stream or off, got '%s'".formatted(v.get("live_stream")));
+            }
+            t.liveStream = mode;
+        }
+        if (v.containsKey("sse_idle_probe_ms")) {
+            int value = requireInt("sse_idle_probe_ms", v.get("sse_idle_probe_ms"));
+            if (value < 50) throw new SettingsError("RUN_SSE_IDLE_PROBE_MS must be >= 50, got %d".formatted(value));
+            t.sseIdleProbeMs = value;
+        }
+        if (v.containsKey("sse_max_per_user")) {
+            int value = requireInt("sse_max_per_user", v.get("sse_max_per_user"));
+            if (value < 1) throw new SettingsError("RUN_SSE_MAX_PER_USER must be >= 1, got %d".formatted(value));
+            t.sseMaxPerUser = value;
+        }
+        if (v.containsKey("sse_replay_batch")) {
+            int value = requireInt("sse_replay_batch", v.get("sse_replay_batch"));
+            if (value < 1) throw new SettingsError("RUN_SSE_REPLAY_BATCH must be >= 1, got %d".formatted(value));
+            t.sseReplayBatch = value;
+        }
+        if (v.containsKey("events_prune_keep")) {
+            int value = requireInt("events_prune_keep", v.get("events_prune_keep"));
+            if (value < 1) throw new SettingsError("RUN_EVENTS_PRUNE_KEEP must be >= 1, got %d".formatted(value));
+            t.eventsPruneKeep = value;
         }
     }
 

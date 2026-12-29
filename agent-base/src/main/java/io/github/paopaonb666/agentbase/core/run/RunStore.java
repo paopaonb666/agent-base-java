@@ -127,6 +127,17 @@ public interface RunStore extends AutoCloseable {
         return List.of();
     }
 
+    /** 读取 run 输入快照（W4；不存在返回 empty）。 */
+    default Optional<RunInput> findRunInput(String runId) {
+        return Optional.empty();
+    }
+
+    /** 当前用户 run 列表（W4）：可按 thread/status 过滤，created_at,run_id 降序键集分页。 */
+    default List<RunRecord> listRunsByUser(String userId, String threadId, String status,
+                                           String beforeRunId, int limit) {
+        return List.of();
+    }
+
     /** 运行态观测：各 occupying 状态计数、最老 queued 等待秒数、running 数。 */
     default EngineStats engineStats() {
         return new EngineStats(Map.of(), 0, 0);

@@ -37,6 +37,12 @@ import io.github.paopaonb666.agentbase.core.storage.tree.TreeNodes;
 import io.github.paopaonb666.agentbase.core.storage.tree.TreeService;
 import io.github.paopaonb666.agentbase.core.llm.LlmFactory;
 import io.github.paopaonb666.agentbase.core.prompt.PromptComposer;
+import io.github.paopaonb666.agentbase.core.run.RunConflictException;
+import io.github.paopaonb666.agentbase.core.run.RunQuotaExceededException;
+import io.github.paopaonb666.agentbase.core.run.RunRecord;
+import io.github.paopaonb666.agentbase.core.run.RunService;
+import io.github.paopaonb666.agentbase.core.run.RunStatus;
+import io.github.paopaonb666.agentbase.core.run.RunSteer;
 import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
 import io.github.paopaonb666.agentbase.entrypoints.server.Attachments;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
@@ -102,6 +108,35 @@ public class AgentsRoutes {
     }
 
     /** 按模块取图；未知模块给干净的 404。 */
+    /** W4：LastRun 查询改为以 runs 表为权威（无 runs 行时回落进程内 RunRegistry）。 */
+    private record LastRunInfo(String userId, String termination) {
+    }
+
+    private LastRunInfo lastRunOf(String fullThreadId) {
+        var runStore = runtime.runStore();
+        if (runStore != null) {
+            List<RunRecord> runs = runStore.listRunsByThread(fullThreadId);
+            if (!runs.isEmpty()) {
+                RunRecord last = runs.get(runs.size() - 1);
+                return new LastRunInfo(last.userId(), terminationOf(last));
+            }
+        }
+        RunRegistry.LastRun legacy = RunRegistry.lastRun(fullThreadId);
+        return legacy == null ? null
+                : new LastRunInfo(legacy.userId(), legacy.termination());
+    }
+
+    /** runs.status → 旧 termination 标签（done/succeeded 对齐）。 */
+    private static String terminationOf(RunRecord run) {
+        if (run.status() == RunStatus.SUCCEEDED || run.status() == RunStatus.RESUMED) {
+            return "done";
+        }
+        if (run.status() == RunStatus.PAUSED) {
+            return "paused";
+        }
+        return run.status().wire();
+    }
+
     private CompiledGraph graphOr404(String module) {
         return graphOr404(runtime, module);
     }
@@ -302,7 +337,7 @@ public class AgentsRoutes {
         // tools 执行旧悬挂调用，新 ToolMessage 追加在 user 之后触发
         // provider 400（insufficient tool messages）死链。409 指路 resume；
         // last 为非 paused 终态时 marker 是残留（残迹抑制语义），放行。
-        RunRegistry.LastRun lastRun = RunRegistry.lastRun(fullThreadId);
+        LastRunInfo lastRun = lastRunOf(fullThreadId);
         if (lastRun == null || "paused".equals(lastRun.termination())) {
             GraphState probeState = graph.getState(config);
             if (probeState != null && probeState.extra().get("pending_approval") != null) {
@@ -1320,6 +1355,32 @@ public class AgentsRoutes {
         if (!"user".equals(kind) && !"system".equals(kind)) {
             throw new HttpError(422, ErrorCode.VALIDATION, "kind 必须是 user|system");
         }
+        var runStore = runtime.runStore();
+        if (runStore != null) {
+            String fullThreadId = new ThreadId(module, threadId).toString();
+            List<RunRecord> occupying = runStore.listOccupyingRunsByThread(fullThreadId);
+            if (!occupying.isEmpty()) {
+                RunRecord run = occupying.get(0);
+                if (!userId.equals(run.userId())) {
+                    throw new HttpError(404, ErrorCode.NOT_FOUND, "thread 不存在或没有在途运行");
+                }
+                try {
+                    RunSteer steer = new RunService(runStore, runtime.settings())
+                            .steer(run.runId(), userId, kind, content);
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("thread_id", threadId);
+                    out.put("module", module);
+                    out.put("queued", true);
+                    out.put("run_id", run.runId());
+                    out.put("steer_id", steer.id());
+                    return out;
+                } catch (RunQuotaExceededException e) {
+                    throw new HttpError(429, ErrorCode.RATE_LIMITED, e.getMessage());
+                } catch (RunConflictException e) {
+                    throw new HttpError(409, ErrorCode.RUN_CONFLICT, e.getMessage());
+                }
+            }
+        }
         RunRegistry.RunHandle handle =
                 RunRegistry.lookup(new ThreadId(module, threadId).toString());
         if (handle == null || !userId.equals(handle.userId())) {
@@ -1368,7 +1429,7 @@ public class AgentsRoutes {
         // 的 userId 比对保留（双保险）。
         threadOwnerOr404(module, threadId, userId);
         String fullThreadId = new ThreadId(module, threadId).toString();
-        RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
+        LastRunInfo last = lastRunOf(fullThreadId);
         // lastRun 缺失不拒绝（R3-D2 跨重启修正，与 approve 同语义）：进程
         // 重启清空 RunRegistry，但暂停快照持久化——快照 marker 是可恢复性
         // 的持久权威（下方 entryOverride 读取即校验）。last 存在时保留既有
@@ -1498,9 +1559,20 @@ public class AgentsRoutes {
             throw new HttpError(409, ErrorCode.THREAD_BUSY, "线程忙：该 thread 已有进行中的对话（" + threadId
                     + "），请等待当前轮完成或稍后重试");
         }
+        var runStore = runtime.runStore();
+        if (runStore != null) {
+            List<RunRecord> occupying = runStore.listOccupyingRunsByThread(fullThreadId);
+            if (!occupying.isEmpty()) {
+                response.setHeader("Retry-After", "5");
+                throw new HttpError(409, ErrorCode.THREAD_BUSY,
+                        "线程存在未终态 run（" + occupying.get(0).status().wire()
+                                + "）：请调用 /v1/runs/{run_id}/resume 或先取消");
+            }
+        }
         if (!"miner".equals(module)) {
-            // 非 miner 图：Java 图运行时无 pending super-step，完成态空转。
-            return SseStreams.openDoneOnly(threadId, Events.RunTermination.DONE);
+            // W4 §6.4：非 miner continue 不再空转 200，明确 409 指引 resume。
+            throw new HttpError(409, ErrorCode.RUN_CONFLICT,
+                    "模块不支持 continue 续跑（仅 miner 支持）；请发起新对话，或对暂停/中断运行调用 /v1/runs/{id}/resume");
         }
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put(MinerState.CONTINUE_RUN, true);
@@ -1555,7 +1627,7 @@ public class AgentsRoutes {
             throw new HttpError(422, ErrorCode.VALIDATION, "decision 必须是 approve|reject");
         }
         String fullThreadId = new ThreadId(module, threadId).toString();
-        RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
+        LastRunInfo last = lastRunOf(fullThreadId);
         // lastRun 缺失不拒绝（R3-D2 跨重启修正）：RunRegistry 是进程内存、
         // 重启即清空，而暂停快照持久化——快照 marker 是「有待审批运行」的
         // 持久权威，call_id 校验（下方）本来就是掩蔽层。last 存在但非 paused
@@ -1829,7 +1901,7 @@ public class AgentsRoutes {
      * checkpointer，图实例不影响快照内容。
      */
     private Map<?, ?> pendingMarker(String module, String fullThreadId, String userId) {
-        RunRegistry.LastRun last = RunRegistry.lastRun(fullThreadId);
+        LastRunInfo last = lastRunOf(fullThreadId);
         // lastRun 语义（R3-D2 修正）：仅用于压制「有更新 run 记录但非暂停」
         // 的残留 marker（暂停后未 resume 直接发新消息，图从 entry 重入不清
         // marker）。last==null 不拒绝——RunRegistry 是进程内存，后端重启即

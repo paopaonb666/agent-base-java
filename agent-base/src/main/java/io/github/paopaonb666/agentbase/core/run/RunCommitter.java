@@ -27,14 +27,21 @@ public final class RunCommitter {
     private final Checkpointer checkpointer;
     private final RunLease lease;
     private final int leaseSeconds;
+    private final int eventsPruneKeep;
 
     public RunCommitter(RunStore store, Checkpointer checkpointer, RunLease lease,
                         int leaseSeconds) {
+        this(store, checkpointer, lease, leaseSeconds, 2000);
+    }
+
+    public RunCommitter(RunStore store, Checkpointer checkpointer, RunLease lease,
+                        int leaseSeconds, int eventsPruneKeep) {
         this.store = Objects.requireNonNull(store, "store");
         this.txRunner = new TxRunner(store);
         this.checkpointer = checkpointer;
         this.lease = Objects.requireNonNull(lease, "lease");
         this.leaseSeconds = Math.max(1, leaseSeconds);
+        this.eventsPruneKeep = Math.max(1, eventsPruneKeep);
     }
 
     public RunLease lease() {
@@ -59,7 +66,8 @@ public final class RunCommitter {
             saveCheckpoint(tx, run.threadId(), state);
             List<Long> seqs = tx.appendEvents(run.runId(), lease.owner(), lease.epoch(),
                     Math.max(1, attempt), drafts);
-            updateLease(tx, run, seqs.isEmpty() ? run.lastSeq() : seqs.get(seqs.size() - 1), now);
+            int pruned = tx.pruneRunEvents(run.runId(), eventsPruneKeep);
+            updateLease(tx, run, seqs.isEmpty() ? run.lastSeq() : seqs.get(seqs.size() - 1), now, pruned);
             return seqs;
         });
     }
@@ -79,7 +87,8 @@ public final class RunCommitter {
                     : tx.appendEvents(run.runId(), lease.owner(), lease.epoch(),
                             lease.attempt(), safeDrafts);
             long lastSeq = seqs.isEmpty() ? run.lastSeq() : seqs.get(seqs.size() - 1);
-            updateLease(tx, run, lastSeq, now);
+            int pruned = tx.pruneRunEvents(run.runId(), eventsPruneKeep);
+            updateLease(tx, run, lastSeq, now, pruned);
             return seqs;
         });
     }
@@ -143,7 +152,8 @@ public final class RunCommitter {
             List<Long> seqs = tx.appendEvents(run.runId(), lease.owner(), lease.epoch(),
                     lease.attempt(), drafts);
             long lastSeq = seqs.isEmpty() ? run.lastSeq() : seqs.get(seqs.size() - 1);
-            updateLease(tx, run, lastSeq, now);
+            int pruned = tx.pruneRunEvents(run.runId(), eventsPruneKeep);
+            updateLease(tx, run, lastSeq, now, pruned);
             injected[0] = pending.size();
             eventHolder[0] = event;
             return null;
@@ -180,11 +190,17 @@ public final class RunCommitter {
     }
 
     private void updateLease(RunTx tx, RunRecord run, long lastSeq, Instant now) {
-        RunRecord updated = RunRecord.builder(run)
+        updateLease(tx, run, lastSeq, now, 0);
+    }
+
+    private void updateLease(RunTx tx, RunRecord run, long lastSeq, Instant now, int prunedBefore) {
+        RunRecord.Builder builder = RunRecord.builder(run)
                 .leaseExpiresAt(now.plusSeconds(leaseSeconds))
                 .heartbeatAt(now)
-                .lastSeq(lastSeq)
-                .build();
-        tx.updateRun(updated);
+                .lastSeq(lastSeq);
+        if (prunedBefore > run.eventsPrunedBeforeSeq()) {
+            builder.eventsPrunedBeforeSeq(prunedBefore);
+        }
+        tx.updateRun(builder.build());
     }
 }

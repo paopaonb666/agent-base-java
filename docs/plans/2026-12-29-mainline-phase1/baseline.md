@@ -269,3 +269,50 @@ CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
 CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
 mvn -B verify
 ```
+
+## W4 后
+
+> 采集时间：2026-12-30；工作树含 W4 改动（`/v1/runs*` 协议面、提交视图 SSE、live 桥、run_inputs 与严格契约）；本地 JDK 21.0.3 + Maven 3.9.6 `mvn.cmd`。
+> 真 MySQL 8 集成测试：临时 MySQL 8.0.43（端口 3307，库 `agent_base_test`），`CHECKPOINTER_MYSQL_*` + `REQUIRE_MYSQL_IT=true` 运行；`mvn -B verify` 含全部 26 个 MySQL 8 集成用例（0 skipped）。
+
+| 项 | W3 后 | W4 后 | 变化 |
+|---|---|---|---|
+| `mvn -B verify` 耗时 | 126 s | 110 s（01:50 min，含 MySQL 8 集成测试） | -16 s |
+| `agent-base` tests | 1200 | 1233 | +33（W4 新增/扩展用例） |
+| `agent-base-memory` tests | 247 | 247 | 0（`MemoryContractsOpenApiCoverageTest` 注册 `RunsRoutes` 后仍 1 个用例） |
+| 合计 tests / skipped | 1447 / 0 | **1480 / 0** | +33 |
+| JaCoCo LINE `agent-base` | 15628/18744 = 0.8338 | 16287/19579 = **0.8319** | 覆盖率门（0.78）通过 |
+| JaCoCo BRANCH `agent-base` | 7254/10049 = 0.7219 | 7572/10513 = **0.7203** | — |
+| JaCoCo LINE `agent-base-memory` | 3406/4140 = 0.8227 | 3406/4140 = **0.8227** | 未改动 memory 模块 |
+| `core.run` LINE / BRANCH | 2170/2560 = 0.8477 / 726/1047 = 0.6934 | 2311/2728 = **0.8471** / 807/1157 = **0.6975** | W4 新增裁剪/列表；W6 门禁前需补测 |
+| HTTP 端点 | 44 | **54**（+`/v1/runs*` 9 个 + `/v1/usage`） | `contracts/openapi.yaml` 同步 |
+| `.env.example` 有效键 | 215 | **220**（+5 个 live/SSE/裁剪键） | `contracts/env.contract.json` 同步，`gen_env_catalog.py --check` OK |
+| SSE 事件类型 | 8 | **9**（+`run`；`done`/`error` 可选 `run_id`；`error.code` +`run_conflict`） | `contracts/events.schema.json` 同步 |
+| `CoreStoreDdl` 迁移 | 0011–0014 | **0011–0015**（+`0015_run_inputs`） | 真 MySQL 迁移测试同步 |
+
+W4 新增/扩展测试实测（surefire）：
+
+- `RunsRoutesTest` 11、`RunEventStreamTest` 8、`RunLiveBridgeTest` 5、`RunInlineDispatcherTest` 2、`RunCommitterPruneTest` 1、`SettingsRunTest` W4 用例 1、`OpenApiStrictLintTest` 2（合计 30 个单测/契约用例；`EventsSchemaTest` 扩展 run/run_id/run_conflict 分支）
+- `MysqlRunProtocolIntegrationTest` 3（真 MySQL 8：`run_inputs` 同事务往返、`listRunsByUser` 键集分页与过滤、`pruneRunEvents` 水位推进）
+- 契约 6 连变异：`drop-openapi-path` / `add-unregistered-endpoint` / `event-type-flip` / `event-required-drop` / `env-add-key` / `openapi-core-schema-unstrict` 全部 RED（`python scripts/contracts/contract_mutation_check.py --tmp-dir D:/agent-base-plan/mut-tmp`，79s）
+
+W4 新增命令：
+
+```bash
+# W4 契约与 lint（OpenAPI 双向覆盖 + 核心资源递归严格 schema + SSE + env）
+mvn -B -pl agent-base -am -Dtest='ContractsOpenApiCoverageTest,OpenApiStrictLintTest,EventsSchemaTest,EnvContractTest' \
+  -Dsurefire.failIfNoSpecifiedTests=false -Djacoco.skip=true test
+
+# W4 路由/SSE/桥/执行器测试
+mvn -B -pl agent-base -am -Dtest='RunsRoutesTest,RunEventStreamTest,RunLiveBridgeTest,RunInlineDispatcherTest,RunCommitterPruneTest' \
+  -Dsurefire.failIfNoSpecifiedTests=false -Djacoco.skip=true test
+
+# 契约 6 连变异（纯 Python 3 标准库，需 JDK 21 + Maven）
+python scripts/contracts/contract_mutation_check.py --tmp-dir D:/agent-base-plan/mut-tmp
+
+# W4 全量验证（含真 MySQL 8 集成测试 + JaCoCo 门）
+CHECKPOINTER_MYSQL_HOST=127.0.0.1 CHECKPOINTER_MYSQL_PORT=3307 \
+CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
+CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
+mvn -B verify
+```
