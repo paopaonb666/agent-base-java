@@ -6,6 +6,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.github.paopaonb666.agentbase.extensions.events.Events;
+import io.github.paopaonb666.agentbase.core.run.RunCursor;
+import io.github.paopaonb666.agentbase.core.run.RunCursorNodeRemovedException;
+import io.github.paopaonb666.agentbase.core.run.RunEventCollector;
+import io.github.paopaonb666.agentbase.core.run.RunExecutionContext;
+import io.github.paopaonb666.agentbase.core.run.RunKind;
+import io.github.paopaonb666.agentbase.core.run.RunLeaseLostException;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -155,6 +161,36 @@ public final class CompiledGraph {
     }
 
     /**
+     * 新 Run 引擎入口（W2）：携带 {@link RunExecutionContext} 时跳过旧
+     * RunLocks/RunRegistry，由 RunCommitter 在节点边界提交 cursor + 事件 +
+     * checkpoint（同一事务）；execCtx=null 时退回 0.5.0 旧路径。
+     */
+    public RunOutcome streamWithTermination(GraphState input, RunConfig config, EventSink sink,
+                                            RunExecutionContext execCtx) {
+        if (execCtx == null) {
+            return streamWithTermination(input, config, sink);
+        }
+        try {
+            return runWithContext(input, config, execCtx);
+        } catch (RunLeaseLostException | RunCursorNodeRemovedException e) {
+            throw e;
+        } catch (ThreadBusyError e) {
+            return new RunOutcome(null, Events.RunTermination.THREAD_BUSY, e);
+        } catch (GraphRecursionError e) {
+            return new RunOutcome(null, Events.RunTermination.RECURSION_LIMIT, e);
+        } catch (java.util.concurrent.CancellationException e) {
+            return new RunOutcome(null, Events.RunTermination.CANCELLED, e);
+        } catch (RuntimeException e) {
+            Events.RunTermination termination = sink != null && sink.cancelled()
+                    ? Events.RunTermination.CANCELLED
+                    : Events.RunTermination.INTERNAL_ERROR;
+            return new RunOutcome(null, termination, e);
+        } catch (Error e) {
+            return new RunOutcome(null, Events.RunTermination.INTERNAL_ERROR, e);
+        }
+    }
+
+    /**
      * 一次图运行的终态（#9）：统一终止标注的权威携带。state 为最终（或
      * 中断时已累积的）状态，失败终态下为 null；error 携带导致终态的原始
      * 异常（DONE 与图层 break 的 CANCELLED 为 null）。
@@ -195,24 +231,168 @@ public final class CompiledGraph {
             }
             lock.release();
         }
-        // 压缩触发挂点（#328）：锁释放之后调用（hook 实现内部异步，绝不阻塞
-        // 运行线程）。仅 CANCELLED 跳过——done/failed/partial 都触发；节点
-        // 异常路径的终态按 sink 取消态归类（与 streamWithTermination 同口径）。
-        // F10①（R4-a）：节点抛 CancellationException 且 sink 未取消时同样
-        // 视为取消——streamWithTermination 已把它归 CANCELLED（#9 既有口径），
-        // 钩子契约「仅 CANCELLED 不调用」在 failure 路径不再有缝。
-        boolean cancelled = failure != null
-                ? (sink != null && sink.cancelled())
-                        || failure instanceof java.util.concurrent.CancellationException
-                : outcome.termination() == Events.RunTermination.CANCELLED
-                        || outcome.termination() == Events.RunTermination.PAUSED;
-        if (!cancelled) {
-            notifyCompactionHook(config, outcome == null ? null : outcome.state());
+        // 压缩触发挂点（#328；v3 §2.3 修订）：仅 succeeded（DONE/PARTIAL）终态
+        // 触发；失败/待重试/取消/暂停均不压缩。锁释放之后调用（异步，不阻塞）。
+        boolean succeeded = failure == null && outcome != null
+                && (outcome.termination() == Events.RunTermination.DONE
+                        || outcome.termination() == Events.RunTermination.PARTIAL);
+        if (succeeded) {
+            notifyCompactionHook(config, outcome.state());
         }
         if (failure != null) {
             throw failure;
         }
         return outcome;
+    }
+
+    /**
+     * 新引擎顶层执行（W2 v3 §2.2 Load 判定表 + 提交 #0 强制 + 节点级提交）：
+     * <ul>
+     *   <li>A 本 run 续跑：cursor.run_id == run_id → next=cursor.next，不 apply input，不写 #0；</li>
+     *   <li>B 审批恢复：kind=resume 且快照含 pending_approval.resume_node → next=resume_node，不 apply input，写 #0；</li>
+     *   <li>C continue：kind=continue → next=entry，不 apply input，写 #0；</li>
+     *   <li>D 全新一轮：剥离旧 cursor → apply(input) → next=entry，写 #0。</li>
+     * </ul>
+     * 游标 next 指向已删除节点时抛 {@link RunCursorNodeRemovedException}（不静默重跑）。
+     */
+    private RunOutcome runWithContext(GraphState input, RunConfig config,
+                                      RunExecutionContext execCtx) {
+        RunEventCollector collector = execCtx.collector();
+        GraphState state = loadState(config);
+        String current;
+        RunCursor cursor = RunCursor.read(state);
+        if (cursor != null && cursor.ownedBy(execCtx.runId())) {
+            current = cursor.next();
+            requireNodeExists(current);
+        } else {
+            String resumeNode = pendingApprovalResumeNode(state);
+            if (execCtx.kind() == RunKind.RESUME && resumeNode != null) {
+                current = resumeNode;
+                requireNodeExists(current);
+            } else if (execCtx.kind() == RunKind.CONTINUE) {
+                RunCursor.clear(state);
+                current = entry;
+            } else {
+                RunCursor.clear(state);
+                state.apply(input.updatePayload());
+                RunCursor.clear(state);
+                current = entry;
+            }
+            RunCursor initial = new RunCursor(RunCursor.VERSION, execCtx.runId(),
+                    execCtx.attempt(), execCtx.lease().epoch(), current, true);
+            execCtx.committer().commit0(state, initial, execCtx.attempt());
+        }
+        int steps = 0;
+        boolean rerunUsed = false;
+        while (!GraphBuilder.END.equals(current)) {
+            if (execCtx.leaseLost()) {
+                throw new RunLeaseLostException(execCtx.runId(), execCtx.lease().owner(),
+                        execCtx.lease().epoch());
+            }
+            if (execCtx.cancelRequested()) {
+                return cancelWithContext(state, collector, execCtx);
+            }
+            execCtx.committer().drainAndCommitSteers(state, collector);
+            if (steps >= config.recursionLimit()) {
+                throw new GraphRecursionError(recursionMessage(config.recursionLimit()));
+            }
+            GraphBuilder.Node node = nodes.get(current);
+            if (node == null) {
+                throw new IllegalStateException("未知节点 '%s'（可用：%s）"
+                        .formatted(current, String.join(", ", nodes.keySet())));
+            }
+            collector.accept(Events.StepEvent.running(current));
+            Map<String, Object> update;
+            try {
+                update = executeNode(node, current, state, config, collector, execCtx);
+            } catch (PauseForApprovalException pause) {
+                Map<String, Object> marker = new java.util.LinkedHashMap<>();
+                marker.put("resume_node", pause.resumeNode());
+                marker.put("detail", pause.detail());
+                marker.put("graph", name);
+                if (pause.calls() != null) {
+                    marker.put("calls", pause.calls());
+                }
+                state.apply(Map.of("pending_approval", marker));
+                collector.accept(new Events.StepEvent("approval", "running", pause.detail()));
+                RunCursor pauseCursor = new RunCursor(RunCursor.VERSION, execCtx.runId(),
+                        execCtx.attempt(), execCtx.lease().epoch(), pause.resumeNode(), true);
+                execCtx.committer().commitPause(state, pauseCursor, collector.drainDrafts());
+                LOG.info("graph: 工具审批暂停（thread={}，{}）", config.threadId(), pause.detail());
+                return new RunOutcome(state, Events.RunTermination.PAUSED, null);
+            }
+            if (execCtx.cancelled() || execCtx.cancelRequested()) {
+                state.apply(update);
+                stripDanglingToolCalls(state);
+                state.cancelledRound(true);
+                collector.clear();
+                execCtx.committer().commitCancel(state);
+                return new RunOutcome(state, Events.RunTermination.CANCELLED, null);
+            }
+            state.apply(update);
+            if (state.extra().get("pending_approval") instanceof Map<?, ?> pending
+                    && current.equals(String.valueOf(pending.get("resume_node")))) {
+                state.extra().remove("pending_approval");
+            } else if (state.extra().containsKey("pending_approval")) {
+                if (state.extra().get("pending_approval") instanceof Map<?, ?> pendingMarker
+                        && !pendingMarker.containsKey("graph")) {
+                    Map<String, Object> enriched = new java.util.LinkedHashMap<>();
+                    pendingMarker.forEach((k, v) -> enriched.put(String.valueOf(k), v));
+                    enriched.put("graph", name);
+                    state.extra().put("pending_approval", enriched);
+                }
+                Map<?, ?> pending = (Map<?, ?>) state.extra().get("pending_approval");
+                collector.accept(new Events.StepEvent("approval", "running",
+                        String.valueOf(pending.get("detail"))));
+                String resumeNode = pending.get("resume_node") == null
+                        ? current : String.valueOf(pending.get("resume_node"));
+                RunCursor pauseCursor = new RunCursor(RunCursor.VERSION, execCtx.runId(),
+                        execCtx.attempt(), execCtx.lease().epoch(), resumeNode, true);
+                execCtx.committer().commitPause(state, pauseCursor, collector.drainDrafts());
+                LOG.info("graph: 审批暂停（thread={}，等待 {} 批准）", config.threadId(),
+                        state.extra().get("pending_approval"));
+                return new RunOutcome(state, Events.RunTermination.PAUSED, null);
+            }
+            collector.accept(Events.StepEvent.completed(current));
+            steps++;
+            String next = nextOf(current, state);
+            if (GraphBuilder.END.equals(next) && !rerunUsed
+                    && !execCtx.store().listPendingSteers(execCtx.runId(), 1).isEmpty()) {
+                rerunUsed = true;
+                next = current;
+            }
+            RunCursor nextCursor = new RunCursor(RunCursor.VERSION, execCtx.runId(),
+                    execCtx.attempt(), execCtx.lease().epoch(), next, true);
+            execCtx.committer().commitNode(state, nextCursor, collector.drainDrafts());
+            current = next;
+        }
+        return new RunOutcome(state, Events.RunTermination.DONE, null);
+    }
+
+    private RunOutcome cancelWithContext(GraphState state, RunEventCollector collector,
+                                         RunExecutionContext execCtx) {
+        stripDanglingToolCalls(state);
+        state.cancelledRound(true);
+        collector.clear();
+        execCtx.committer().commitCancel(state);
+        return new RunOutcome(state, Events.RunTermination.CANCELLED, null);
+    }
+
+    private void requireNodeExists(String node) {
+        if (!GraphBuilder.END.equals(node) && !nodes.containsKey(node)) {
+            throw new RunCursorNodeRemovedException(node);
+        }
+    }
+
+    private static String pendingApprovalResumeNode(GraphState state) {
+        Object raw = state.extra().get("pending_approval");
+        if (raw instanceof Map<?, ?> map) {
+            Object resume = map.get("resume_node");
+            if (resume instanceof String s && !s.isEmpty()) {
+                return s;
+            }
+        }
+        return null;
     }
 
     /** 终态钩子调用（#328）：钩子缺席零开销；钩子异常吞掉记 WARN。 */
@@ -443,6 +623,13 @@ public final class CompiledGraph {
     private Map<String, Object> executeNode(GraphBuilder.Node node, String nodeName,
                                             GraphState state,
                                             RunConfig config, EventSink sink) {
+        return executeNode(node, nodeName, state, config, sink, null);
+    }
+
+    private Map<String, Object> executeNode(GraphBuilder.Node node, String nodeName,
+                                            GraphState state,
+                                            RunConfig config, EventSink sink,
+                                            RunExecutionContext execCtx) {
         NodeContext ctx = new NodeContext() {
             @Override
             public RunConfig config() {
@@ -478,7 +665,18 @@ public final class CompiledGraph {
 
             @Override
             public boolean cancelled() {
-                return sink != null && sink.cancelled();
+                return (sink != null && sink.cancelled())
+                        || (execCtx != null && (execCtx.leaseLost() || execCtx.cancelled()));
+            }
+
+            @Override
+            public io.github.paopaonb666.agentbase.core.run.LeaseGuard leaseGuard() {
+                return execCtx == null ? null : execCtx.leaseGuard();
+            }
+
+            @Override
+            public io.github.paopaonb666.agentbase.core.run.RunExecutionContext runContext() {
+                return execCtx;
             }
         };
         try {

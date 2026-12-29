@@ -39,4 +39,17 @@ public interface NodeContext {
             emit(new io.github.paopaonb666.agentbase.extensions.events.Events.DeltaEvent(content));
         }
     }
+
+    /**
+     * 工具调用前租约栅栏（W2 新引擎）：旧路径返回 null；ToolPool 在真正
+     * 发出工具请求前调用 assertHeld()。
+     */
+    default io.github.paopaonb666.agentbase.core.run.LeaseGuard leaseGuard() {
+        return null;
+    }
+
+    /** 新引擎执行上下文（旧路径/嵌套子图为 null；W2/W5 计量与栅栏用）。 */
+    default io.github.paopaonb666.agentbase.core.run.RunExecutionContext runContext() {
+        return null;
+    }
 }

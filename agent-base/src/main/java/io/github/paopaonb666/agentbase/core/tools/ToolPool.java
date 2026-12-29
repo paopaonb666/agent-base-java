@@ -240,9 +240,14 @@ public final class ToolPool {
             // #25 泄漏计数：超时路径先置 per-call 标志再 cancel(true)；
             // 被取消任务的工具体结束时（finally）发现标志 → 计一次泄漏。
             AtomicBoolean cancelledByTimeout = new AtomicBoolean(false);
+            io.github.paopaonb666.agentbase.core.run.LeaseGuard guard =
+                    ctx != null ? ctx.leaseGuard() : null;
             try {
                 future = executor.submit(Observability.wrapCallable(() -> {
                     try {
+                        if (guard != null) {
+                            guard.assertHeld();
+                        }
                         return entry.inner().call(argsJson, new AgentTool.ToolContext(config, ctx));
                     } finally {
                         if (cancelledByTimeout.get()) {
@@ -276,6 +281,9 @@ public final class ToolPool {
                 // 归一成错误 ToolMessage 吞掉。
                 if (cause instanceof io.github.paopaonb666.agentbase.core.graph.PauseForApprovalException pause) {
                     throw pause;
+                }
+                if (cause instanceof io.github.paopaonb666.agentbase.core.run.RunLeaseLostException leaseLost) {
+                    throw leaseLost;
                 }
                 outcome = "error";
                 errorText = handleToolError(asException(cause));

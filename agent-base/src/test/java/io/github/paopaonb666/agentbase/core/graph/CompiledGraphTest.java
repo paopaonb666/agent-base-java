@@ -885,10 +885,9 @@ class CompiledGraphTest {
     }
 
     @Test
-    void compactionHookFiresOnFailureAndThreadBusyDoesNotFire() throws Exception {
-        // #328：failed（节点异常）/触顶轮的快照同样会无界增长——failed 也触发；
-        // THREAD_BUSY 的 run 根本没执行，不触发。钩子异常被吞掉记 WARN，
-        // 绝不影响 invoke 的抛出契约。
+    void compactionHookSkipsFailureAndThreadBusyDoesNotFire() throws Exception {
+        // v3 §2.3：仅 succeeded（DONE/PARTIAL）终态触发压缩钩子；failed 不触发。
+        // 钩子异常被吞掉记 WARN，绝不影响 invoke 的抛出契约。
         List<String> fired = new java.util.concurrent.CopyOnWriteArrayList<>();
         CompiledGraph.CompactionHook hook = (config, finalState) -> {
             fired.add(config.threadId());
@@ -903,7 +902,16 @@ class CompiledGraphTest {
                 .compile(null, "chat", null, hook);
         assertThrows(IllegalStateException.class, () -> boomGraph.invoke(
                 new GraphState(), RunConfig.of("chat:t1", "u1")));
-        assertEquals(List.of("chat:t1"), fired, "failed 轮也要触发（异常被钩子内抛出吞掉）");
+        assertTrue(fired.isEmpty(), "failed 轮不得触发压缩钩子");
+
+        // 成功轮：钩子异常被吞掉，不影响 invoke 返回值。
+        CompiledGraph okGraph = GraphBuilder.begin()
+                .addNode("ok", (state, ctx) -> Map.of())
+                .entry("ok")
+                .addEdge("ok", GraphBuilder.END)
+                .compile(null, "chat", null, hook);
+        okGraph.invoke(new GraphState(), RunConfig.of("chat:t1", "u1"));
+        assertEquals(List.of("chat:t1"), fired, "成功轮触发（钩子内异常被吞掉）");
 
         // THREAD_BUSY：第二个 run 快速失败，不触发钩子。
         InMemoryCheckpointer cp = new InMemoryCheckpointer();

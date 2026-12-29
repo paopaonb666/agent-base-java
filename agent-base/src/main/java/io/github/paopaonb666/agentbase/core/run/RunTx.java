@@ -79,4 +79,14 @@ public interface RunTx {
 
     /** 线程是否存在删除墓碑（RunCommitter 事务前置条件）。 */
     boolean isThreadDeleted(String threadId);
+
+    /**
+     * 批量写入 usage_records（W2 §7.4：run 来源在 finish 事务内原子落库）。
+     * 默认不支持（旧实现兼容）；Memory/MysqlRunStore 均实现。
+     */
+    default void insertUsageRecords(List<UsageRecordDraft> records) {
+        if (records != null && !records.isEmpty()) {
+            throw new UnsupportedOperationException("usage_records not supported");
+        }
+    }
 }

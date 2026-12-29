@@ -88,9 +88,21 @@ public final class MysqlCheckpointer implements Checkpointer {
 
     @Override
     public void put(String threadId, GraphState state) {
+        try (Connection conn = open()) {
+            save(conn, threadId, state);
+        } catch (SQLException e) {
+            throw new IllegalStateException("mysql checkpointer: 状态写入失败", e);
+        }
+    }
+
+    /**
+     * 在调用方事务连接内写快照（W2 I3：RunCommitter 同一 JDBC 事务提交
+     * checkpoint + run_events + cursor + last_seq）。不关闭连接、不提交。
+     */
+    public void save(Connection conn, String threadId, GraphState state) {
         String json = GraphStateJson.toJson(state);
         LocalDateTime updatedAt = LocalDateTime.now();
-        try (Connection conn = open()) {
+        try {
             ensureTable(conn);
             try (PreparedStatement ps = conn.prepareStatement(UPSERT)) {
                 ps.setString(1, threadId);

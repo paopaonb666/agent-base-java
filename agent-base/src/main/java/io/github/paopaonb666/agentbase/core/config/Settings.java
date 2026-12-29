@@ -794,6 +794,8 @@ public final class Settings {
         public int maxAttempts = 3;
         /** 租约时长（秒）：claim 时 lease_expires_at = NOW(6) + 本值。 */
         public int leaseSeconds = 60;
+        /** 心跳周期（秒，W2）：HeartbeatLoop tick；租约/4。 */
+        public int heartbeatSeconds = 15;
         /** THREAD_BUSY 重试上限（不占 attempt；达到后 failed/thread_busy）。 */
         public int busyMaxRetries = 10;
         /** THREAD_BUSY 重排的 outbox available_at 延迟（秒）。 */
@@ -2153,6 +2155,11 @@ public final class Settings {
             int value = requireInt("lease_seconds", v.get("lease_seconds"));
             if (value < 1) throw new SettingsError("RUN_LEASE_SECONDS must be >= 1, got %d".formatted(value));
             t.leaseSeconds = value;
+        }
+        if (v.containsKey("heartbeat_seconds")) {
+            int value = requireInt("heartbeat_seconds", v.get("heartbeat_seconds"));
+            if (value < 1) throw new SettingsError("RUN_HEARTBEAT_SECONDS must be >= 1, got %d".formatted(value));
+            t.heartbeatSeconds = value;
         }
         if (v.containsKey("busy_max_retries")) {
             int value = requireInt("busy_max_retries", v.get("busy_max_retries"));
