@@ -1,0 +1,136 @@
+# 0.6.0 主干一期基线实测（W0）
+
+> 采集时间：2026-12-29（Asia/Shanghai）
+> 基线：`main` @ `0918f3b`（0.5.0，干净工作树，W0 改动之前）
+> 环境：Windows 11 x86_64，Git Bash（MINGW64_NT-10.0-26300）；JDK 21.0.3（Oracle，`C:\Program Files\Java\jdk-21`）；Maven 3.9.6（`C:\Program Files\Java\apache-maven-3.9.6`，Git Bash 下经 `mvn.cmd` 启动）；Python 3.12.6。
+> 口径：Maven 命令均带 `-B`；本机 `mvn` shell 脚本因路径转换无法加载 classworlds，按仓库 README 约定使用 `mvn.cmd` 并显式设置 `JAVA_HOME` 为 JDK 21。
+
+## 1. 构建与测试（实测）
+
+| 项 | 命令 | 结果 | 耗时 |
+|---|---|---|---|
+| 打包（跳过测试） | `mvn -B -DskipTests package` | BUILD SUCCESS | 59.8 s（59.832 s） |
+| 全量验证 | `mvn -B verify` | BUILD SUCCESS；JaCoCo 门通过 | 73 s（01:10 min） |
+
+`mvn -B verify` 测试汇总（surefire）：
+
+| 模块 | Tests run | Failures | Errors | Skipped |
+|---|---|---|---|---|
+| `agent-base` | 1090 | 0 | 0 | 0 |
+| `agent-base-memory` | 246 | 0 | 0 | 0 |
+| **合计** | **1336** | **0** | **0** | **0** |
+
+- 测试文件实测：`agent-base` 133 个 `*Test.java`，`agent-base-memory` 33 个，合计 166（任务书背景写的 177 为估算值，以本实测为准）；`@Test` 注解计数 1336，与 surefire 合计一致。
+- 主源码文件实测：`agent-base` + `agent-base-memory` 共 214 个 `.java`（任务书背景写的 191 为估算值，以本实测为准）。
+
+JaCoCo 行/分支覆盖率（`agent-base/target/site/jacoco/jacoco.csv` 与 `agent-base-memory/target/site/jacoco/jacoco.csv`）：
+
+| 模块 | LINE covered / total | LINE 覆盖率 | BRANCH covered / total | BRANCH 覆盖率 |
+|---|---|---|---|---|
+| `agent-base` | 12896 / 15436 | 0.8354（83.54%） | 6309 / 8684 | 0.7265（72.65%） |
+| `agent-base-memory` | 3404 / 4140 | 0.8222（82.22%） | 1648 / 2273 | 0.7250（72.50%） |
+
+- JaCoCo 门：`pom.xml` `check-coverage` BUNDLE LINE ≥ 0.78；两 bundle 均通过（`All coverage checks have been met.`）。
+
+## 2. 对外接口面统计
+
+### 2.1 HTTP 路由
+
+口径：扫描 `io.github.paopaonb666.agentbase` 包下 `@RestController` 类中的映射注解（含全限定写法与无参 `@GetMapping`/`@PostMapping`；不统计 `@RestControllerAdvice` 与 Spring 内部 handler），按「类级 `@RequestMapping` 前缀 + 方法级路径」归一为完整路径；同一路径不同方法各计 1 条。
+
+- 控制器类（6 个）与端点数：
+  - `entrypoints/server/routes/AgentsRoutes.java`：11
+  - `entrypoints/server/routes/FilesRoutes.java`：7
+  - `entrypoints/server/routes/SystemRoutes.java`：6
+  - `entrypoints/server/routes/TreeRoutes.java`：6
+  - `entrypoints/server/routes/TriggersRoutes.java`：1
+  - `agent-base-memory/.../memory/api/MemoryApiController.java`：13
+- **合计：44 个端点**（`contracts/openapi.yaml` 逐条登记 44 条 operation）。
+
+### 2.2 SSE 事件类型（8 个，封闭集）
+
+以 `agent-base/src/main/java/io/github/paopaonb666/agentbase/extensions/events/Events.java` 的 `typeOf` 为唯一来源：
+
+`ping`、`step`、`delta`、`tool_call`、`plan`、`sources`、`done`、`error`。
+
+- W0 现状：SSE 帧只有 `event:` + `data:`，**无 `id:`**；`ping` 不入库；事件 JSON 由 `Events.dataJson`（Jackson，`JsonInclude.ALWAYS`）序列化。
+- W4 计划新增 `run` 事件与 `id:`，本基线不包含。
+
+### 2.3 环境变量契约
+
+- `.env.example` 有效键（未注释的 `^[A-Z0-9_]+=` 行）实测 **194** 个（与任务书「约 194」一致）。
+- 分节标题（`# ── ... ──`）实测 29 个；其中 Miner 节全部键为注释示例、无有效键，`env.contract.json` 收录 28 个非空分节；被注释的示例键（`# KEY=...`）34 个，**不计入**键集合（键集合口径 = 有效键）。
+- 生成物：`contracts/env.contract.json`、`agent-base/.../core/config/EnvKeyCatalog.java`（均由 `scripts/contracts/gen_env_catalog.py` 从 `.env.example` 生成/校验）。
+
+### 2.4 现有迁移（`CoreStoreDdl.MYSQL_MIGRATIONS`）
+
+- `0011_drop_cost_usage` —— 移除遗留成本账本表（对齐 Python alembic 0011）
+- `0012_middleware_tables` —— 新增 `outbox_events` 与 `task_idempotency`（对齐 Python alembic 0012）
+
+记录表：`core_schema_versions`。
+
+## 3. 复现命令
+
+```bash
+export JAVA_HOME='C:\Program Files\Java\jdk-21'
+MVN='/c/Program Files/Java/apache-maven-3.9.6/bin/mvn.cmd'
+
+# 打包（跳过测试）
+"$MVN" -B -DskipTests package
+
+# 全量测试 + JaCoCo 门
+"$MVN" -B verify
+
+# 覆盖率（csv 汇总）
+python - <<'PY'
+import csv, glob
+for mod in ['agent-base', 'agent-base-memory']:
+    rows = list(csv.DictReader(open(f'{mod}/target/site/jacoco/jacoco.csv', encoding='utf-8')))
+    m = sum(int(r['LINE_MISSED']) for r in rows); c = sum(int(r['LINE_COVERED']) for r in rows)
+    bm = sum(int(r['BRANCH_MISSED']) for r in rows); bc = sum(int(r['BRANCH_COVERED']) for r in rows)
+    print(mod, c, c + m, round(c / (c + m), 4), bc, bc + bm, round(bc / (bc + bm), 4))
+PY
+
+# 键数
+grep -cE '^[A-Z0-9_]+=' .env.example
+
+# 迁移 id
+grep -nE 'new SchemaMigrations\\.Migration' -A1 agent-base/src/main/java/io/github/paopaonb666/agentbase/core/storage/CoreStoreDdl.java
+
+# SSE 事件类型
+grep -nE 'instanceof .*Event' agent-base/src/main/java/io/github/paopaonb666/agentbase/extensions/events/Events.java
+```
+
+## 4. 后续记录规则
+
+本文件只追加不覆盖；W1–W6 每单合入后追加「Wx 后」新节，记录当时实测的测试总数、覆盖率、端点/键/事件数变化与命令。
+
+## W0 后
+
+> 采集时间：2026-12-29；工作树含 W0 改动；本地运行环境同上（JDK 21.0.3 + Maven 3.9.6 `mvn.cmd`）。
+
+| 项 | W0 前 | W0 后 | 变化 |
+|---|---|---|---|
+| `mvn -B verify` 耗时 | 73 s | 71–72 s（01:09–01:10 min） | 基本持平（带 CI 中间件 env 变量运行） |
+| `agent-base` tests | 1090 | 1094 | +4（ContractsOpenApiCoverageTest 1 + EventsSchemaTest 2 + EnvContractTest 1） |
+| `agent-base-memory` tests | 246 | 247 | +1（MemoryContractsOpenApiCoverageTest） |
+| 合计 tests / skipped | 1336 / 0 | **1341 / 0** | +5 |
+| JaCoCo LINE `agent-base` | 12896/15436 = 0.8354 | 12909/15448 = **0.8356** | 覆盖率门（0.78）通过 |
+| JaCoCo BRANCH `agent-base` | 6309/8684 = 0.7265 | 6312/8686 = **0.7267** | — |
+| JaCoCo LINE `agent-base-memory` | 3404/4140 = 0.8222 | 3406/4140 = **0.8227** | 覆盖率门（0.78）通过 |
+| JaCoCo BRANCH `agent-base-memory` | 1648/2273 = 0.7250 | 1649/2273 = **0.7255** | — |
+| HTTP 端点 | 44 | 44（`contracts/openapi.yaml` 39 path / 44 operation） | 未增删路由（契约门禁锁住） |
+| `.env.example` 有效键 | 194 | 194（`contracts/env.contract.json` keyCount=194） | 未增删键（仅注释路径更新，见 W0 报告偏差） |
+| SSE 事件类型 | 8 | 8（`contracts/events.schema.json`） | 未增删事件 |
+| `CoreStoreDdl` 迁移 | 0011/0012 | 0011/0012 | 未改表/迁移 |
+| 契约变异脚本 | — | 5 case 全 RED（72.5 s，本地） | `drop-openapi-path` / `add-unregistered-endpoint` / `event-type-flip` / `event-required-drop` / `env-add-key` |
+
+W0 新增命令：
+
+```bash
+python scripts/contracts/gen_env_catalog.py --check
+python scripts/contracts/contract_mutation_check.py            # 5 case 必须全 RED
+mvn -B -pl agent-base -am -Dtest='ContractsOpenApiCoverageTest,EventsSchemaTest,EnvContractTest' \
+  -Dsurefire.failIfNoSpecifiedTests=false test
+mvn -B -s mvn-settings.xml -DskipTests help:effective-pom       # 验证 pom 元数据
+```
