@@ -2,85 +2,183 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/paopaonb666/agent-base-java/contracts/events.schema.json",
   "title": "agent-base SSE event contract",
-  "description": "agent-base 封闭 SSE 事件集（W0 基线，8 类型）。字段以 Events.java 的 record 为唯一依据；每个事件对象 required 列全、additionalProperties=false。W4 将新增 run 事件与 id: 帧字段（本文件 W0 不包含）。",
+  "description": "agent-base 的 SSE 事件契约（W0 门禁；W4 增 run 事件与 done/error 可选 run_id；字段以 Events.java 的 record 为唯一事实；每个事件类型 required 齐全、additionalProperties=false；ping 不入库且无 id；持久事件 id: seq 由 SSE 传输层携带，不在 JSON 内）",
   "oneOf": [
-    { "$ref": "#/$defs/ping" },
-    { "$ref": "#/$defs/step" },
-    { "$ref": "#/$defs/delta" },
-    { "$ref": "#/$defs/tool_call" },
-    { "$ref": "#/$defs/plan" },
-    { "$ref": "#/$defs/sources" },
-    { "$ref": "#/$defs/done" },
-    { "$ref": "#/$defs/error" }
+    {
+      "$ref": "#/$defs/run"
+    },
+    {
+      "$ref": "#/$defs/ping"
+    },
+    {
+      "$ref": "#/$defs/step"
+    },
+    {
+      "$ref": "#/$defs/delta"
+    },
+    {
+      "$ref": "#/$defs/tool_call"
+    },
+    {
+      "$ref": "#/$defs/plan"
+    },
+    {
+      "$ref": "#/$defs/sources"
+    },
+    {
+      "$ref": "#/$defs/done"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
   ],
   "$defs": {
+    "run": {
+      "title": "run",
+      "description": "W4 持久事件首帧（seq=1）：run_id/attempt/started_at；live 流首帧无 id。",
+      "type": "object",
+      "required": [
+        "type",
+        "run_id",
+        "attempt",
+        "started_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "run"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "started_at": {
+          "type": "string"
+        }
+      }
+    },
     "ping": {
       "title": "ping",
       "description": "SSE 心跳帧；不入库、无 id（W0 现状）。",
       "type": "object",
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "ping" }
+        "type": {
+          "const": "ping"
+        }
       }
     },
     "step": {
       "title": "step",
       "description": "具名阶段事件（节点 running/completed/error，及 steer/approval 等复用形态）。detail 为 null 时字段仍序列化。",
       "type": "object",
-      "required": ["type", "name", "status", "detail"],
+      "required": [
+        "type",
+        "name",
+        "status",
+        "detail"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "step" },
-        "name": { "type": "string" },
-        "status": { "enum": ["running", "completed", "error"] },
-        "detail": { "type": ["string", "null"] }
+        "type": {
+          "const": "step"
+        },
+        "name": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "running",
+            "completed",
+            "error"
+          ]
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "delta": {
       "title": "delta",
       "description": "assistant 回复的 token 增量（实时视图逐 token；提交视图按连续段合并）。",
       "type": "object",
-      "required": ["type", "content"],
+      "required": [
+        "type",
+        "content"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "delta" },
-        "content": { "type": "string" }
+        "type": {
+          "const": "delta"
+        },
+        "content": {
+          "type": "string"
+        }
       }
     },
     "source": {
       "title": "source",
       "type": "object",
-      "required": ["title", "url"],
+      "required": [
+        "title",
+        "url"
+      ],
       "additionalProperties": false,
       "properties": {
-        "title": { "type": "string" },
-        "url": { "type": "string" }
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
       }
     },
     "sources": {
       "title": "sources",
       "description": "引用来源卡片（基座预留，web_search 等模块可发布）。",
       "type": "object",
-      "required": ["type", "sources"],
+      "required": [
+        "type",
+        "sources"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "sources" },
+        "type": {
+          "const": "sources"
+        },
         "sources": {
           "type": "array",
-          "items": { "$ref": "#/$defs/source" }
+          "items": {
+            "$ref": "#/$defs/source"
+          }
         }
       }
     },
     "done": {
       "title": "done",
-      "description": "终止性成功标记。termination 为 #9 统一终止标注，可选：缺省（旧单参构造）时 wire 上不出现该键；出现时取值来自 8 值封闭枚举。",
+      "description": "终止性成功标记。termination 为 #9 统一终止标注（可选，缺省即旧单参构造）时 wire 上不出现该键；W4 additive 增可选 run_id。",
       "type": "object",
-      "required": ["type", "thread_id"],
+      "required": [
+        "type",
+        "thread_id"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "done" },
-        "thread_id": { "type": "string" },
+        "type": {
+          "const": "done"
+        },
+        "thread_id": {
+          "type": "string"
+        },
         "termination": {
           "enum": [
             "done",
@@ -92,18 +190,28 @@
             "internal_error",
             "paused"
           ]
+        },
+        "run_id": {
+          "type": "string"
         }
       }
     },
     "error": {
       "title": "error",
-      "description": "终止性失败标记。code 为结构化错误码（ErrorCode wire 值），可选：缺省（旧单参构造）时 wire 上不出现该键。",
+      "description": "终止性失败标记。code 为结构化错误码（ErrorCode wire 值，可选，缺省即旧单参构造）时 wire 上不出现该键；W4 additive 增可选 run_id。",
       "type": "object",
-      "required": ["type", "message"],
+      "required": [
+        "type",
+        "message"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "error" },
-        "message": { "type": "string" },
+        "type": {
+          "const": "error"
+        },
+        "message": {
+          "type": "string"
+        },
         "code": {
           "type": "string",
           "enum": [
@@ -121,8 +229,12 @@
             "context_overflow",
             "llm_unavailable",
             "recursion_limit",
-            "internal_error"
+            "internal_error",
+            "run_conflict"
           ]
+        },
+        "run_id": {
+          "type": "string"
         }
       }
     },
@@ -143,42 +255,118 @@
       ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "tool_call" },
-        "call_id": { "type": "string" },
-        "name": { "type": "string" },
-        "phase": { "enum": ["start", "end"] },
-        "args": { "type": ["object", "null"] },
-        "result": { "type": ["string", "null"] },
-        "status": { "enum": ["ok", "timeout", "error", "invalid", null] },
-        "duration_ms": { "type": ["integer", "null"], "minimum": 0 },
-        "error": { "type": ["string", "null"] }
+        "type": {
+          "const": "tool_call"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "phase": {
+          "enum": [
+            "start",
+            "end"
+          ]
+        },
+        "args": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "result": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "timeout",
+            "error",
+            "invalid",
+            null
+          ]
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "plan_task": {
       "title": "plan_task",
       "type": "object",
-      "required": ["id", "goal", "status"],
+      "required": [
+        "id",
+        "goal",
+        "status"
+      ],
       "additionalProperties": false,
       "properties": {
-        "id": { "type": "integer" },
-        "goal": { "type": "string" },
-        "status": { "enum": ["pending", "running", "done", "failed"] }
+        "id": {
+          "type": "integer"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "running",
+            "done",
+            "failed"
+          ]
+        }
       }
     },
     "plan": {
       "title": "plan",
       "description": "planner/miner 的计划级进展，每次携带全量清单（created/progress/replanned/done）。detail 为 null 时字段仍序列化。",
       "type": "object",
-      "required": ["type", "status", "plan", "detail"],
+      "required": [
+        "type",
+        "status",
+        "plan",
+        "detail"
+      ],
       "additionalProperties": false,
       "properties": {
-        "type": { "const": "plan" },
-        "status": { "enum": ["created", "progress", "replanned", "done"] },
+        "type": {
+          "const": "plan"
+        },
+        "status": {
+          "enum": [
+            "created",
+            "progress",
+            "replanned",
+            "done"
+          ]
+        },
         "plan": {
           "type": "array",
-          "items": { "$ref": "#/$defs/plan_task" }
+          "items": {
+            "$ref": "#/$defs/plan_task"
+          }
         },
-        "detail": { "type": ["string", "null"] }
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     }
   }
