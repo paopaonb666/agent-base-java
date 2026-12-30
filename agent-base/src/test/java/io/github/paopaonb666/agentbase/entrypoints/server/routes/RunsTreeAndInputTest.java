@@ -100,7 +100,7 @@ class RunsTreeAndInputTest {
         List<MessageNodeRecord> nodes = coreStore.listNodes("chat:t-tree", false);
         assertEquals(1, nodes.size());
         MessageNodeRecord human = nodes.get(0);
-        assertEquals("run-" + runId.replace("-", ""), human.nodeId());
+        assertEquals(runId.replace("-", ""), human.nodeId());
         assertEquals("human", human.role());
         assertEquals("请总结附件", human.content());
         assertTrue(human.attachmentsJson().contains("f1"));
@@ -183,7 +183,8 @@ class RunsTreeAndInputTest {
                 "chat:t-idem-tree", "t-idem-tree", "u1", "fixed-run-1", "幂等消息", null, false,
                 List.of());
         assertEquals(first.turnNodeId(), second.turnNodeId());
-        assertEquals("run-fixedrun1", first.turnNodeId());
+        assertEquals("fixedrun1", first.turnNodeId());
+        assertTrue(first.turnNodeId().length() <= 32, "node_id 必须适配 VARCHAR(32)");
         assertEquals(1, coreStore.listNodes("chat:t-idem-tree", false).size(),
                 "同 run_id 重试复用同一 human 节点");
     }

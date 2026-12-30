@@ -175,9 +175,24 @@ final class RunTreeTurns {
         }
     }
 
-    /** 以 run_id 派生确定性 human 节点 id（<=64 字符，节点 id 列宽 64）。 */
+    /** 以 run_id 派生确定性 human 节点 id（<=32 字符，message_nodes.node_id 列宽 32）。 */
     static String humanNodeId(String runId) {
-        return "run-" + runId.replace("-", "");
+        String compact = runId.replace("-", "");
+        if (compact.length() <= 32) {
+            return compact;
+        }
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(runId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
+                hex.append(Character.forDigit((digest[i] >> 4) & 0xF, 16))
+                        .append(Character.forDigit(digest[i] & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
+        }
     }
 
     private static void materializeParent(CompiledGraph graph, RunConfig config,
