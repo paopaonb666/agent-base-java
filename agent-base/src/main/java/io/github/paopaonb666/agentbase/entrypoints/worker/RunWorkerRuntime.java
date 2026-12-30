@@ -103,6 +103,11 @@ public final class RunWorkerRuntime implements AutoCloseable {
             r = relayThread;
             m = maintenanceThread;
         }
+        if (consumer != null) {
+            // 先停消费再 drain：否则 yield 后的重排消息可能被正在停机的旧 worker
+            // 领取并因 draining 直接 ack 丢弃（T20 长工具 drain 实测竞态）。
+            consumer.stopConsuming();
+        }
         LOG.info("run-worker: 开始停机 drain（timeout={}s）", settings.run.drainTimeoutSeconds);
         try {
             worker.drainAndStop(settings.run.drainTimeoutSeconds);

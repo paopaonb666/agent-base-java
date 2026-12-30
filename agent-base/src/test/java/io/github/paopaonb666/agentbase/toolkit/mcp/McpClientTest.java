@@ -242,4 +242,27 @@ class McpClientTest {
         field.setAccessible(true);
         return field.get(client);
     }
+    @Test
+    void interruptedWriteFailureDoesNotReconnectOrRetry() throws Exception {
+        List<FakeTransport> transports = new ArrayList<>();
+        AtomicInteger created = new AtomicInteger();
+        McpClient client = new McpClient("fake", () -> {
+            created.incrementAndGet();
+            FakeTransport t = new FakeTransport();
+            t.results.add("{\"protocolVersion\":\"" + McpClient.PROTOCOL_VERSION + "\"}");
+            transports.add(t);
+            return t;
+        });
+        client.connect("agent-base-test", "1", 5.0);
+        assertEquals(1, created.get());
+        transports.get(0).sendBroken = true;
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(McpException.class, () -> client.request("tools/list", null, 1.0));
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals(1, created.get(), "中断的写失败不得触发重连重试（工具不可安全重放）");
+    }
+
 }

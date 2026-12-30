@@ -85,4 +85,31 @@ class RunQueueConsumerTest {
         consumer.close();
         Mockito.verify(channel).basicCancel("ctag");
     }
+    @Test
+    void stopConsumingCancelsDeliveryWithoutClosingChannelAndIsIdempotent() throws Exception {
+        Settings.RunSettings s = settings();
+        ConnectionFactory factory = Mockito.mock(ConnectionFactory.class);
+        Connection connection = Mockito.mock(Connection.class);
+        Channel channel = Mockito.mock(Channel.class);
+        Mockito.when(factory.newConnection("agent-base-run-worker")).thenReturn(connection);
+        Mockito.when(connection.createChannel()).thenReturn(channel);
+        Mockito.when(channel.basicConsume(Mockito.eq(s.queueName), Mockito.eq(false),
+                Mockito.any())).thenReturn("ctag");
+        Mockito.when(channel.isOpen()).thenReturn(true);
+        RunQueueConsumer consumer = new RunQueueConsumer(s, runId -> { }, factory);
+        consumer.start();
+        assertTrue(consumer.isRunning());
+
+        consumer.stopConsuming();
+        assertTrue(!consumer.isRunning());
+        Mockito.verify(channel, Mockito.times(1)).basicCancel("ctag");
+        Mockito.verify(channel, Mockito.never()).close();
+
+        consumer.stopConsuming();
+        Mockito.verify(channel, Mockito.times(2)).basicCancel("ctag");
+        consumer.close();
+        Mockito.verify(channel, Mockito.atLeastOnce()).basicCancel("ctag");
+        Mockito.verify(channel).close();
+    }
+
 }

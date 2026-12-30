@@ -146,8 +146,8 @@ public final class RunQueueConsumer implements AutoCloseable {
         }
     }
 
-    @Override
-    public synchronized void close() {
+    /** 停止接收新投递（SIGTERM drain 第一步）：保留在途 handler，不再把新消息 ack 掉。 */
+    public synchronized void stopConsuming() {
         running = false;
         try {
             if (channel != null && channel.isOpen() && consumerTag != null) {
@@ -156,6 +156,11 @@ public final class RunQueueConsumer implements AutoCloseable {
         } catch (Exception e) {
             LOG.debug("run-consumer: basicCancel 失败：{}", e.toString());
         }
+    }
+
+    @Override
+    public synchronized void close() {
+        stopConsuming();
         executor.shutdown();
         try {
             if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
