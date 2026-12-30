@@ -158,7 +158,7 @@ def collect_events(base, run_id, user="alice", timeout=30.0):
     return frames
 
 
-def worker_env(lease_seconds, maintenance, reaper_seconds=1, drain_seconds=2):
+def worker_env(lease_seconds, maintenance, reaper_seconds=1, drain_seconds=2, concurrency=2):
     return {
         "RUN_EXECUTION_MODE": "queue",
         "RUN_LEASE_SECONDS": str(lease_seconds),
@@ -166,12 +166,13 @@ def worker_env(lease_seconds, maintenance, reaper_seconds=1, drain_seconds=2):
         "RUN_WORKER_RELAY_ENABLED": "false",
         "RUN_REAPER_INTERVAL_SECONDS": str(reaper_seconds),
         "RUN_DRAIN_TIMEOUT_SECONDS": str(drain_seconds),
+        "RUN_WORKER_CONCURRENCY": str(concurrency),
     }
 
 
 def t1_kill9_takeover(base, jar, log_dir):
     run_id = create_run(base)
-    worker1, log1 = start_worker(jar, "slow", worker_env(3, False),
+    worker1, log1 = start_worker(jar, "slow", worker_env(3, False, concurrency=1),
                                  os.path.join(log_dir, "fencing-t1-worker1.log"))
     worker2 = None
     log2 = None
@@ -207,7 +208,9 @@ def t1_kill9_takeover(base, jar, log_dir):
 def t15_sigstop_zombie_fencing(base, jar, log_dir):
     run_id = create_run(base)
     log1_path = os.path.join(log_dir, "fencing-t15-worker1.log")
-    worker1, log1 = start_worker(jar, "slow", worker_env(3, False), log1_path)
+    # prefetch=1：worker1 持有初始消息未 ack 时不再接收新投递，避免 SIGSTOP 后
+    # RabbitMQ 把接管重排的新消息轮询给冻结消费者而饿死 worker2。
+    worker1, log1 = start_worker(jar, "slow", worker_env(3, False, concurrency=1), log1_path)
     worker2 = None
     log2 = None
     try:
@@ -252,6 +255,15 @@ def t15_sigstop_zombie_fencing(base, jar, log_dir):
             stop_worker(worker2, log2)
 
 
+def dump_logs(paths):
+    for path in paths:
+        if os.path.isfile(path):
+            print(f"----- {path} tail -----", flush=True)
+            with open(path, "rb") as fh:
+                data = fh.read()[-4000:]
+            print(data.decode("utf-8", "replace"), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base-url", required=True)
@@ -260,8 +272,16 @@ def main():
     base = args.base_url.rstrip("/")
     wait_health(base)
     log_dir = os.environ.get("E2E_LOG_DIR", ".")
-    t1_kill9_takeover(base, args.worker_jar, log_dir)
-    t15_sigstop_zombie_fencing(base, args.worker_jar, log_dir)
+    try:
+        t1_kill9_takeover(base, args.worker_jar, log_dir)
+        t15_sigstop_zombie_fencing(base, args.worker_jar, log_dir)
+    except SystemExit:
+        dump_logs([
+            os.path.join(log_dir, name) for name in (
+                "fencing-t1-worker1.log", "fencing-t1-worker2.log",
+                "fencing-t15-worker1.log", "fencing-t15-worker2.log")
+        ])
+        raise
     return 0
 
 
