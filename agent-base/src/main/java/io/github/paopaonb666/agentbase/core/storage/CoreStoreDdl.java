@@ -223,6 +223,18 @@ final class CoreStoreDdl {
               PRIMARY KEY (`thread_id`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
 
+    /** run_inputs（W4：创建 run 的输入快照，与 runs 同事务落库）。 */
+    static final String MYSQL_RUN_INPUTS = """
+            CREATE TABLE IF NOT EXISTS `run_inputs` (
+              `run_id` CHAR(36) NOT NULL,
+              `message` MEDIUMTEXT NOT NULL,
+              `attachments_json` TEXT NOT NULL,
+              `parent_node_id` VARCHAR(64) NULL,
+              `regenerate` TINYINT(1) NOT NULL DEFAULT 0,
+              `created_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+              PRIMARY KEY (`run_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
+
     /** MySQL 建表顺序（运行时惰性执行，{@code CREATE TABLE IF NOT EXISTS} 幂等）。 */
     static final List<String> MYSQL_DDLS = List.of(MYSQL_THREAD_INDEX, MYSQL_PLAN_SNAPSHOTS,
             MYSQL_MESSAGE_NODES, MYSQL_TREE_POINTERS, MYSQL_OUTBOX_EVENTS,
@@ -264,5 +276,9 @@ final class CoreStoreDdl {
                     "新增 usage_records（含 attempt 列，W1）",
                     new SchemaMigrations.SqlStep(MYSQL_USAGE_RECORDS),
                     new SchemaMigrations.EnsureColumn("usage_records", "attempt",
-                            "ALTER TABLE `usage_records` ADD COLUMN `attempt` INT NOT NULL DEFAULT 0")));
+                            "ALTER TABLE `usage_records` ADD COLUMN `attempt` INT NOT NULL DEFAULT 0")),
+            SchemaMigrations.Migration.ofSteps(
+                    "0015_run_inputs",
+                    "新增 run_inputs（W4：创建 run 的输入快照）",
+                    new SchemaMigrations.SqlStep(MYSQL_RUN_INPUTS)));
 }

@@ -32,6 +32,16 @@
 - `RunSettings` 新增 W3 配置：`RUN_EXECUTION_MODE=inline`、`RUN_AUTO_TAKEOVER=true`、`RUN_QUEUE_URL=`（queue 模式必填 fail-fast）、`RUN_QUEUE_NAME=agent-base.runs.execute`、`RUN_REAPER_INTERVAL_SECONDS=15`、`RUN_WORKER_CONCURRENCY=2`、`RUN_WORKER_MAINTENANCE_ENABLED=true`、`RUN_WORKER_RELAY_ENABLED=true`、`RUN_OUTBOX_RELAY_ENABLED=true`、`RUN_DRAIN_TIMEOUT_SECONDS=25`、`RUN_QUEUE_STALE_SECONDS=60`、`RUN_REAPER_BATCH=50`、`RUN_RETENTION_DAYS=30`、`RUN_EVENTS_RETENTION_DAYS=30`、`RUN_INTERRUPTED_TTL_SECONDS=86400`，同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 200 → 215）。
 - `ServerConfiguration` 在 queue 模式且 `RUN_OUTBOX_RELAY_ENABLED=true` 时启动 app 侧兜底 outbox relay；`docker-compose.yml` 新增 `run-worker` 服务（profile `run-worker`，`stop_grace_period: 45s`）并为 app 增加 `stop_grace_period: 20s`；`/health` 增 `run_worker`/`run_outbox`/`run_lease` 组件，`/metrics` 增 outbox/lease/relay/maintenance/consumer/drain 指标，`/v1/ops/status` 增 `run` 观测段。
 - 新增 W3 测试：`RunOutboxRelayTest` / `RunMaintenanceTest` / `RunWorkerTest` / `RunQueueConsumerTest` / `RunQueuePublisherTest` / `RunHealthTest` 与 `SettingsRunTest` W3 用例，以及真 MySQL 8 集成测试 `MysqlRunQueueIntegrationTest`（T2/T17/T20/T21 与 reaper/保留期/Finalizer 补跑）。
+- W4 协议面与 live 桥（0.6.0 主干一期）：新增 `entrypoints.server.routes.RunsRoutes`（`POST /v1/runs` 创建/`GET /v1/runs` 键集游标列表/`GET /v1/runs/{id}` 详情/`GET /v1/runs/{id}/events` 提交视图 SSE/`POST /v1/runs/{id}/cancel|steer|resume|retry`/`GET /v1/runs/{id}/usage`/`GET /v1/usage` 日桶聚合；非属主/不存在 404 掩蔽，错误码仅增 `run_conflict`）。
+- 新增 `entrypoints.server.RunEventStream`（分页回放 `(after_seq, high]` 带 `id: seq`、`RUN_SSE_IDLE_PROBE_MS` 静默巡检补发、终态且 `lastSent>=last_seq` 关流、缺失终态事件合成 `done`/`error`、ping 无 id、每用户 `RUN_SSE_MAX_PER_USER` 订阅配额）与 `RunLiveBridge`（queue 模式 `run:{id}:live` Redis Stream `XADD MAXLEN~4096 EXPIRE 3600` / `XREAD 0-0`，`RUN_LIVE_STREAM=off` 或 Redis 不可用/异常降级提交视图，1s DB 终态兜底）；`LettuceRedisService`/`RedisService` 新增 `xadd`/`xread` 与 `StreamEntry`。
+- 新增 `entrypoints.server.RunInlineDispatcher`（inline 模式 app 进程内异步 claim/执行 `/v1/runs` 创建的 run；queue 模式 no-op）；`RunWorkerMain` 输入源改为读取 `run_inputs` 重建 `GraphState`。
+- 新增 `RunInput` 与迁移 `0015_run_inputs`（`run_inputs` 表：与 runs 同事务保存 `message/attachments_json/parent_node_id/regenerate`，供 inline/worker 首轮 apply input）；`RunService.createRun(NewRunRequest, RunInput)` 重载；`RunStore`/`RunTx`/`MemoryRunStore`/`MysqlRunStore` 新增 `insertRunInput`/`findRunInput`。
+- `RunCommitter`/`RunService.finish`/`fail` 在提交事务内按 `RUN_EVENTS_PRUNE_KEEP` 裁剪最旧事件并推进 `runs.events_pruned_before_seq`；`RunEventStream`/`RunsRoutes` 对 `after_seq < 水位` 返回 `410 events_expired`（`GlobalExceptionHandler` 输出 `{"detail","code":"events_expired","pruned_before_seq"}`）；`RunService.finish`/`fail` 的 `done`/`error` 载荷补 `run_id`。
+- `Events` 新增 `RunEvent(run_id, attempt, started_at)`（`type=run`，登记 `typeOf`）与 `DoneEvent`/`ErrorEvent` 可选 `run_id`；`ErrorCode` 新增 `run_conflict`；`contracts/events.schema.json` 同步（9 类型）；`contracts/openapi.yaml` 新增 `/v1/runs*`、`/v1/usage` 10 个 operation 与核心资源严格 schema（`components.schemas`：Run/RunList/RunEvent/Usage/UsageDaily/UsageList 等）；`OpenApiStrictLintTest` 递归 lint；契约变异脚本扩为 6 连（新增 `openapi-core-schema-unstrict`）。
+- `RunStore`/`MemoryRunStore`/`MysqlRunStore` 新增 `listRunsByUser`（`(created_at, run_id)` 降序键集分页，thread/status 过滤）；`RunsRoutes` 游标为 URL-safe base64(runId)。
+- 旧路由映射：`AgentsRoutes` 四处 `RunRegistry.LastRun` 改为查 `runs` 表（无 runs 行回落进程内记录；`succeeded/resumed` 对齐 `done`）；旧 `/threads/{tid}/steer` 优先委托当前 occupying run 的 `RunService.steer`；`/continue` 对非终态线程 409 指引 resume、非 miner 模块 409 `run_conflict`（不再空转 200）。
+- `Settings.RunSettings` 新增 W4 配置：`RUN_LIVE_STREAM=redis-stream`、`RUN_SSE_IDLE_PROBE_MS=2000`、`RUN_SSE_MAX_PER_USER=3`、`RUN_SSE_REPLAY_BATCH=200`、`RUN_EVENTS_PRUNE_KEEP=2000`（含校验）；`RateLimitSettings`/`IdempotencySettings` 默认保护前缀新增 `/v1/runs`、`/v1/usage`；同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 215 → 220）。
+- 新增 W4 测试：`RunsRoutesTest` 11、`RunEventStreamTest` 8、`RunLiveBridgeTest` 5、`RunInlineDispatcherTest` 2、`RunCommitterPruneTest` 1、`SettingsRunTest` W4 用例，以及真 MySQL 8 集成测试 `MysqlRunProtocolIntegrationTest` 3（run_inputs 往返、listRunsByUser 键集分页、prune 水位）。
 
 ### Changed
 
@@ -40,6 +50,7 @@
 - 仅测试范围新增依赖：`com.networknt:json-schema-validator:1.5.6`、`org.yaml:snakeyaml`（版本随 Spring Boot BOM）；无生产运行期新依赖、无表/迁移/路由/事件类型改动、`Settings` 解析逻辑未改。
 - W1：`CoreStore.insertOutboxEvent` 改为 `INSERT IGNORE`（幂等）；`MysqlCoreStore` 自举入口抽出 `MysqlSchema.ensure` 与 `MysqlMigrationExecutor` 供 RunStore 共用；`AgentRuntime` 增加 `runStore()`（随 checkpointer 后端装配 memory/mysql，未知后端为 null）。
 - W2：`CompiledGraph` 压缩钩子由「失败/取消也触发」改为仅 `DONE`/`PARTIAL` 成功终态触发（v3 §2.3）；`RunService.finish` 终态写 `done`/`error` 事件并累加汇总（旧 3/4 参重载保留委托）；`ToolPool` 工具执行前增加租约栅栏。
+- W4：旧 `/continue` 非 miner 由「200 done-only 空转」改为 409（`run_conflict`，指引新对话或 `/v1/runs/{id}/resume`），非终态线程 409 指引 resume（行为变化）；`MysqlRunStore.lockUserGuard` 由 `INSERT IGNORE` 改为 `INSERT ... ON DUPLICATE KEY UPDATE user_id=user_id`（并发建 run 时直接取排他锁，消除共享锁升级死锁；同步 `feat/mainline-w3` 修复 CI 偶发失败）。
 
 ### Docs
 
@@ -47,6 +58,7 @@
 - W1 后实测：`mvn -B verify` 1393 tests（1146 + 247）、0 skipped、JaCoCo 行覆盖 0.8470 / 0.8227；199 env 键 / 迁移 0011–0014；真 MySQL 8 集成测试 15 用例通过（详见 `baseline.md` 的「W1 后」节）。
 - W2 后实测：`mvn -B verify` 1423 tests（1176 + 247）、0 skipped、JaCoCo 行覆盖 0.8447 / 0.8227（`core.run` 0.8842 / 0.7350）；200 env 键；真 MySQL 8 集成测试 19 用例通过（详见 `baseline.md` 的「W2 后」节）。
 - W3 后实测：`mvn -B verify` 1447 tests（1200 + 247）、0 skipped、JaCoCo 行覆盖 0.8338 / 0.8227（`core.run` 0.8477 / 0.6934）；215 env 键；真 MySQL 8 集成测试 23 用例通过（详见 `baseline.md` 的「W3 后」节）。
+- W4 后实测：`mvn -B verify` 1480 tests（1233 + 247）、0 skipped、JaCoCo 行覆盖 0.8319 / 0.8227（BRANCH 0.7203；`core.run` 0.8471 / 0.6975）；220 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W4 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29

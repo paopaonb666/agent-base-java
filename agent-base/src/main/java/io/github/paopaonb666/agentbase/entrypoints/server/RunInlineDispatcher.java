@@ -1,0 +1,111 @@
+package io.github.paopaonb666.agentbase.entrypoints.server;
+
+import dev.langchain4j.data.message.UserMessage;
+import io.github.paopaonb666.agentbase.core.AgentRuntime;
+import io.github.paopaonb666.agentbase.core.config.Settings;
+import io.github.paopaonb666.agentbase.core.graph.CompiledGraph;
+import io.github.paopaonb666.agentbase.core.graph.GraphState;
+import io.github.paopaonb666.agentbase.core.run.RunClaim;
+import io.github.paopaonb666.agentbase.core.run.RunExecutor;
+import io.github.paopaonb666.agentbase.core.run.RunFinalizer;
+import io.github.paopaonb666.agentbase.core.run.RunInput;
+import io.github.paopaonb666.agentbase.core.run.RunRecord;
+import io.github.paopaonb666.agentbase.core.run.RunService;
+import io.github.paopaonb666.agentbase.core.run.RunStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * inline 模式执行器（W4）：{@code POST /v1/runs} 创建 queued run 后在 app
+ * 进程内异步 claim 并执行（{@link RunExecutor}）；queue 模式不提交（由独立
+ * worker 消费 outbox 投递）。输入快照来自 {@code run_inputs}（W4）。
+ */
+public final class RunInlineDispatcher implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(RunInlineDispatcher.class);
+
+    private final Settings settings;
+    private final AgentRuntime runtime;
+    private final RunStore store;
+    private final RunService service;
+    private final RunExecutor executor;
+    private final ExecutorService pool;
+    private final String ownerId;
+
+    public RunInlineDispatcher(Settings settings, AgentRuntime runtime, RunStore store) {
+        this.settings = Objects.requireNonNull(settings, "settings");
+        this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.store = Objects.requireNonNull(store, "store");
+        this.service = new RunService(store, settings);
+        this.executor = new RunExecutor(store, service, settings, new RunFinalizer(store));
+        int threads = Math.max(1, settings.run.workerConcurrency);
+        AtomicInteger seq = new AtomicInteger();
+        this.pool = Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, "run-inline-" + seq.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+        this.ownerId = "run-inline-" + UUID.randomUUID();
+    }
+
+    public boolean enabled() {
+        return "inline".equals(settings.run.executionMode);
+    }
+
+    /** 异步提交一次执行（queue 模式或空 runId 直接忽略）。 */
+    public void submit(String runId) {
+        if (!enabled() || runId == null || runId.isEmpty()) {
+            return;
+        }
+        pool.submit(() -> execute(runId));
+    }
+
+    /** 同步执行（测试可直接调用）。 */
+    public void execute(String runId) {
+        if (!enabled() || runId == null || runId.isEmpty()) {
+            return;
+        }
+        RunClaim claim = service.claim(runId, ownerId);
+        if (claim == null) {
+            return;
+        }
+        RunRecord run = claim.run();
+        CompiledGraph graph = runtime.graph(run.graphModule());
+        if (graph == null) {
+            LOG.warn("run-inline: graph 不存在 run={} graph_module={}", runId, run.graphModule());
+            service.fail(claim.lease(), io.github.paopaonb666.agentbase.core.run.RunErrorCode.INTERNAL_ERROR,
+                    "graph not found: " + run.graphModule());
+            return;
+        }
+        GraphState input = inputFor(runId);
+        try {
+            executor.execute(claim, graph, input, settings.agentRecursionLimit, null);
+        } catch (RuntimeException e) {
+            LOG.warn("run-inline: 执行异常 run={}：{}", runId, e.toString());
+        }
+    }
+
+    private GraphState inputFor(String runId) {
+        RunInput input = store.findRunInput(runId).orElse(null);
+        return input == null ? new GraphState() : input.toGraphState();
+    }
+
+    @Override
+    public void close() {
+        pool.shutdownNow();
+        try {
+            pool.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

@@ -34,7 +34,7 @@ class SettingsWave3Test {
         assertEquals(60, s.rateLimit.requestsPerMinute);
         assertEquals(10, s.rateLimit.burst);
         assertTrue(s.rateLimit.failOpen);
-        assertEquals(List.of("/v1/agents/"), s.rateLimit.protectedPrefixes);
+        assertEquals(List.of("/v1/agents/", "/v1/runs", "/v1/usage"), s.rateLimit.protectedPrefixes);
         assertFalse(s.idempotency.enabled);
         assertEquals(300, s.idempotency.ttlSeconds);
         assertFalse(s.taskQueue.enabled);

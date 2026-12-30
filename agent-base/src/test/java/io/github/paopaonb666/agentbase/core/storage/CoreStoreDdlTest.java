@@ -43,7 +43,7 @@ class CoreStoreDdlTest {
         assertTrue(CoreStoreDdl.MYSQL_DDLS.contains(CoreStoreDdl.MYSQL_TASK_IDEMPOTENCY));
         assertTrue(CoreStoreDdl.MYSQL_OUTBOX_EVENTS.contains("`event_id` VARCHAR(32)"));
         assertTrue(CoreStoreDdl.MYSQL_TASK_IDEMPOTENCY.contains("`task_id` VARCHAR(128)"));
-        assertEquals(4, CoreStoreDdl.MYSQL_MIGRATIONS.size());
+        assertEquals(5, CoreStoreDdl.MYSQL_MIGRATIONS.size());
         assertEquals("0011_drop_cost_usage", CoreStoreDdl.MYSQL_MIGRATIONS.get(0).id());
         assertTrue(CoreStoreDdl.MYSQL_MIGRATIONS.get(0).statements().get(0)
                 .contains("DROP TABLE IF EXISTS `cost_usage`"));
@@ -51,6 +51,7 @@ class CoreStoreDdlTest {
         assertEquals(2, CoreStoreDdl.MYSQL_MIGRATIONS.get(1).statements().size());
         assertEquals("0013_run_engine", CoreStoreDdl.MYSQL_MIGRATIONS.get(2).id());
         assertEquals("0014_usage_ledger", CoreStoreDdl.MYSQL_MIGRATIONS.get(3).id());
+        assertEquals("0015_run_inputs", CoreStoreDdl.MYSQL_MIGRATIONS.get(4).id());
     }
 
     @Test

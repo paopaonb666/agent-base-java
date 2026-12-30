@@ -16,7 +16,7 @@
 | W1 | Run 存储内核（迁移 0013/0014、RunStore/RunService/RunDispatch、状态机、配额门、线程删除墓碑） | 待开单 | 结束后冻结 RunStore/RunService/RunDispatch 接口 |
 | W2 | 执行内核与提交器（RunCursor、RunCommitter/TxRunner、RunEventCollector、RunExecutor/心跳/LeaseGuard、UsageLedger、Finalizer） | 本单实现 | `core/run/*`（W2 新引擎） |
 | W3 | 队列、投递与维护（RunOutboxRelay、RunQueueConsumer/RunWorkerMain、RunMaintenance、SIGTERM drain、health/metrics） | 本单实现 | `core/run/RunOutboxRelay`/`RunMaintenance`、`extensions/runqueue/*`、`entrypoints/worker/RunWorkerMain` |
-| W4 | `/v1/runs*` 协议面与 live 桥（RunsRoutes、RunEventStream、RunLiveBridge、旧路由委托、OpenAPI/SSE 契约） | 待开单 | 契约字段级 schema 在 W4 补齐 |
+| W4 | `/v1/runs*` 协议面与 live 桥（RunsRoutes、RunEventStream、RunLiveBridge、旧路由委托、OpenAPI/SSE 契约） | 本单实现 | `entrypoints/server/RunsRoutes`、`RunEventStream`、`RunLiveBridge`、`RunInlineDispatcher`、`contracts/openapi.yaml` 严格 schema + `OpenApiStrictLintTest` + 6 连变异 |
 | W5 | 计量与配置单源（LlmCallObserver、UsageRecorder、`/v1/usage`、EnvKeyCatalog 驱动 Settings） | 待开单 | — |
 | W6 | 版本、发布与文档收口（Central、staging gate、OSV/CycloneDX、PIT、JaCoCo 0.80 + 新类 includes） | 待开单 | `docs/reference-differences.md` 待修清零 |
 

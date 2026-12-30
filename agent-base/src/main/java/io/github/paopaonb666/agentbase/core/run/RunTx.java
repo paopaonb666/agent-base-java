@@ -74,6 +74,19 @@ public interface RunTx {
     /** 标记 steer 已消费（consumed_at=NOW(6)）；返回受影响行数。 */
     int markSteersConsumed(List<Long> ids);
 
+    /**
+     * 单 run 事件水位裁剪（W4 §4.1）：行数超过 keep 时按 seq 最旧成批删除，
+     * 返回被删最大 seq（未裁剪返回 0）；调用方同事务推进 runs.events_pruned_before_seq。
+     */
+    default int pruneRunEvents(String runId, int keep) {
+        return 0;
+    }
+
+    /** 保存 run 输入快照（W4；与 insertRun 同事务）。 */
+    default void insertRunInput(RunInput input) {
+        throw new UnsupportedOperationException("run_inputs not supported");
+    }
+
     /** 写入线程删除墓碑（INSERT IGNORE，幂等）。 */
     void insertThreadDeletion(String threadId);
 

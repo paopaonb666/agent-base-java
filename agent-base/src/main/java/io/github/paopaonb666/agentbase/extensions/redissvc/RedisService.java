@@ -146,6 +146,24 @@ public interface RedisService extends AutoCloseable {
     boolean rateLimitAllow(String key, double ratePerSecond, int burst,
                            double nowSeconds, long ttlSeconds);
 
+    // ── Redis Stream（W4 Run 实时流桥，非持久传输） ────────────────────
+
+    /** Stream 条目（id + fields）。 */
+    record StreamEntry(String id, java.util.Map<String, String> fields) {
+    }
+
+    /** XADD：追加条目并设置 MAXLEN ~ maxLen 与 EXPIRE；默认实现不支持。 */
+    default String xadd(String key, java.util.Map<String, String> fields, int maxLen,
+                        long expireSeconds) {
+        throw new UnsupportedOperationException("xadd not supported");
+    }
+
+    /** XREAD：从 afterId（含 0-0 起点）读取至多 count 条，阻塞至多 blockMillis；默认不支持。 */
+    default java.util.List<StreamEntry> xread(String key, String afterId, int count,
+                                              long blockMillis) {
+        throw new UnsupportedOperationException("xread not supported");
+    }
+
     /** 返回命令合并管道：多次往返合并为一次 execute。 */
     RedisPipeline pipeline();
 

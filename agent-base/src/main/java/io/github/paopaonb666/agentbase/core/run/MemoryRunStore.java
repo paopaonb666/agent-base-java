@@ -88,6 +88,11 @@ public final class MemoryRunStore implements RunStore {
     }
 
     @Override
+    public Optional<RunInput> findRunInput(String runId) {
+        return read(() -> Optional.ofNullable(state.inputs.get(runId)));
+    }
+
+    @Override
     public List<RunEventRecord> listEvents(String runId, long afterSeq, int limit) {
         return read(() -> {
             List<RunEventRecord> events = state.events.getOrDefault(runId, List.of());
@@ -355,6 +360,7 @@ public final class MemoryRunStore implements RunStore {
                 List<RunSteer> sts = state.steers.remove(run.runId());
                 steers += sts == null ? 0 : sts.size();
                 state.runs.remove(run.runId());
+                state.inputs.remove(run.runId());
                 runs++;
             }
             Instant eventsCutoff = now.minusSeconds(eventsRetentionDays * 86400L);
@@ -436,6 +442,30 @@ public final class MemoryRunStore implements RunStore {
     }
 
     @Override
+    public List<RunRecord> listRunsByUser(String userId, String threadId, String status,
+                                          String beforeRunId, int limit) {
+        return read(() -> {
+            int max = Math.max(1, Math.min(limit <= 0 ? 20 : limit, 100));
+            Comparator<RunRecord> order = Comparator
+                    .comparing((RunRecord r) -> r.createdAt() == null ? Instant.EPOCH : r.createdAt())
+                    .thenComparing(RunRecord::runId)
+                    .reversed();
+            RunRecord before = beforeRunId == null ? null : state.runs.get(beforeRunId);
+            if (beforeRunId != null && (before == null || !before.userId().equals(userId))) {
+                return List.of();
+            }
+            return state.runs.values().stream()
+                    .filter(r -> userId != null && userId.equals(r.userId()))
+                    .filter(r -> threadId == null || threadId.isEmpty() || threadId.equals(r.threadId()))
+                    .filter(r -> status == null || status.isEmpty() || r.status().wire().equals(status))
+                    .filter(r -> before == null || order.compare(r, before) > 0)
+                    .sorted(order)
+                    .limit(max)
+                    .toList();
+        });
+    }
+
+    @Override
     public void close() {
         // 内存状态随实例回收，无资源可释放。
     }
@@ -459,6 +489,7 @@ public final class MemoryRunStore implements RunStore {
         final Map<String, RunRecord> runs = new LinkedHashMap<>();
         final Map<String, List<RunEventRecord>> events = new HashMap<>();
         final Map<String, List<RunSteer>> steers = new HashMap<>();
+        final Map<String, RunInput> inputs = new HashMap<>();
         final Map<String, RunOutboxEvent> outbox = new LinkedHashMap<>();
         final Set<String> threadDeletions = new HashSet<>();
         final Set<String> userGuards = new HashSet<>();
@@ -471,6 +502,7 @@ public final class MemoryRunStore implements RunStore {
             copy.runs.putAll(runs);
             events.forEach((k, v) -> copy.events.put(k, new ArrayList<>(v)));
             steers.forEach((k, v) -> copy.steers.put(k, new ArrayList<>(v)));
+            copy.inputs.putAll(inputs);
             copy.outbox.putAll(outbox);
             copy.threadDeletions.addAll(threadDeletions);
             copy.userGuards.addAll(userGuards);
@@ -633,6 +665,32 @@ public final class MemoryRunStore implements RunStore {
                     .updatedAt(now)
                     .build());
             return List.copyOf(seqs);
+        }
+
+        @Override
+        public void insertRunInput(RunInput input) {
+            if (!state.runs.containsKey(input.runId())) {
+                throw new RunNotFoundException(input.runId());
+            }
+            state.inputs.put(input.runId(), input);
+        }
+
+        @Override
+        public int pruneRunEvents(String runId, int keep) {
+            List<RunEventRecord> list = state.events.get(runId);
+            if (list == null || list.size() <= Math.max(1, keep)) {
+                return 0;
+            }
+            int cut = list.size() - Math.max(1, keep);
+            long cutoff = list.get(cut - 1).seq();
+            List<RunEventRecord> kept = new ArrayList<>();
+            for (RunEventRecord event : list) {
+                if (event.seq() > cutoff) {
+                    kept.add(event);
+                }
+            }
+            state.events.put(runId, kept);
+            return (int) cutoff;
         }
 
         @Override

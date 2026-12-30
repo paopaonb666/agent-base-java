@@ -111,6 +111,17 @@ public class ServerConfiguration {
         return runner;
     }
 
+    /** inline 模式 run 执行器（W4）：queue 模式也建 bean 但 submit 为 no-op。 */
+    @Bean(destroyMethod = "close")
+    public io.github.paopaonb666.agentbase.entrypoints.server.RunInlineDispatcher runInlineDispatcher(
+            Settings settings, AgentRuntime runtime) {
+        if (runtime.runStore() == null) {
+            return null;
+        }
+        return new io.github.paopaonb666.agentbase.entrypoints.server.RunInlineDispatcher(
+                settings, runtime, runtime.runStore());
+    }
+
     @Bean
     public AuthBackends.AuthBackend authBackend(Settings settings, AgentRuntime runtime) {
         // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）；

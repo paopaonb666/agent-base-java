@@ -71,7 +71,9 @@ public final class RunWorkerMain {
             RunExecutor executor = new RunExecutor(store, service, settings, finalizer);
             String instanceId = "run-worker-" + UUID.randomUUID();
             RunWorker worker = new RunWorker(settings, runtime, service, executor,
-                    run -> new GraphState(), instanceId);
+                    run -> store.findRunInput(run.runId())
+                            .map(io.github.paopaonb666.agentbase.core.run.RunInput::toGraphState)
+                            .orElseGet(GraphState::new), instanceId);
             RunQueuePublisher publisher = settings.run.workerRelayEnabled
                     ? new RunQueuePublisher(settings.run) : null;
             RunOutboxRelay relay = publisher == null ? null

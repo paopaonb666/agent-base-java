@@ -119,6 +119,35 @@ class SettingsRunTest {
     }
 
     @Test
+    void w4LiveStreamAndSseDefaultsOverridesAndValidation() {
+        Settings defaults = Settings.load(Map.of("ENV", "development"), null);
+        assertEquals("redis-stream", defaults.run.liveStream);
+        assertEquals(2000, defaults.run.sseIdleProbeMs);
+        assertEquals(3, defaults.run.sseMaxPerUser);
+        assertEquals(200, defaults.run.sseReplayBatch);
+        assertEquals(2000, defaults.run.eventsPruneKeep);
+
+        Settings custom = Settings.load(Map.of(
+                "ENV", "development",
+                "RUN_LIVE_STREAM", "off",
+                "RUN_SSE_IDLE_PROBE_MS", "50",
+                "RUN_SSE_MAX_PER_USER", "1",
+                "RUN_SSE_REPLAY_BATCH", "10",
+                "RUN_EVENTS_PRUNE_KEEP", "5"), null);
+        assertEquals("off", custom.run.liveStream);
+        assertEquals(50, custom.run.sseIdleProbeMs);
+        assertEquals(1, custom.run.sseMaxPerUser);
+        assertEquals(10, custom.run.sseReplayBatch);
+        assertEquals(5, custom.run.eventsPruneKeep);
+
+        assertInvalid("RUN_LIVE_STREAM", "kafka", "RUN_LIVE_STREAM");
+        assertInvalid("RUN_SSE_IDLE_PROBE_MS", "49", "RUN_SSE_IDLE_PROBE_MS");
+        assertInvalid("RUN_SSE_MAX_PER_USER", "0", "RUN_SSE_MAX_PER_USER");
+        assertInvalid("RUN_SSE_REPLAY_BATCH", "0", "RUN_SSE_REPLAY_BATCH");
+        assertInvalid("RUN_EVENTS_PRUNE_KEEP", "0", "RUN_EVENTS_PRUNE_KEEP");
+    }
+
+    @Test
     void dottedSectionKeysAreLifted() {
         Settings s = Settings.load(Map.of("ENV", "development", "run.max_attempts", "4"), null);
         assertEquals(4, s.run.maxAttempts);

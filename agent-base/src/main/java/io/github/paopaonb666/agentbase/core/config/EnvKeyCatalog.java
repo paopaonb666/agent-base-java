@@ -238,7 +238,12 @@ public final class EnvKeyCatalog {
             new Entry("RUN_REAPER_BATCH", "Run 队列/worker（0.6.0 主干改造；W3）"),
             new Entry("RUN_RETENTION_DAYS", "Run 队列/worker（0.6.0 主干改造；W3）"),
             new Entry("RUN_EVENTS_RETENTION_DAYS", "Run 队列/worker（0.6.0 主干改造；W3）"),
-            new Entry("RUN_INTERRUPTED_TTL_SECONDS", "Run 队列/worker（0.6.0 主干改造；W3）")
+            new Entry("RUN_INTERRUPTED_TTL_SECONDS", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_LIVE_STREAM", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_SSE_IDLE_PROBE_MS", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_SSE_MAX_PER_USER", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_SSE_REPLAY_BATCH", "Run 队列/worker（0.6.0 主干改造；W3）"),
+            new Entry("RUN_EVENTS_PRUNE_KEEP", "Run 队列/worker（0.6.0 主干改造；W3）")
     );
 
     /** 全部键名集合（保持 .env.example 顺序）。 */

@@ -48,7 +48,7 @@ public final class RunExecutor {
         RunEventCollector collector = new RunEventCollector(liveTap);
         UsageLedger ledger = new UsageLedger();
         RunCommitter committer = new RunCommitter(store, graph.checkpointer(), lease,
-                settings.run.leaseSeconds);
+                settings.run.leaseSeconds, settings.run.eventsPruneKeep);
         LeaseGuard guard = new DbLeaseGuard(store, lease);
         RunExecutionContext execCtx = new RunExecutionContext(run, lease, committer, collector,
                 ledger, store, guard);

@@ -183,6 +183,26 @@ public final class MysqlRunStore implements RunStore {
     }
 
     @Override
+    public Optional<RunInput> findRunInput(String runId) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT run_id, message, attachments_json, parent_node_id, regenerate"
+                            + " FROM run_inputs WHERE run_id = ?")) {
+                ps.setString(1, runId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(new RunInput(rs.getString(1), rs.getString(2),
+                            parseAttachments(rs.getString(3)), rs.getString(4), rs.getBoolean(5)));
+                }
+            } catch (SQLException e) {
+                throw sqlFailure("findRunInput", e);
+            }
+        });
+    }
+
+    @Override
     public List<RunEventRecord> listEvents(String runId, long afterSeq, int limit) {
         return inTransaction(tx -> {
             int max = limit <= 0 ? Integer.MAX_VALUE : limit;
@@ -443,6 +463,7 @@ public final class MysqlRunStore implements RunStore {
                     String in = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
                     events += deleteByIds(conn, "DELETE FROM run_events WHERE run_id IN (" + in + ")", ids);
                     steers += deleteByIds(conn, "DELETE FROM run_steers WHERE run_id IN (" + in + ")", ids);
+                    deleteByIds(conn, "DELETE FROM run_inputs WHERE run_id IN (" + in + ")", ids);
                     runs = deleteByIds(conn, "DELETE FROM runs WHERE run_id IN (" + in + ")", ids);
                 }
                 try (PreparedStatement ps = conn.prepareStatement(
@@ -528,6 +549,61 @@ public final class MysqlRunStore implements RunStore {
                 return new EngineStats(active, oldestQueued, inflight);
             } catch (SQLException e) {
                 throw sqlFailure("engineStats", e);
+            }
+        });
+    }
+
+    @Override
+    public List<RunRecord> listRunsByUser(String userId, String threadId, String status,
+                                          String beforeRunId, int limit) {
+        return inTransaction(tx -> {
+            Connection conn = tx.connection();
+            int max = Math.max(1, Math.min(limit <= 0 ? 20 : limit, 100));
+            Instant beforeCreated = null;
+            String beforeId = null;
+            if (beforeRunId != null && !beforeRunId.isEmpty()) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT created_at FROM runs WHERE run_id = ? AND user_id = ?")) {
+                    ps.setString(1, beforeRunId);
+                    ps.setString(2, userId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            return List.of();
+                        }
+                        beforeCreated = instant(rs, 1);
+                        beforeId = beforeRunId;
+                    }
+                } catch (SQLException e) {
+                    throw sqlFailure("listRunsByUser.cursor", e);
+                }
+            }
+            StringBuilder sql = new StringBuilder("SELECT " + RUN_COLUMNS
+                    + " FROM runs WHERE user_id = ?");
+            List<Object> params = new ArrayList<>();
+            params.add(userId);
+            if (threadId != null && !threadId.isEmpty()) {
+                sql.append(" AND thread_id = ?");
+                params.add(threadId);
+            }
+            if (status != null && !status.isEmpty()) {
+                sql.append(" AND status = ?");
+                params.add(status);
+            }
+            if (beforeCreated != null) {
+                sql.append(" AND (created_at < ? OR (created_at = ? AND run_id < ?))");
+                params.add(Timestamp.from(beforeCreated));
+                params.add(Timestamp.from(beforeCreated));
+                params.add(beforeId);
+            }
+            sql.append(" ORDER BY created_at DESC, run_id DESC LIMIT ?");
+            params.add(max);
+            try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                for (int i = 0; i < params.size(); i++) {
+                    ps.setObject(i + 1, params.get(i));
+                }
+                return readRuns(ps);
+            } catch (SQLException e) {
+                throw sqlFailure("listRunsByUser", e);
             }
         });
     }
@@ -646,6 +722,28 @@ public final class MysqlRunStore implements RunStore {
             ps.setNull(index, Types.TIMESTAMP);
         } else {
             ps.setTimestamp(index, Timestamp.from(value));
+        }
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
+    private static String attachmentsJson(List<String> attachments) {
+        try {
+            return MAPPER.writeValueAsString(attachments == null ? List.of() : attachments);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("attachments 序列化失败", e);
+        }
+    }
+
+    private static List<String> parseAttachments(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            return List.of(MAPPER.readValue(json, String[].class));
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            return List.of();
         }
     }
 
@@ -864,6 +962,22 @@ public final class MysqlRunStore implements RunStore {
         }
 
         @Override
+        public void insertRunInput(RunInput input) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO run_inputs (run_id, message, attachments_json, parent_node_id,"
+                            + " regenerate, created_at) VALUES (?, ?, ?, ?, ?, NOW(6))")) {
+                ps.setString(1, input.runId());
+                ps.setString(2, input.message());
+                ps.setString(3, attachmentsJson(input.attachments()));
+                setString(ps, 4, input.parentNodeId());
+                ps.setBoolean(5, input.regenerate());
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                throw sqlFailure("insertRunInput", e);
+            }
+        }
+
+        @Override
         public void updateRun(RunRecord run) {
             String sql = "UPDATE runs SET user_id = ?, module = ?, graph_module = ?,"
                     + " thread_id = ?, kind = ?, mode = ?, profile = ?, status = ?, attempt = ?,"
@@ -980,6 +1094,46 @@ public final class MysqlRunStore implements RunStore {
                 throw sqlFailure("appendEvents.insert", e);
             }
             return List.copyOf(seqs);
+        }
+
+        @Override
+        public int pruneRunEvents(String runId, int keep) {
+            int max = Math.max(1, keep);
+            try {
+                long total;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT COUNT(*) FROM run_events WHERE run_id = ?")) {
+                    ps.setString(1, runId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        total = rs.next() ? rs.getLong(1) : 0L;
+                    }
+                }
+                if (total <= max) {
+                    return 0;
+                }
+                long cutoff;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT seq FROM run_events WHERE run_id = ?"
+                                + " ORDER BY seq DESC LIMIT 1 OFFSET ?")) {
+                    ps.setString(1, runId);
+                    ps.setInt(2, max);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            return 0;
+                        }
+                        cutoff = rs.getLong(1);
+                    }
+                }
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM run_events WHERE run_id = ? AND seq <= ?")) {
+                    ps.setString(1, runId);
+                    ps.setLong(2, cutoff);
+                    ps.executeUpdate();
+                }
+                return (int) cutoff;
+            } catch (SQLException e) {
+                throw sqlFailure("pruneRunEvents", e);
+            }
         }
 
         @Override

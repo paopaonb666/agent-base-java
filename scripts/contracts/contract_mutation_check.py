@@ -49,6 +49,11 @@ CASES = {
         "test": "EnvContractTest",
         "module": "agent-base",
     },
+    "openapi-core-schema-unstrict": {
+        "desc": "删除 openapi.yaml 核心资源 Run 的 required 列表",
+        "test": "OpenApiStrictLintTest",
+        "module": "agent-base",
+    },
 }
 
 
@@ -125,6 +130,21 @@ def mutate_event_required_drop(root: Path) -> None:
     p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
+def mutate_openapi_core_schema_unstrict(root: Path) -> None:
+    p = root / "contracts/openapi.yaml"
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+    try:
+        comp = next(i for i, line in enumerate(lines) if line.rstrip("\r\n") == "components:")
+        run = next(i for i in range(comp, len(lines)) if lines[i].rstrip("\r\n") == "    Run:")
+        req = next(i for i in range(run + 1, len(lines)) if lines[i].rstrip("\r\n") == "      required:")
+    except StopIteration as exc:
+        raise RuntimeError("变异失败：openapi.yaml 找不到 components.schemas.Run.required") from exc
+    end = req + 1
+    while end < len(lines) and lines[end].startswith("      - "):
+        end += 1
+    p.write_text("".join(lines[:req] + lines[end:]), encoding="utf-8", newline="\n")
+
+
 def mutate_env_add_key(root: Path) -> None:
     p = root / ".env.example"
     text = p.read_text(encoding="utf-8")
@@ -140,6 +160,7 @@ MUTATORS = {
     "event-type-flip": mutate_event_type_flip,
     "event-required-drop": mutate_event_required_drop,
     "env-add-key": mutate_env_add_key,
+    "openapi-core-schema-unstrict": mutate_openapi_core_schema_unstrict,
 }
 
 
