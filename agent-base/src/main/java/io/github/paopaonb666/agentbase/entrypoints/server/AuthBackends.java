@@ -68,6 +68,22 @@ public final class AuthBackends {
         return settings.memory.enabled && settings.memory.authSecret.isBlank();
     }
 
+    /** 身份模式：配置了 MEMORY_AUTH_SECRET 为 hmac-signed，否则为 unsigned-dev。 */
+    public static String identityMode(Settings settings) {
+        return settings.memory.authSecret.isBlank() ? "unsigned-dev" : "hmac-signed";
+    }
+
+    /** 未签名 dev 身份判定（不依赖 memory.enabled：鉴权层只看 secret 是否为空）。 */
+    public static boolean unsignedDevIdentity(Settings settings) {
+        return settings.memory.authSecret.isBlank();
+    }
+
+    /** 未签名 dev 身份启动 WARN 文案（DoD4：不得作为交付证据）。 */
+    public static String unsignedDevBanner() {
+        return "identity_mode=unsigned-dev：MEMORY_AUTH_SECRET 未配置，仅限单机开发，不得作为安全验收证据；"
+                + "生产/交付环境必须配置签名密钥。";
+    }
+
     /**
      * 重放防护弱模式判定（#112）：配了 secret 但窗口为 0 时，防重放退化
      * 为仅签 user_id（时间戳/nonce 记账全跳过，签名可无限重放）。合法配置

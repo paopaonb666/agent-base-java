@@ -21,13 +21,28 @@ public record RunInput(
         attachments = attachments == null ? List.of() : List.copyOf(attachments);
     }
 
-    /** 重建新 run 首轮输入（消息为空时返回空状态，由游标判定表处理）。 */
+    /**
+     * 重建新 run 首轮输入的最小状态（无运行时依赖的降级路径）：
+     * regenerate 不构造新 human（锚点由树/执行期物化提供）；非空
+     * attachments 以 attachment_ids 通道透传；parent_node_id/regenerate
+     * 写入 extras 供执行期物化器使用。
+     */
     public io.github.paopaonb666.agentbase.core.graph.GraphState toGraphState() {
-        if (message.isBlank()) {
-            return new io.github.paopaonb666.agentbase.core.graph.GraphState();
+        java.util.Map<String, Object> extra = new java.util.LinkedHashMap<>();
+        if (parentNodeId != null && !parentNodeId.isEmpty()) {
+            extra.put("parent_node_id", parentNodeId);
+        }
+        if (regenerate) {
+            extra.put("regenerate", true);
+        }
+        if (!attachments.isEmpty()) {
+            extra.put("attachment_ids", attachments);
+        }
+        if (regenerate || message.isBlank()) {
+            return new io.github.paopaonb666.agentbase.core.graph.GraphState(
+                    List.of(), extra);
         }
         return new io.github.paopaonb666.agentbase.core.graph.GraphState(
-                List.of(dev.langchain4j.data.message.UserMessage.from(message)),
-                java.util.Map.of());
+                List.of(dev.langchain4j.data.message.UserMessage.from(message)), extra);
     }
 }

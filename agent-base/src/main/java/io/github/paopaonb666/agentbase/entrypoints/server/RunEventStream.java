@@ -3,6 +3,7 @@ package io.github.paopaonb666.agentbase.entrypoints.server;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.run.RunEventRecord;
 import io.github.paopaonb666.agentbase.core.run.RunRecord;
+import io.github.paopaonb666.agentbase.extensions.redissvc.RedisService;
 import io.github.paopaonb666.agentbase.core.run.RunStatus;
 import io.github.paopaonb666.agentbase.core.run.RunStore;
 import io.github.paopaonb666.agentbase.extensions.events.Events;
@@ -11,6 +12,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
+import java.util.UUID;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -62,6 +64,85 @@ public final class RunEventStream {
         SUBSCRIBERS.clear();
     }
 
+    /**
+     * SSE 订阅租约（v3 §7.2）：Redis 可用时按 ZSET {@code sse:sub:{user}}
+     * 跨实例限额，Redis 不可用/未启用退化为进程内计数。
+     */
+    public static final class SubscriberLease {
+        private static final long LEASE_MS = 120_000L;
+        private final String userId;
+        private final String redisKey;
+        private final String token;
+        private final RedisService redis;
+        private final boolean local;
+        private final AtomicBoolean released = new AtomicBoolean(false);
+
+        private SubscriberLease(String userId, String redisKey, String token, RedisService redis,
+                                boolean local) {
+            this.userId = userId;
+            this.redisKey = redisKey;
+            this.token = token;
+            this.redis = redis;
+            this.local = local;
+        }
+
+        public void refresh() {
+            if (released.get() || redis == null) {
+                return;
+            }
+            try {
+                redis.sseRefresh(redisKey, token, System.currentTimeMillis() + LEASE_MS, 120L);
+            } catch (RuntimeException e) {
+                LOG.debug("run-event-stream: SSE 配额续期失败（TTL 兜底过期）：{}", e.toString());
+            }
+        }
+
+        public void release() {
+            if (!released.compareAndSet(false, true)) {
+                return;
+            }
+            if (redis != null) {
+                try {
+                    redis.sseRelease(redisKey, token);
+                    return;
+                } catch (RuntimeException e) {
+                    LOG.debug("run-event-stream: SSE 配额释放失败（TTL 兜底过期）：{}", e.toString());
+                    return;
+                }
+            }
+            if (local && userId != null) {
+                releaseSubscriber(userId);
+            }
+        }
+    }
+
+    /**
+     * 获取订阅配额：Redis 可用时走 ZSET 原子门（多实例共享），Redis 未启用
+     * 或故障时退化为进程内计数（单实例精确）。返回 null 表示超限。
+     */
+    public static SubscriberLease acquire(String userId, int maxPerUser, RedisService redis) {
+        if (maxPerUser <= 0) {
+            return new SubscriberLease(userId, null, null, null, false);
+        }
+        if (redis != null) {
+            try {
+                String key = "sse:sub:" + userId;
+                String token = UUID.randomUUID().toString();
+                long now = System.currentTimeMillis();
+                if (redis.sseAcquire(key, token, now, now + 120_000L, maxPerUser, 120L)) {
+                    return new SubscriberLease(userId, key, token, redis, false);
+                }
+                return null;
+            } catch (RuntimeException e) {
+                LOG.warn("run-event-stream: SSE Redis 配额不可用，退化进程内计数：{}", e.toString());
+            }
+        }
+        if (!acquireSubscriber(userId, maxPerUser)) {
+            return null;
+        }
+        return new SubscriberLease(userId, null, null, null, true);
+    }
+
     private final RunStore store;
     private final long idleProbeMs;
     private final long pingIntervalMs;
@@ -79,10 +160,17 @@ public final class RunEventStream {
     }
 
     public SseEmitter open(RunRecord run, long afterSeq, SseEmitter emitter, String userId) {
+        return open(run, afterSeq, emitter, userId, null);
+    }
+
+    public SseEmitter open(RunRecord run, long afterSeq, SseEmitter emitter, String userId,
+                           SubscriberLease lease) {
         AtomicBoolean cancelled = new AtomicBoolean(false);
         Runnable release = () -> {
             if (cancelled.compareAndSet(false, true)) {
-                if (userId != null) {
+                if (lease != null) {
+                    lease.release();
+                } else if (userId != null) {
                     releaseSubscriber(userId);
                 }
             }
@@ -101,7 +189,7 @@ public final class RunEventStream {
                         builder.id(frame.id());
                     }
                     emitter.send(builder.name(frame.event()).data(frame.data()));
-                }, cancelled);
+                }, cancelled, lease == null ? null : lease::refresh);
                 emitter.complete();
             } catch (Exception e) {
                 if (!cancelled.get()) {
@@ -123,6 +211,12 @@ public final class RunEventStream {
 
     /** 可测泵体：按提交视图回放并巡检直到终态；ping 不入库且无 id。 */
     public void pump(RunRecord initial, long afterSeq, FrameSink sink, AtomicBoolean cancelled)
+            throws Exception {
+        pump(initial, afterSeq, sink, cancelled, null);
+    }
+
+    public void pump(RunRecord initial, long afterSeq, FrameSink sink, AtomicBoolean cancelled,
+                     Runnable onPing)
             throws Exception {
         String runId = initial.runId();
         long lastSent = Math.max(0L, afterSeq);
@@ -151,6 +245,9 @@ public final class RunEventStream {
             long now = System.currentTimeMillis();
             if (now - lastActivity >= pingIntervalMs) {
                 sink.send(new Frame(null, "ping", Events.dataJson(new Events.PingEvent())));
+                if (onPing != null) {
+                    onPing.run();
+                }
                 lastActivity = now;
             }
             Thread.sleep(idleProbeMs);

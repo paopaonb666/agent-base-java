@@ -1,6 +1,7 @@
 package io.github.paopaonb666.agentbase.entrypoints.server.routes;
 
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
+import io.github.paopaonb666.agentbase.core.RedisKeys;
 import io.github.paopaonb666.agentbase.core.ThreadId;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.llm.LlmFactory;
@@ -17,13 +18,17 @@ import io.github.paopaonb666.agentbase.core.run.RunSteer;
 import io.github.paopaonb666.agentbase.core.run.RunStore;
 import io.github.paopaonb666.agentbase.core.run.UsageRecord;
 import io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord;
+import io.github.paopaonb666.agentbase.entrypoints.server.Attachments;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.ErrorCode;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
+import io.github.paopaonb666.agentbase.entrypoints.server.MessageSerializers;
+import io.github.paopaonb666.agentbase.entrypoints.server.MiddlewareFilters;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunEventStream;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunEventsExpiredException;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunInlineDispatcher;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunLiveBridge;
+import io.github.paopaonb666.agentbase.extensions.redissvc.RedisService;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,12 +47,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
@@ -64,6 +71,14 @@ public class RunsRoutes {
     private final AgentRuntime runtime;
     private final AuthBackends.AuthBackend auth;
     private RunInlineDispatcher dispatcher;
+    private final ConcurrentHashMap<String, LocalIdem> localIdem = new ConcurrentHashMap<>();
+
+    private record LocalIdem(String value, long expiresAtMillis) {
+    }
+
+    private record IdemContext(String key, String fingerprint, String pendingValue, int ttl,
+                               RunRecord replayRun) {
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public RunsRoutes(AgentRuntime runtime, AuthBackends.AuthBackend auth) {
@@ -188,11 +203,16 @@ public class RunsRoutes {
     @PostMapping(value = "/v1/runs", produces = "application/json")
     public ResponseEntity<Map<String, Object>> createRun(
             @RequestBody CreateRunRequest body,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
             @RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
             @RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
             @RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
         String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
+        IdemContext idem = idemLookup(userId, idempotencyKey, body);
+        if (idem != null && idem.replayRun() != null) {
+            return created(idem.replayRun());
+        }
         String module = body.module() == null ? "" : body.module().trim();
         if (module.isEmpty()) {
             throw new HttpError(422, ErrorCode.VALIDATION, "module 不能为空");
@@ -236,43 +256,253 @@ public class RunsRoutes {
         String userThreadId = rawThreadId != null && !rawThreadId.isEmpty()
                 ? rawThreadId : io.github.paopaonb666.agentbase.extensions.Observability.newRequestId();
         String fullThreadId = new ThreadId(module, userThreadId).toString();
-        var threadIndex = runtime.threadIndex();
-        if (threadIndex != null) {
-            var existing = threadIndex.getThreadIndex(fullThreadId);
-            if (existing != null && !existing.userId().equals(userId)) {
-                throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
-            }
-            if (existing == null) {
-                try {
-                    threadIndex.claimThreadIndex(ThreadIndexRecord.create(
-                            fullThreadId, userId, module, ""));
-                } catch (RuntimeException e) {
-                    LOG.debug("runs: 线程索引认领失败（忽略，run 仍按 user_id 隔离）：{}", e.toString());
+        List<String> effectiveAttachments = regenerate ? List.of() : dedupeAttachments(attachments);
+        List<Map<String, Object>> attachmentsMeta = List.of();
+        dev.langchain4j.data.message.UserMessage treeHuman = null;
+        if (!effectiveAttachments.isEmpty()) {
+            List<io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileInfo> infos =
+                    RunInputs.loadAttachments(runtime, userId, effectiveAttachments);
+            attachmentsMeta = RunInputs.attachmentMeta(infos);
+            List<Map<String, Object>> imageParts = new ArrayList<>();
+            for (var info : infos) {
+                if (MessageSerializers.IMAGE_STORED_FORMATS.contains(info.format())) {
+                    Map<String, Object> meta = new LinkedHashMap<>();
+                    meta.put("content", info.content());
+                    meta.put("format", info.format());
+                    imageParts.add(meta);
                 }
             }
+            treeHuman = Attachments.humanMessage(message, imageParts);
+        }
+        if (idem != null) {
+            if (!idemClaim(idem)) {
+                RunRecord replay = idemReplayAfterRace(idem, userId, body);
+                if (replay != null) {
+                    return created(replay);
+                }
+                throw new HttpError(409, ErrorCode.IDEMPOTENCY_CONFLICT,
+                        "该 Idempotency-Key 的请求正在处理中");
+            }
+        }
+        String runId = io.github.paopaonb666.agentbase.core.run.RunIds.newRunId();
+        RunTreeTurns.Prepared prepared;
+        try {
+            prepared = RunTreeTurns.prepare(runtime, module, graphModule, fullThreadId,
+                    userThreadId, userId, runId, message, treeHuman, body.parentNodeId(),
+                    regenerate, attachmentsMeta);
+        } catch (RuntimeException e) {
+            releaseIdem(idem);
+            throw e;
         }
         RunRecord run;
         try {
-            NewRunRequest newRun = new NewRunRequest(null, userId, module, graphModule,
-                    fullThreadId, RunKind.INVOKE, mode, profile, body.parentNodeId());
+            NewRunRequest newRun = new NewRunRequest(runId, userId, module, graphModule,
+                    fullThreadId, RunKind.INVOKE, mode, profile, prepared.turnNodeId());
             io.github.paopaonb666.agentbase.core.run.RunInput input =
-                    new io.github.paopaonb666.agentbase.core.run.RunInput(newRun.runId(), message,
-                            attachments, body.parentNodeId(), regenerate);
+                    new io.github.paopaonb666.agentbase.core.run.RunInput(runId, message,
+                            effectiveAttachments, body.parentNodeId(), regenerate);
             run = service().createRun(newRun, input);
         } catch (RunConflictException e) {
+            RunTreeTurns.rollback(runtime, fullThreadId, prepared);
+            releaseIdem(idem);
             throw conflict(e);
         } catch (RunQuotaExceededException e) {
+            RunTreeTurns.rollback(runtime, fullThreadId, prepared);
+            releaseIdem(idem);
             throw new HttpError(429, ErrorCode.RATE_LIMITED, e.getMessage());
+        } catch (RuntimeException e) {
+            RunTreeTurns.rollback(runtime, fullThreadId, prepared);
+            releaseIdem(idem);
+            throw e;
         }
+        completeIdem(idem, run.runId());
         if (dispatcher != null) {
             dispatcher.submit(run.runId());
         }
+        return created(run);
+    }
+
+    /** 旧五参入口（测试/内部调用兼容）；HTTP 映射走上面的六参方法。 */
+    public ResponseEntity<Map<String, Object>> createRun(
+            CreateRunRequest body,
+            String userIdHeader, String sigHeader, String tsHeader, String nonceHeader) {
+        return createRun(body, null, userIdHeader, sigHeader, tsHeader, nonceHeader);
+    }
+
+    private static List<String> dedupeAttachments(List<String> attachments) {
+        if (attachments == null || attachments.isEmpty()) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<String> unique = new java.util.LinkedHashSet<>();
+        for (String id : attachments) {
+            if (id != null) {
+                unique.add(id);
+            }
+        }
+        return new ArrayList<>(unique);
+    }
+
+    private static ResponseEntity<Map<String, Object>> created(RunRecord run) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("run_id", run.runId());
         out.put("thread_id", run.threadId());
         out.put("status", run.status().wire());
         out.put("attempt", run.attempt());
         return ResponseEntity.status(202).body(out);
+    }
+
+    /**
+     * v3 §7.3：POST /v1/runs 的 Idempotency-Key 以 (user_id, key) 存 run_id
+     * 指针；同体重放返回同一 202（状态取当前真实值），异体/处理中 409。
+     */
+    private IdemContext idemLookup(String userId, String rawKey, CreateRunRequest body) {
+        if (rawKey == null || rawKey.strip().isEmpty() || !runtime.settings().idempotency.enabled) {
+            return null;
+        }
+        String keyValue = rawKey.strip();
+        if (!MiddlewareFilters.validIdempotencyKey(keyValue)) {
+            throw new HttpError(400, ErrorCode.BAD_REQUEST,
+                    "Idempotency-Key 非法：仅允许字母/数字/点/下划线/冒号/连字符，1-128 字符");
+        }
+        String key = RedisKeys.idempotency("POST /v1/runs:" + keyValue, userId);
+        String fingerprint = fingerprint(body);
+        String existing = idemGet(key);
+        if (existing != null && !existing.isEmpty()) {
+            IdemLookup replay = inspectExisting(key, fingerprint, existing);
+            if (replay.replayRun() != null) {
+                return new IdemContext(key, fingerprint, null, 0, replay.replayRun());
+            }
+            if (replay.conflict()) {
+                throw new HttpError(409, ErrorCode.IDEMPOTENCY_CONFLICT,
+                        "该 Idempotency-Key 的请求已完成或正在处理中，且请求内容不一致");
+            }
+            // 指针指向的 run 已不存在：释放陈旧占位，按新请求处理。
+            idemReleaseKey(key);
+        }
+        return new IdemContext(key, fingerprint, "pending:" + fingerprint,
+                runtime.settings().idempotency.ttlSeconds, null);
+    }
+
+    private record IdemLookup(RunRecord replayRun, boolean conflict) {
+    }
+
+    private IdemLookup inspectExisting(String key, String fingerprint, String existing) {
+        if (existing.startsWith("pending:")) {
+            return new IdemLookup(null, true);
+        }
+        String[] parts = existing.split(":", 3);
+        if (parts.length < 3 || !"done".equals(parts[0])) {
+            return new IdemLookup(null, true);
+        }
+        if (!fingerprint.equals(parts[1])) {
+            return new IdemLookup(null, true);
+        }
+        RunRecord run = store().findRun(parts[2]).orElse(null);
+        if (run == null) {
+            return new IdemLookup(null, false);
+        }
+        return new IdemLookup(run, false);
+    }
+
+    private RunRecord idemReplayAfterRace(IdemContext idem, String userId, CreateRunRequest body) {
+        String existing = idemGet(idem.key());
+        if (existing == null) {
+            return null;
+        }
+        IdemLookup replay = inspectExisting(idem.key(), idem.fingerprint(), existing);
+        return replay.replayRun();
+    }
+
+    private boolean idemClaim(IdemContext idem) {
+        RedisService redis = runtime.redis();
+        if (redis != null) {
+            try {
+                if (redis.setNx(idem.key(), idem.pendingValue(), idem.ttl())) {
+                    return true;
+                }
+                return false;
+            } catch (RuntimeException e) {
+                LOG.warn("runs: idempotency Redis 不可用，退化进程内占位：{}", e.toString());
+            }
+        }
+        long now = System.currentTimeMillis();
+        LocalIdem existing = localIdem.get(idem.key());
+        if (existing != null && existing.expiresAtMillis() > now) {
+            return false;
+        }
+        localIdem.put(idem.key(), new LocalIdem(idem.pendingValue(), now + idem.ttl() * 1000L));
+        return true;
+    }
+
+    private String idemGet(String key) {
+        RedisService redis = runtime.redis();
+        if (redis != null) {
+            try {
+                return redis.get(key);
+            } catch (RuntimeException e) {
+                LOG.warn("runs: idempotency Redis 读取失败，退化进程内占位：{}", e.toString());
+            }
+        }
+        LocalIdem entry = localIdem.get(key);
+        if (entry == null) {
+            return null;
+        }
+        if (entry.expiresAtMillis() <= System.currentTimeMillis()) {
+            localIdem.remove(key, entry);
+            return null;
+        }
+        return entry.value();
+    }
+
+    private void completeIdem(IdemContext idem, String runId) {
+        if (idem == null) {
+            return;
+        }
+        String value = "done:" + idem.fingerprint() + ":" + runId;
+        RedisService redis = runtime.redis();
+        if (redis != null) {
+            try {
+                redis.setEx(idem.key(), value, idem.ttl());
+                return;
+            } catch (RuntimeException e) {
+                LOG.warn("runs: idempotency Redis 写回失败：{}", e.toString());
+            }
+        }
+        localIdem.put(idem.key(), new LocalIdem(value, System.currentTimeMillis() + idem.ttl() * 1000L));
+    }
+
+    private void releaseIdem(IdemContext idem) {
+        if (idem == null) {
+            return;
+        }
+        idemReleaseKey(idem.key());
+    }
+
+    private void idemReleaseKey(String key) {
+        RedisService redis = runtime.redis();
+        if (redis != null) {
+            try {
+                redis.delete(key);
+            } catch (RuntimeException e) {
+                LOG.warn("runs: idempotency Redis 释放失败：{}", e.toString());
+            }
+        }
+        localIdem.remove(key);
+    }
+
+    private static String fingerprint(CreateRunRequest body) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(String.valueOf(body).getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16))
+                        .append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
+        }
     }
 
     @GetMapping(value = "/v1/runs", produces = "application/json")
@@ -354,7 +584,9 @@ public class RunsRoutes {
             throw new RunEventsExpiredException(run.eventsPrunedBeforeSeq());
         }
         Settings.RunSettings runSettings = runtime.settings().run;
-        if (!RunEventStream.acquireSubscriber(userId, runSettings.sseMaxPerUser)) {
+        RunEventStream.SubscriberLease lease =
+                RunEventStream.acquire(userId, runSettings.sseMaxPerUser, runtime.redis());
+        if (lease == null) {
             response.setHeader("Retry-After", "60");
             throw new HttpError(429, ErrorCode.RATE_LIMITED,
                     "SSE 订阅数超限（每用户上限 " + runSettings.sseMaxPerUser + "）");
@@ -362,9 +594,9 @@ public class RunsRoutes {
         try {
             RunEventStream stream = new RunEventStream(store(), runSettings);
             RunLiveBridge bridge = new RunLiveBridge(runSettings, runtime.redis(), store(), stream);
-            return bridge.open(run, afterSeq, new SseEmitter(0L), userId);
+            return bridge.open(run, afterSeq, new SseEmitter(0L), userId, lease);
         } catch (RuntimeException e) {
-            RunEventStream.releaseSubscriber(userId);
+            lease.release();
             throw e;
         }
     }

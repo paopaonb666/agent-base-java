@@ -85,7 +85,8 @@ public final class RunWorkerMain {
             }
             RunService service = new RunService(store, settings);
             final AgentRuntime runtimeRef = runtime;
-            RunFinalizer finalizer = new RunFinalizer(store, null,
+            RunFinalizer finalizer = new RunFinalizer(store,
+                    io.github.paopaonb666.agentbase.core.run.RunTreeTails.writer(runtimeRef, settings),
                     run -> io.github.paopaonb666.agentbase.extensions.taskqueue.TaskHandlers
                             .dispatchCapture(runtimeRef, run), null);
             workerRuntime = workerRuntimeFactory.create(settings, runtime, store, service, finalizer);
@@ -126,7 +127,8 @@ public final class RunWorkerMain {
         String instanceId = "run-worker-" + UUID.randomUUID();
         RunWorker worker = new RunWorker(settings, runtime, service, executor,
                 run -> store.findRunInput(run.runId())
-                        .map(io.github.paopaonb666.agentbase.core.run.RunInput::toGraphState)
+                        .map(input -> io.github.paopaonb666.agentbase.entrypoints.server.routes
+                                .RunInputs.build(runtime, run, input))
                         .orElseGet(GraphState::new), instanceId);
         RunQueuePublisher publisher = settings.run.workerRelayEnabled
                 ? new RunQueuePublisher(settings.run) : null;

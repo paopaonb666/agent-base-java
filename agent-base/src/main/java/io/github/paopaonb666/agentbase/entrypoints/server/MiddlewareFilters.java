@@ -64,6 +64,11 @@ public final class MiddlewareFilters {
         resp.getWriter().write(JSON.writeValueAsString(body));
     }
 
+    /** 幂等键合法字符（RunsRoutes 复用同一口径）。 */
+    public static boolean validIdempotencyKey(String rawKey) {
+        return rawKey != null && IDEMPOTENCY_KEY_RE.matcher(rawKey).matches();
+    }
+
     /** 把具体路径归一化为端点模板，避免按 thread_id 分桶导致基数爆炸。 */
     static String rateScope(String path) {
         String[] parts = path.split("/");
@@ -239,13 +244,19 @@ public final class MiddlewareFilters {
                 chain.doFilter(request, response);
                 return;
             }
+            // POST /v1/runs 的幂等键需要返回同一 run_id/异体 409 语义，由
+            // RunsRoutes 按 run_id 指针实现（v3 §7.3），过滤器不抢先占位。
+            if ("POST".equals(req.getMethod()) && "/v1/runs".equals(path)) {
+                chain.doFilter(request, response);
+                return;
+            }
             String rawKey = req.getHeader("Idempotency-Key");
             if (rawKey == null || rawKey.strip().isEmpty()) {
                 chain.doFilter(request, response);
                 return;
             }
             rawKey = rawKey.strip();
-            if (!IDEMPOTENCY_KEY_RE.matcher(rawKey).matches()) {
+            if (!validIdempotencyKey(rawKey)) {
                 writeJson(resp, 400, Map.of(
                         "detail", "Idempotency-Key 非法：仅允许字母/数字/点/下划线/冒号/连字符，1-128 字符",
                         "code", ErrorCode.BAD_REQUEST.wire()));

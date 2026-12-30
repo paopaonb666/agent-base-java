@@ -8,6 +8,7 @@ import java.util.Map;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.llm.LlmFactory;
 import io.github.paopaonb666.agentbase.entrypoints.server.Background;
+import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.entrypoints.server.ErrorCode;
 import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
 import io.github.paopaonb666.agentbase.core.config.Settings;
@@ -253,6 +254,7 @@ public class SystemRoutes {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("status", "ok");
         body.put("user_id", userId);
+        body.put("identity_mode", AuthBackends.identityMode(runtime.settings()));
         body.put("queues", queues);
         body.put("outbox", outbox);
         body.put("cache", Metrics.cache().snapshot());

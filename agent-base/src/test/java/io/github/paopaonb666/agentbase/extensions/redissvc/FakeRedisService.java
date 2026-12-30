@@ -23,6 +23,8 @@ public class FakeRedisService implements RedisService {
     private final String prefix;
     /** 全键（含前缀）→ 值。 */
     private final Map<String, String> data = new HashMap<>();
+    /** 全键（含前缀）→ ZSET member→score（SSE 订阅配额测试用）。 */
+    private final Map<String, Map<String, Double>> zsets = new LinkedHashMap<>();
     /** 全键 → 过期时刻（毫秒单调钟）；无记录 = 永不过期。 */
     private final Map<String, Long> expiry = new HashMap<>();
     /** 前缀化频道 → 订阅者队列（publish 扇出）。 */
@@ -253,6 +255,41 @@ public class FakeRedisService implements RedisService {
         expiry.put(tokensKey, System.nanoTime() / 1_000_000L + Math.max(ttlSeconds, 0) * 1000L);
         expiry.put(tsKey, System.nanoTime() / 1_000_000L + Math.max(ttlSeconds, 0) * 1000L);
         return allowed;
+    }
+
+    @Override
+    public synchronized boolean sseAcquire(String key, String token, long nowMillis,
+                                           long expiresAtMillis, int maxPerUser, long keyTtlSeconds) {
+        String full = k(key);
+        Map<String, Double> members = zsets.computeIfAbsent(full, ignored -> new LinkedHashMap<>());
+        members.entrySet().removeIf(e -> e.getValue() <= nowMillis);
+        if (members.size() >= maxPerUser) {
+            return false;
+        }
+        members.put(token, (double) expiresAtMillis);
+        expiry.put(full, System.nanoTime() / 1_000_000L + Math.max(1, keyTtlSeconds) * 1000L);
+        return true;
+    }
+
+    @Override
+    public synchronized void sseRefresh(String key, String token, long expiresAtMillis, long keyTtlSeconds) {
+        String full = k(key);
+        Map<String, Double> members = zsets.computeIfAbsent(full, ignored -> new LinkedHashMap<>());
+        members.put(token, (double) expiresAtMillis);
+        expiry.put(full, System.nanoTime() / 1_000_000L + Math.max(1, keyTtlSeconds) * 1000L);
+    }
+
+    @Override
+    public synchronized void sseRelease(String key, String token) {
+        String full = k(key);
+        Map<String, Double> members = zsets.get(full);
+        if (members != null) {
+            members.remove(token);
+            if (members.isEmpty()) {
+                zsets.remove(full);
+                expiry.remove(full);
+            }
+        }
     }
 
     @Override

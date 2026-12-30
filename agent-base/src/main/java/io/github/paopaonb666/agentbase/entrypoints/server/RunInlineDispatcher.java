@@ -47,7 +47,7 @@ public final class RunInlineDispatcher implements AutoCloseable {
         this.store = Objects.requireNonNull(store, "store");
         this.service = new RunService(store, settings);
         this.executor = new RunExecutor(store, service, settings, new RunFinalizer(store,
-                null,
+                io.github.paopaonb666.agentbase.core.run.RunTreeTails.writer(runtime, settings),
                 run -> io.github.paopaonb666.agentbase.extensions.taskqueue.TaskHandlers
                         .dispatchCapture(runtime, run),
                 null));
@@ -90,7 +90,7 @@ public final class RunInlineDispatcher implements AutoCloseable {
                     "graph not found: " + run.graphModule());
             return;
         }
-        GraphState input = inputFor(runId);
+        GraphState input = inputFor(run);
         RunLiveBridge bridge = new RunLiveBridge(settings.run, runtime.redis(), store, null);
         io.github.paopaonb666.agentbase.core.graph.EventSink liveTap = bridge.liveTap(runId);
         try {
@@ -123,9 +123,11 @@ public final class RunInlineDispatcher implements AutoCloseable {
                 done.threadId(), termination, runId));
     }
 
-    private GraphState inputFor(String runId) {
-        RunInput input = store.findRunInput(runId).orElse(null);
-        return input == null ? new GraphState() : input.toGraphState();
+    private GraphState inputFor(RunRecord run) {
+        RunInput input = store.findRunInput(run.runId()).orElse(null);
+        return input == null ? new GraphState()
+                : io.github.paopaonb666.agentbase.entrypoints.server.routes.RunInputs
+                        .build(runtime, run, input);
     }
 
     @Override

@@ -13,6 +13,7 @@ import io.github.paopaonb666.agentbase.core.run.RunRecord;
 import io.github.paopaonb666.agentbase.core.run.RunService;
 import io.github.paopaonb666.agentbase.core.run.RunStatus;
 import io.github.paopaonb666.agentbase.extensions.events.Events;
+import io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -352,4 +353,40 @@ class RunEventStreamTest {
         assertFalse(pump.isAlive());
         assertTrue(frames.isEmpty());
     }
+    @Test
+    void redisSubscriberLeaseEnforcesQuotaAcrossInstancesAndReleases() {
+        FakeRedisService redis = new FakeRedisService();
+        RunEventStream.SubscriberLease first = RunEventStream.acquire("redis-u", 2, redis);
+        assertNotNull(first);
+        RunEventStream.SubscriberLease second = RunEventStream.acquire("redis-u", 2, redis);
+        assertNotNull(second);
+        assertNull(RunEventStream.acquire("redis-u", 2, redis), "多实例共享 ZSET 配额上限");
+        assertNotNull(RunEventStream.acquire("other-u", 2, redis), "按用户隔离");
+        first.refresh();
+        first.release();
+        first.release();
+        RunEventStream.SubscriberLease third = RunEventStream.acquire("redis-u", 2, redis);
+        assertNotNull(third, "释放后可重新获取");
+        second.release();
+        third.release();
+        assertNotNull(RunEventStream.acquire("redis-u", 2, redis));
+        assertNotNull(RunEventStream.acquire("unlimited", 0, redis), "max<=0 不限制");
+    }
+
+    @Test
+    void redisSubscriberLeaseFallsBackToLocalWhenRedisUnavailable() {
+        FakeRedisService broken = new FakeRedisService() {
+            @Override
+            public boolean sseAcquire(String key, String token, long nowMillis,
+                                      long expiresAtMillis, int maxPerUser, long keyTtlSeconds) {
+                throw new IllegalStateException("redis down");
+            }
+        };
+        RunEventStream.SubscriberLease lease = RunEventStream.acquire("fallback-u", 1, broken);
+        assertNotNull(lease);
+        assertNull(RunEventStream.acquire("fallback-u", 1, broken), "退化进程内计数仍限流");
+        lease.release();
+        assertNotNull(RunEventStream.acquire("fallback-u", 1, broken));
+    }
+
 }

@@ -70,13 +70,26 @@ public final class RunLiveBridge {
 
     /** attached 流入口：redis-stream 桥接实时流；off/Redis 不可用走提交视图。 */
     public SseEmitter open(RunRecord run, long afterSeq, SseEmitter emitter, String userId) {
+        return open(run, afterSeq, emitter, userId, null);
+    }
+
+    /** 带订阅租约的 attached 流入口（v3 §7.2）：桥接失败降级提交视图时租约随流转移。 */
+    public SseEmitter open(RunRecord run, long afterSeq, SseEmitter emitter, String userId,
+                           RunEventStream.SubscriberLease lease) {
         if (!"redis-stream".equals(effectiveMode())) {
-            return eventStream.open(run, afterSeq, emitter, userId);
+            return lease != null
+                    ? eventStream.open(run, afterSeq, emitter, userId, lease)
+                    : eventStream.open(run, afterSeq, emitter, userId);
         }
         AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean leaseTransferred = new AtomicBoolean(false);
         Runnable release = () -> {
-            if (cancelled.compareAndSet(false, true) && userId != null) {
-                RunEventStream.releaseSubscriber(userId);
+            if (cancelled.compareAndSet(false, true)) {
+                if (lease != null) {
+                    lease.release();
+                } else if (userId != null) {
+                    RunEventStream.releaseSubscriber(userId);
+                }
             }
         };
         emitter.onCompletion(release);
@@ -91,7 +104,12 @@ public final class RunLiveBridge {
                     LOG.debug("run-live-bridge: 实时流桥结束（降级提交视图）run={}：{}",
                             run.runId(), e.toString());
                     try {
-                        eventStream.open(run, afterSeq, emitter, null);
+                        if (lease != null) {
+                            eventStream.open(run, afterSeq, emitter, userId, lease);
+                            leaseTransferred.set(true);
+                        } else {
+                            eventStream.open(run, afterSeq, emitter, null);
+                        }
                     } catch (RuntimeException ignored) {
                         try {
                             emitter.completeWithError(e);
@@ -101,7 +119,9 @@ public final class RunLiveBridge {
                     }
                 }
             } finally {
-                release.run();
+                if (!leaseTransferred.get()) {
+                    release.run();
+                }
             }
         }, "run-live-" + run.runId());
         thread.setDaemon(true);
