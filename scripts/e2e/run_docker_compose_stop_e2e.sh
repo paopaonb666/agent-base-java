@@ -164,6 +164,7 @@ LLM_API_KEY=test
 LLM_BASE_URL=http://host.docker.internal:19999/v1
 LLM_MODEL=tool
 MEMORY_ENABLED=false
+RUN_EXECUTION_MODE=queue
 RUN_QUEUE_NAME=agent-base.runs.docker
 RUN_LIVE_STREAM=off
 RUN_OUTBOX_RELAY_ENABLED=true
