@@ -2,7 +2,7 @@
 
 - 状态：已采纳（W1.5）
 - 日期：2026-12-29
-- 相关：Python `docs/adr/007-inprocess-scheduler.md`、`docs/java-differences.md` W1.5 行
+- 相关：Python `docs/adr/007-inprocess-scheduler.md`、`docs/reference-differences.md` W1.5 行
 
 ## 背景
 

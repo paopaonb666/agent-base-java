@@ -1207,7 +1207,7 @@ public class AgentsRoutes {
      * 抖动期间的事件不补发；主对话流仍是 invoke/resume 请求内闭环，镜像
      * 缺席不影响正确性。未启用 Redis 时 503（能力未开启，不是故障）。
      *
-     * <p>形状差异（登记 docs/java-differences.md）：SSE event 名固定
+     * <p>形状差异（登记 docs/reference-differences.md）：SSE event 名固定
      * {@code mirror}（payload 是契约事件的 JSON）——Java 侧镜像管道在
      * 出队点发布的是序列化文本，事件名反推需要反序列化往返，观察面（运维
      * 旁路）不消费 event 名，前端主对话流不经此端点。

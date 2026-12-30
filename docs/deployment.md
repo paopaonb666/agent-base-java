@@ -397,7 +397,7 @@ docker compose up --build
 - `GET /v1/system/config`：统一鉴权 + 字段级脱敏后的运行配置视图。
 - 日志：`LOG_JSON=true` 输出与 Python 版同字段的 JSON 行
   （`ts/level/logger/request_id/trace_id/thread_id/user_id/message`）；
-  人类可读行毫秒分隔符差异见 `docs/java-differences.md`。
+  人类可读行毫秒分隔符差异见 `docs/reference-differences.md`。
 
 ## 7. 安全要点
 

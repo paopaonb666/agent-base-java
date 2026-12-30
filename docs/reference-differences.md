@@ -1,9 +1,14 @@
-# Java ↔ Python 差异登记簿
+# 规范源 vs 对照实现的差异登记簿
+
+> 性质说明：本文件已由「Java ↔ Python 差异登记簿」变更为「规范源（`agent-base-java`）vs 对照实现（Python `agent-base`）的差异登记簿」。
+> 契约口径：新契约、新行为、新表只在本仓库先落；Python 仓已冻结为对照实现（仅修安全/阻断缺陷，见 [`docs/freeze-policy.md`](freeze-policy.md)）。
+> 分类调整：§二「Java 侧扩展」改称「规范面（原 Java 侧扩展）」；§三「待修」暂保留，清零目标在 W6。
 
 本仓库的 Java 实现（见 `README.md`）与 Python 实现（`paopaonb666/agent-base`
 的 `src/agent_base` + `packages/agent-base-memory`）的差异登记簿。前提：
-**对外行为（HTTP API + SSE 事件契约 + `.env` 配置契约 + 业务表结构）逐项
-一致**；这里登记的是内部实现口径差异、Java 侧扩展与已知待修项。
+**对外行为（HTTP API + SSE 事件契约 + `.env` 配置契约 + 业务表结构）以本仓库
+`contracts/` 为唯一权威**；这里登记的是规范源与对照实现之间的内部口径差异、
+规范面扩展与已知待修项。
 
 登记规则：
 
@@ -12,8 +17,8 @@
   `Py/` = Python 仓库 `paopaonb666/agent-base` 的 `src/agent_base/`）；
 - 只登记**仍然存活**的差异——已修掉的不登记（#142 降级线程列表时间语义
   已在 Wave 1 修复对齐；#151/#158 文案已随 #307 一致性锁定网锁死）；
-- 分类：**有意差异**（含理由，稳定不改）/ **Java 侧扩展**（超出 Python
-  契约的新增面）/ **待修**（登记待后续排期）。
+- 分类：**有意差异**（含理由，稳定不改）/ **规范面（原 Java 侧扩展）**（规范源
+  超出对照实现契约的新增面）/ **待修**（登记待后续排期；清零目标在 W6）。
 - 文中 `progress 登记 …` 是迁移前在 Python 仓库本地 `docs/plans/upgrade-progress.md`
   的历史登记；独立仓库不再携带该文件，保留原样供追溯。
 
@@ -45,7 +50,7 @@
 | #200/#235 MySQL 损坏快照处置 | MySQL 侧仅 ERROR 日志后原行保留——**每次 get 重新解析+ERROR 反复**（无隔离表）；sqlite 后端已按 ADR-016 移除，不再有 quarantine 对照。对齐需经迁移机制（SchemaMigrations）建隔离表+迁移存量，成本与收益不匹配；登记为有意差异（A-7/审查 P2-7） | `S/core/graph/MysqlCheckpointer.java:117-126`；progress 登记 2026-11-13 批3 行 |
 | #117 CORS 方法集 | allowedMethods 为**显式清单** `GET/POST/PATCH/DELETE/HEAD/OPTIONS`（#117 收窄自 Python 的 `*`；2026-11-14 前端适配审计补 PATCH——memory PATCH 端点本就在路由面上，浏览器端跨域预检被拒=前端「记忆保留/停用」等功能全死）。剩余分歧：Python `*` 还会放行 PUT 等无对应端点的方法（仅预检宽松度差异，无行为面）；exposedHeaders `X-Request-ID`/`Retry-After` 为 Java 单边（#227） | `S/entrypoints/server/ServerConfiguration.java`（corsConfigurer）、`S/entrypoints/server/ServerConfigurationCorsTest.java`；progress 登记 2026-11-14 前端适配批 行 |
 
-## 二、Java 侧扩展
+## 二、规范面（原 Java 侧扩展）
 
 | 扩展 | 说明 | 锚点 |
 | --- | --- | --- |
@@ -104,7 +109,7 @@
 
 | W4.1 收口与验收（0.5.0） | 版本统一 0.5.0（POM/Version/Dockerfile/README/deployment）；`ErrorCode` 新增 `idempotency_conflict`（幂等 409 不再复用 `thread_busy`，Java 侧扩展）；e2e 验收：`e2e_tree_check.py` memory 后端 16 项 PASS、MySQL 5.7.44 后端 16+6 项 PASS（含重启持久化）；中间件冒烟：限流 429 + `Retry-After`、幂等 409、`/v1/ops/status`、`/metrics`；MySQL 5.7.44 上 Java DDL 自举成功且 `outbox_events`/`task_idempotency` 与 alembic 0012 逐列对齐。**环境限制**：Python alembic 双链要求 MySQL ≥ 8.0.19（本机 5.7 的 JSON 默认值语法不兼容），「Python alembic 先建表 → Java 复用」未在本机执行；Docker daemon 未运行，RabbitMQ 任务队列/日志外送未做真实 broker 集成；`java-dependency-check` 未配置 `NVD_API_KEY` 时跳过 | `pom.xml`、`agent-base/pom.xml`、`agent-base-memory/pom.xml`、`S/Version.java`、`S/entrypoints/server/{ErrorCode,MiddlewareFilters}.java`、`Dockerfile`、`README.md`、`CHANGELOG.md`、`docs/deployment.md`、`scripts/e2e_tree_check.py` |
 
-## 三、待修（登记待后续）
+## 三、待修（登记待后续；清零目标在 W6）
 
 > **2026-11-14 清零**：L79+#76（attempt/fallback 账本列，见 §二扩展行）与
 > L84（catch(Error) 入 internal_error 终止枚举）均已收口——本节无待修项。

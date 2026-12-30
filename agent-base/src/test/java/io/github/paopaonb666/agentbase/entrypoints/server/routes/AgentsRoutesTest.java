@@ -168,7 +168,7 @@ class AgentsRoutesTest {
 
     @Test
     void invokeRequestBindsSnakeCaseThreadId() throws Exception {
-        // 前端/Python wire 发 snake_case thread_id（java-differences.md 的兼容
+        // 前端/Python wire 发 snake_case thread_id（reference-differences.md 的兼容
         // 声明）：Jackson 绑定必须接受 snake_case 别名，否则该键被静默丢弃、
         // 服务端每轮都生成新线程 id，多轮对话完全失效。
         // mapper 走 Spring Boot 默认装配路径（Jackson2ObjectMapperBuilder，

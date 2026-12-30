@@ -43,4 +43,4 @@
 - 未做真实 RabbitMQ 容器集成测试（本机 Docker daemon 未运行）；单测用
   Mockito 替身覆盖协议适配层，真连语义由 compose/手工验收覆盖。
 - DLQ 重放 API、优先级队列、画像合并进 consolidate LLM 等延后项与 Python
-  侧一致，登记在 `docs/java-differences.md`。
+  侧一致，登记在 `docs/reference-differences.md`。

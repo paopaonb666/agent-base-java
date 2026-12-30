@@ -22,7 +22,7 @@ import io.github.paopaonb666.agentbase.core.storage.MessageNodeRecord;
  * 消息树的纯函数层（ADR-013 Java 对等移植，对应 Python {@code storage/tree.py}
  * 的无副作用段落）：消息 ↔ 树节点转换、children 索引、祖先路径装配。
  *
- * <p><b>Java 侧身份差异（登记 docs/java-differences.md）</b>：langchain4j
+ * <p><b>Java 侧身份差异（登记 docs/reference-differences.md）</b>：langchain4j
  * 1.4.0 的 {@code ChatMessage} 没有 id（builder 也不接受）——Python 侧的
  * msg_id 精确判重在本侧退化为 <b>role+content 对齐游标</b>（回写钩子从
  * 锚点起逐条与树路径比对，第一条不匹配处即待追加尾部）。"重新生成出完全

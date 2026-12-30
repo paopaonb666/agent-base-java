@@ -48,9 +48,10 @@ docker compose config --quiet        # 容器/compose 改动时（先 cp .env.ex
   必须附 ADR（`docs/adr/`）并在 `CHANGELOG.md` 标注。
 - `AGENT_MODULES` 是唯一开关；不要引入目录扫描或 entry-point 自动发现。
 - 失败必须显式：新增配置项要有校验与可行动的报错，不做静默降级。
-- 对外行为（HTTP API + SSE 事件契约 + `.env` 配置契约 + 业务表 DDL）以
-  Python 仓库 `paopaonb666/agent-base` 为契约源；无法对齐的内部实现差异
-  登记到 `docs/java-differences.md`。
+- 对外行为（HTTP API + SSE 事件契约 + `.env` 配置契约 + 业务表 DDL）以本仓库
+  `contracts/` 为唯一权威契约（规范源；Python 仓已冻结为对照实现，见
+  `docs/freeze-policy.md`）；契约变更必须与实现、测试同一 PR 更新 `contracts/`
+  并通过 CI `contracts` job；差异登记到 `docs/reference-differences.md`。
 
 ## 安全地板
 

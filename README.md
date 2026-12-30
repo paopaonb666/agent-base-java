@@ -1,5 +1,7 @@
 # agent-base-java
 
+> **规范源声明**：本仓库是 `agent-base` 的**规范源（canonical implementation）**。Python 仓 `paopaonb666/agent-base` 已冻结为**对照实现**——仅接受安全修复与阻断性缺陷修复，新契约、新行为、新表只在本仓库先落。冻结口径见 [`docs/freeze-policy.md`](docs/freeze-policy.md)，0.6.0 主干一期计划见 [`docs/plans/2026-12-29-mainline-phase1/README.md`](docs/plans/2026-12-29-mainline-phase1/README.md)。
+
 `agent-base` 的 Java 21 / Spring Boot 3 实现，对应 Python 仓库
 [`paopaonb666/agent-base`](https://github.com/paopaonb666/agent-base)
 （`src/agent_base` + `packages/agent-base-memory`）。目标：**对外行为一模
@@ -8,7 +10,7 @@
 
 本仓库由 `agent-base` 的 `feat/java-rewrite` 分支拆分而来（保留 240 个
 Java 提交历史），后续独立演进；与 Python 实现的差异登记在
-[`docs/java-differences.md`](docs/java-differences.md)。
+[`docs/reference-differences.md`](docs/reference-differences.md)。
 
 ## 模块结构
 
@@ -181,8 +183,8 @@ tool_calls；不绑工具的调用（纯对话、记忆形成管线）不受影�
 ## 与 Python 版的已知差异
 
 以下为核心差异摘要（均为**内部实现口径**，不影响 HTTP 行为与配置契约）。
-完整登记簿——**有意差异 / Java 侧扩展 / 待修** 三分类、逐条 file 锚点与
-存活状态——见 [`docs/java-differences.md`](docs/java-differences.md)：
+完整登记簿——**有意差异 / 规范面（原 Java 侧扩展）/ 待修** 三分类、逐条 file 锚点与
+存活状态——见 [`docs/reference-differences.md`](docs/reference-differences.md)：
 
 | 差异 | 说明 |
 | --- | --- |
@@ -223,7 +225,7 @@ python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8000
 
 ## 文档
 
-- [`docs/java-differences.md`](docs/java-differences.md)：Java ↔ Python 差异登记簿
+- [`docs/reference-differences.md`](docs/reference-differences.md)：规范源 vs 对照实现差异登记簿
 - [`docs/adr/004-java-mini-graph-engine.md`](docs/adr/004-java-mini-graph-engine.md)：Java 侧迷你图运行时决策
 - [`docs/adr/007-inprocess-scheduler.md`](docs/adr/007-inprocess-scheduler.md)：进程内事件触发器与保留期清理（W1.5）
 - [`docs/adr/017-rabbitmq-task-queue.md`](docs/adr/017-rabbitmq-task-queue.md)：RabbitMQ 任务队列与事件总线（Wave 3）

@@ -3,6 +3,29 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- W0 契约门禁先行（0.6.0 主干一期）：新增 `contracts/` 三件套——`openapi.yaml`（44 个既有端点：path/method/参数名/响应码/`x-produces` 流式标注）、`events.schema.json`（8 个封闭 SSE 事件类型的严格 JSON Schema draft 2020-12）、`env.contract.json`（`.env.example` 194 个有效键分节清单）——以及 `contracts/README.md`、`contracts/events.md`。
+- 新增 `EnvKeyCatalog` 键清单骨架（`core/config/EnvKeyCatalog.java`，仅键清单与分节，不改 `Settings` 解析；W5 再改为单源驱动）与 `scripts/contracts/gen_env_catalog.py`（生成/`--check` 校验）。
+- 新增契约测试：`ContractsOpenApiCoverageTest`（Spring `RequestMappingHandlerMapping` 反射双向覆盖基座路由）、memory 模块 `MemoryContractsOpenApiCoverageTest`（全量 6 控制器含 `/v1/memory*` 13 端点）、`EventsSchemaTest`（8 类型全枚举 + 负向断言）、`EnvContractTest`（`.env.example` ↔ 契约 ↔ catalog 三向相等）。
+- 新增 `scripts/contracts/contract_mutation_check.py`（5 连变异：drop-openapi-path / add-unregistered-endpoint / event-type-flip / event-required-drop / env-add-key，每项必须预期红），并接入 CI 新 `contracts` job。
+- CI `java` job 增加 MySQL 8.0 / Redis 7 / RabbitMQ 3-management 服务容器与中间件连接 env（供 W1+ 的 `*IT` 使用；W0 现有测试仍不连外部依赖）。
+- 根 `pom.xml` 补齐 Maven Central 元数据：`url`、`licenses`（Apache-2.0）、`developers`、`scm`（不发布、不新增发布 workflow）。
+- 新增 `docs/freeze-policy.md`（规范源与 Python 冻结口径）、`docs/plans/2026-12-29-mainline-phase1/`（v3 方案存档、基线实测 `baseline.md`、计划索引、`spikes/release-central.md` 发布前置 spike）、`docs/releasing.md`（v0 骨架）。
+
+### Changed
+
+- 差异登记簿改名：`git mv` 迁移为 `docs/reference-differences.md`（保留历史）；全仓引用同步更新；文件头补三行性质说明，§二改称「规范面（原 Java 侧扩展）」，§三「待修」保留（清零目标 W6）。
+- `README.md` 顶部增加规范源声明（本仓库为 canonical implementation；Python 仓冻结为对照实现）；`CONTRIBUTING.md` 契约源口径更新为本仓库 `contracts/`（同 PR 更新并过 `contracts` job）。
+- 仅测试范围新增依赖：`com.networknt:json-schema-validator:1.5.6`、`org.yaml:snakeyaml`（版本随 Spring Boot BOM）；无生产运行期新依赖、无表/迁移/路由/事件类型改动、`Settings` 解析逻辑未改。
+
+### Docs
+
+- 0.6.0 主干一期 W0 基线实测：`mvn -B verify` 1336 tests（1090 + 246）、0 skipped、JaCoCo 行覆盖 0.8354 / 0.8222；44 端点 / 194 env 键 / 8 SSE 事件 / 迁移 0011–0012（详见 `docs/plans/2026-12-29-mainline-phase1/baseline.md`）。
+- `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
+
 ## [0.5.0] - 2026-12-29
 
 独立仓库基线：由 `agent-base` 的 `feat/java-rewrite` 分支拆分而来（保留 240 个
@@ -10,7 +33,7 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
 （记忆子系统，对应 Python 独立包），特性面与 Python 0.5.0 对齐，HTTP wire
 契约逐字节兼容（业务表 DDL 一致，可与 Python 版共用同一 MySQL 库；对话状态
 快照表两侧各自管理）。权威清单：`README.md`（模块/配置/边界）与
-`docs/java-differences.md`（有意差异、Java 扩展、逐条锚点）。
+`docs/reference-differences.md`（有意差异、Java 扩展、逐条锚点）。
 
 ### Added（Java 侧扩展，择要）
 
@@ -196,7 +219,7 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
     失败上限 5 次后 ack 丢弃并告警；持续模式断线/首连失败退避重连。
   - 新增 `com.rabbitmq:amqp-client` 依赖（版本随 Spring Boot BOM）；compose
     增加 `rabbitmq:4-management` 的 `logqueue` 服务（app 只等 `service_started`）；
-    `.env.example` 与 `docs/deployment.md` §4c 补齐；`docs/java-differences.md`
+    `.env.example` 与 `docs/deployment.md` §4c 补齐；`docs/reference-differences.md`
     登记 W2.5/W2.6。
   - 质量基线：全量测试 1224 全绿（992 基座 + 232 记忆包）；JaCoCo 双 bundle
     行覆盖门通过（0.8352 / 0.8207）。
@@ -210,7 +233,7 @@ Java 提交历史）。双 Maven 模块 `agent-base`（基座）与 `agent-base-
 - **版本统一 0.5.0**：父 POM、`agent-base`、`agent-base-memory`、`Version.VERSION`、
   `Dockerfile`、`README.md`、`docs/deployment.md` 全部从 0.3.0 升到 0.5.0，
   与 Python `pyproject.toml` 0.5.0 对齐；`CHANGELOG.md` 归档为 `[0.5.0] - 2026-12-29`。
-- **文档收口**：`docs/java-differences.md` 登记 W3.1（中间件 WP0–WP4 + D1/D4
+- **文档收口**：`docs/reference-differences.md` 登记 W3.1（中间件 WP0–WP4 + D1/D4
   差异与已知限制）与 W4.1（验收结果）；`docs/deployment.md` 补齐 §4b–§4h；
   `docs/adr/017-rabbitmq-task-queue.md` 记录 RabbitMQ 客户端选型与 D1=A 决策；
   `README.md` 增加「中间件与运维（Wave 3）」与独立 worker 运行示例。

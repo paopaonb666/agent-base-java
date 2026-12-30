@@ -19,6 +19,30 @@
   <packaging>pom</packaging>
   <name>agent-base-java</name>
   <description>agent-base 的 Java 重构：LangGraph 语义迷你运行时 + 模块注册表 + 配置契约 + 服务入口</description>
+  <url>https://github.com/paopaonb666/agent-base-java</url>
+
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
+  <developers>
+    <developer>
+      <id>paopaonb666</id>
+      <name>paopaonb666</name>
+      <url>https://github.com/paopaonb666</url>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:https://github.com/paopaonb666/agent-base-java.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/paopaonb666/agent-base-java.git</developerConnection>
+    <url>https://github.com/paopaonb666/agent-base-java</url>
+    <tag>HEAD</tag>
+  </scm>
 
   <modules>
     <module>agent-base</module>
