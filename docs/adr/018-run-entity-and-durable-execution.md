@@ -101,4 +101,6 @@
   `MysqlRunExecutorIntegrationTest`（4）、`MysqlRunQueueIntegrationTest`（4）、
   `MysqlRunProtocolIntegrationTest`（3）、`MysqlSchemaIntegrationTest`（4），
   以及 `scripts/e2e/run_e2e.sh` 的 6 段 e2e：两档 live、T3 独立 Python Oracle、
-  真 SIGTERM drain（慢 LLM / T20 长工具）与 T1/T15 真进程接管 fencing。
+  真 SIGTERM drain（慢 LLM / T20 长工具）与 T1/T15 真进程接管 fencing；
+  `run_docker_compose_stop_e2e.sh` 在 CI `docker` job 验证真 compose
+  `docker stop`（无 `-t`，45s grace）长工具 drain。

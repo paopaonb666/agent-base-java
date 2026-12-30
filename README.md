@@ -190,6 +190,9 @@ E2E_SKIP_QUEUE=1 bash scripts/e2e/run_e2e.sh   # 仅消息树 e2e
   SIGTERM → 工具协作中止（starts=2/ends=1）→ worker2 从 cursor.next 续跑成功。
 - `scripts/e2e/run_fencing_e2e.py`：T1 真 `kill -9` 接管 + T15 真 `SIGSTOP`
   僵尸（工具前冻结）→ 接管 → `SIGCONT` 零迟到写入 + 外部工具计数仅 B 一次。
+- `scripts/e2e/run_docker_compose_stop_e2e.sh`：T20 真 compose `docker stop`
+  （无 `-t`，按 `stop_grace_period: 45s`）长工具 drain + 重启 worker 续跑
+  （CI `docker` job 执行）。
 - `scripts/e2e/run_e2e.sh`：串联以上全部 6 段（消息树 + 两档 live + T3 Oracle +
   慢 LLM drain + 长工具 drain + 真进程接管 fencing）。
 - `scripts/e2e/e2e_mock_server.py`：确定性 SSE mock 服务（前端联调用）。

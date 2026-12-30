@@ -296,3 +296,5 @@ jobs:
           LABEL=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' agent-base-java:ci)
           test "$LABEL" = "${{ steps.rev.outputs.revision }}"
           echo "image version label: $LABEL"
+      - name: T20 compose docker stop long-tool drain
+        run: bash scripts/e2e/run_docker_compose_stop_e2e.sh

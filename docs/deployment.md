@@ -454,4 +454,6 @@ python scripts/e2e/tree_check.py --base-url http://127.0.0.1:8000
   起新 → 回滚反向），Central 制品不可撤回。
 - **e2e**：`scripts/e2e/run_e2e.sh` 覆盖消息树、queue 模式 live/off 两档、
   T3 独立 Python Oracle、真 SIGTERM drain（慢 LLM / T20 长工具）与 T1/T15
-  真进程接管 fencing（CI `e2e` job 带 MySQL/Redis/RabbitMQ 服务容器）。
+  真进程接管 fencing（CI `e2e` job 带 MySQL/Redis/RabbitMQ 服务容器）；
+  `scripts/e2e/run_docker_compose_stop_e2e.sh` 在 CI `docker` job 验证真
+  compose `docker stop`（无 `-t`，按 `stop_grace_period: 45s`）长工具 drain。
