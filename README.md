@@ -4,7 +4,7 @@
 
 > **规范源声明**：本仓库是 `agent-base` 的**规范源（canonical implementation）**。Python 仓 `paopaonb666/agent-base` 已冻结为**对照实现**——仅接受安全修复与阻断性缺陷修复，新契约、新行为、新表只在本仓库先落。冻结口径见 [`docs/freeze-policy.md`](docs/freeze-policy.md)；0.6.0 主干一期（W0–W6）计划与记录见 [`docs/plans/2026-12-29-mainline-phase1/`](docs/plans/2026-12-29-mainline-phase1/README.md)。
 
-`agent-base` 的 Java 21 / Spring Boot 3 实现：LangGraph 语义迷你图运行时 +
+`agent-base` 的 Java 21 / Spring Boot 4 实现：LangGraph 语义迷你图运行时 +
 模块注册表 + 配置契约 + FastAPI 等价服务入口 + 持久化 Run 引擎 + 记忆子系统。
 0.6.0 起对外提供与 Python 0.5.0 兼容的 HTTP/SSE/业务表契约，同时新增 **Run
 实体、持久化执行、队列 worker、原子计量与严格契约门禁**（ADR-018/019）。
@@ -142,7 +142,10 @@ java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.logconsumer.LogCo
   `openapi-core-schema-unstrict`。
 - 发布与依赖门：`docs/releasing.md`（staging 消费者 Gate、tag workflow、
   OSV 门、部署顺序与回滚）；OSV 扫描两模块 compile/runtime 依赖，HIGH/CRITICAL
-  阻断；CycloneDX 2.9.1 生成 `target/bom.json`。
+  阻断；CycloneDX 2.9.1 生成 `target/bom.json`。当前依赖基线为 Spring Boot
+  4.2.1 / Spring Framework 7.1.1 / Tomcat 11.0.30 / Netty 4.2.22 / Lettuce
+  7.8.0 / amqp-client 5.37.1 / Jackson 3.1.9 + 2.21.9 / OpenNLP 2.5.14 /
+  protobuf-java 3.25.9（OSV 零 HIGH/CRITICAL）。
 
 ## 与 Python 版的已知差异
 

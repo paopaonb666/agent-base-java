@@ -366,7 +366,7 @@ mvn -B verify
 
 | 项 | W5 后 | W6 后 | 变化 |
 |---|---|---|---|
-| `mvn -B verify` 耗时 | 112 s | 173 s（02:53 min，含 PIT 51 s） | +61 s |
+| `mvn -B verify` 耗时 | 112 s | 169 s（02:49 min，含 PIT 48 s） | +57 s |
 | `agent-base` tests | 1252 | 1292 | +40（W6 新增/扩展用例，含 Redis stream IT +1） |
 | `agent-base-memory` tests | 247 | 247 | 0 |
 | 合计 tests / skipped | 1499 / 0 | **1539 / 0** | +40 |
@@ -376,12 +376,12 @@ mvn -B verify
 | JaCoCo LINE `agent-base-memory` | 3406/4140 = 0.8227 | 3403/4140 = **0.8220** | 门 0.80 通过（3 行波动） |
 | `core.run` LINE / BRANCH | 2318/2743 = 0.8451 / 809/1169 = 0.6920 | 2465/2743 = **0.8987** / 928/1169 = **0.7938** | W6 新分支测试覆盖 |
 | 新类 includes 聚合 LINE / BRANCH | — | **3143/3483 = 0.9024 / 1191/1509 = 0.7893** | 门 LINE 0.85 / BRANCH 0.75 通过 |
-| PIT `core.run` 变异分 | — | **1240 变异 / 765 杀 = 62%**（test strength 81%，Line Coverage 68%，51 s） | 阈值 ≥60 通过 |
+| PIT `core.run` 变异分 | — | **1240 变异 / 762 杀 = 61%**（test strength 81%，Line Coverage 68%，48 s） | 阈值 ≥60 通过 |
 | HTTP 端点 | 54 | **54**（W6 不新增端点） | — |
 | `.env.example` 有效键 | 225 | **225**（W6 不改键集合） | `gen_env_catalog.py --check` OK |
 | SSE 事件类型 | 9 | **9**（W6 不改事件） | — |
 | `CoreStoreDdl` 迁移 | 0011–0015 | **0011–0015**（W6 不改迁移） | 真 MySQL 迁移测试保持通过 |
-| 版本 / SBOM | 0.5.0 基线 | **0.6.0**；`agent-base/target/bom.json` 71 组件、`agent-base-memory/target/bom.json` 72 组件（全部 `scope=required`） | CycloneDX 2.9.1 |
+| 版本 / SBOM | 0.5.0 基线 | **0.6.0**；`agent-base/target/bom.json` 83 组件、`agent-base-memory/target/bom.json` 84 组件（全部 `scope=required`） | CycloneDX 2.9.1；Spring Boot 4.2.1 依赖树 |
 
 W6 新增/扩展测试实测（surefire + failsafe）：
 
@@ -392,9 +392,10 @@ W6 新增/扩展测试实测（surefire + failsafe）：
 
 W6 发布/脚本本地验证实测：
 
-- `staging_gate.sh`：本地以预填充 Maven 缓存仓库（`STAGE_REPO_DIR`）重跑通过，消费仓库为全新空目录；校验 6 个 jar（主/sources/javadoc × 两模块）、两模块 flattened POM 无 `${...}` 残留、父 POM 无 `${project.version}`/`${revision}` 残留、空目录消费者 `dependency:resolve` 成功、`java -cp agent-base-0.6.0.jar ...Version` 输出 `0.6.0`。CI `release-dry-run` 使用全新临时 stage 仓库（不预填充）。
-- `osv_gate.py`：本地无 osv-scanner，使用伪造 osv-scanner 输出验证判定逻辑——HIGH/CRITICAL 退出 1（含 CVSS3 9.8 → CRITICAL、database_specific HIGH），仅 LOW 退出 0；真实扫描由 CI `sbom-osv` job 执行。
-- e2e：`run_protocol_e2e.py --tier inline` 本地 memory 后端 + `mock_llm_stdlib.py` 冒烟通过（`frames=5 types=['run','step','delta','step','done']`，usage/跨用户 404 均通过）；`scripts/e2e/run_e2e.sh` 语法检查通过；Spring exec jar 本地冒烟 `/health` 200（含停机门 Bean）；定向停机门/Redis 用例 21 通过。queue live/off 与真 SIGTERM drain 需真 RabbitMQ，本地无 broker，由 CI `e2e` job（MySQL 8 + Redis 7 + RabbitMQ 3 服务容器）实跑；已修复 `LettuceRedisService.xadd` 参数顺序与 `MySqlPools` 关池/worker drain 竞态。
+- 依赖升级（清除 OSV 基线 HIGH/CRITICAL）：Spring Boot 3.3.13 → **4.2.1**（Spring Framework 7.1.1、Tomcat 11.0.30、Netty 4.2.22.Final、Lettuce 7.8.0.RELEASE、amqp-client 5.37.1、Jackson 3.1.9；Jackson 2 为 2.21.9）；显式管理 `opennlp-tools` 2.5.14、`protobuf-java` 3.25.9；`junit-bom` 前置保持 JUnit 5.10.5（与 PIT 1.17.4/1.2.1 兼容）。两模块 SBOM 83/84 组件，经 OSV querybatch 对全部组件预查 **0 漏洞**（原 53 条 HIGH/CRITICAL 阻断清零）；真实 osv-scanner 由 CI `sbom-osv` job 执行。
+- `staging_gate.sh`：本轮依赖升级后本地验证 `mvn -B -Prelease -DskipTests -Dgpg.skip=true package` 通过（两模块主/sources/javadoc 制品、flatten 展开、Boot 4.2.1 repackage）；完整 staging 消费者 Gate（空目录消费者 `dependency:resolve` + `java -cp Version`）由 CI `release-dry-run` 使用全新临时 stage 仓库实跑。
+- `osv_gate.py`：本地无 osv-scanner，使用伪造 osv-scanner 输出验证判定逻辑——HIGH/CRITICAL 退出 1（含 CVSS3 9.8 → CRITICAL、database_specific HIGH），仅 LOW 退出 0；升级后两模块 SBOM 经 OSV API 预查 0 漏洞，真实扫描由 CI `sbom-osv` job 执行。
+- e2e：Spring Boot 4.2.1 exec jar 本地冒烟 `/health` 200；`run_protocol_e2e.py --tier inline`（memory 后端 + `mock_llm_stdlib.py`）通过（`frames=5 types=['run','step','delta','step','done']`，usage/跨用户 404 均通过）；`tree_check.py` 消息树 16 项本地通过；`scripts/e2e/run_e2e.sh` 语法检查通过；定向停机门/Redis 用例 21 通过。queue live/off 与真 SIGTERM drain 需真 RabbitMQ，本地无 broker，由 CI `e2e` job（MySQL 8 + Redis 7 + RabbitMQ 3 服务容器）实跑；已修复 `LettuceRedisService.xadd` 参数顺序与 `MySqlPools` 关池/worker drain 竞态。
 - Docker 镜像未本地构建（Docker daemon 不可用）；CI `docker` job 以 `--build-arg REVISION=0.6.0` 构建并校验 `org.opencontainers.image.version` label。
 
 W6 新增命令：

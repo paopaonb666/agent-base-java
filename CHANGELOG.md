@@ -70,6 +70,7 @@
 - W5：`AgentRuntime.close()` 关停顺序改为先 drain `UsageRecorder`（≤5s）再关其余组件、最后关闭 MySQL 共享池；`/health` 增 `usage` 组件、`/metrics` 增 usage recorder 指标；`Settings` 解析 `TOOL_*` 韧性/路由/few-shot 与 `LANGSMITH_*` 键（此前被静默忽略）；`.env.example` 的 `LANGSMITH_TRACING` 默认 `true` → `false`（与 Java 默认关闭追踪一致）。
 - W6：`RunWorker`/`RunInlineDispatcher` 执行 run 时向 `RunLiveBridge` 发 live 帧并在结束补 error/done；`RunWorkerMain` 支持注入 runtime factory 测试；`scripts/e2e/*` 旧脚本路径迁移（文档与脚本引用同步）；Dockerfile 通配 COPY exec jar 并带版本 label；CI `java` job 增 MySQL IT 强制与超时 30 分钟。
 - W6 修复：`LettuceRedisService.xadd` 参数顺序修正为 `sync.xadd(key, args, fields)`（原调用误落变参重载导致 Netty `EncoderException`、live tap 静默失败只剩 `done` 兜底）；`MySqlPools` 新增 `ShutdownGate`/`expectGracefulShutdown()`，JVM `mysql-pools-close` hook 等待 worker/Spring 优雅停机门关闭（上限 40s）后再关池，`RunWorkerMain` 与 `ServerConfiguration` 登记并释放门，避免 SIGTERM drain 让出时池已关闭导致 `IllegalStateException`。
+- W6 依赖升级（清除 OSV 基线 HIGH/CRITICAL 阻断）：`spring-boot.version` 3.3.13 → **4.2.1**（Spring Framework 7.1.1、Tomcat 11.0.30、Netty 4.2.22.Final、Lettuce 7.8.0.RELEASE、amqp-client 5.37.1、Jackson 3.1.9；Jackson 2 由 langchain4j BOM 管理为 2.21.9）；显式管理 `opennlp-tools` 2.5.14（原传递 2.5.4）与 `protobuf-java` 3.25.9（原传递 3.25.1）；`junit-bom` 前置保持 JUnit 5.10.5（与 PIT 1.17.4/1.2.1 兼容）。适配 Spring 7/Lettuce 7：`RedisServices` 改用 `RedisURI.setAuthentication(char[])` 与 `RedisURI.setTimeout(Duration)`；`GlobalExceptionHandlerTest` 对齐 `HttpMessageNotReadableException(String,HttpInputMessage)`、`NoResourceFoundException(HttpMethod,String,String)` 与 `HttpStatus.CONTENT_TOO_LARGE`。两模块 SBOM 83/84 组件，OSV 预查 0 漏洞（原 53 条 HIGH/CRITICAL 阻断清零）。
 
 ### Docs
 
@@ -79,7 +80,7 @@
 - W3 后实测：`mvn -B verify` 1447 tests（1200 + 247）、0 skipped、JaCoCo 行覆盖 0.8338 / 0.8227（`core.run` 0.8477 / 0.6934）；215 env 键；真 MySQL 8 集成测试 23 用例通过（详见 `baseline.md` 的「W3 后」节）。
 - W4 后实测：`mvn -B verify` 1480 tests（1233 + 247）、0 skipped、JaCoCo 行覆盖 0.8319 / 0.8227（BRANCH 0.7203；`core.run` 0.8471 / 0.6975）；220 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W4 后」节）。
 - W5 后实测：`mvn -B verify` 1499 tests（1252 + 247）、0 skipped、JaCoCo 行覆盖 0.8349 / 0.8227（BRANCH 0.7239；`core.run` 0.8451 / 0.6920）；225 env 键 / 9 SSE 事件 / 迁移 0011–0015；真 MySQL 8 集成测试 26 用例通过（详见 `baseline.md` 的「W5 后」节）。
-- W6 后实测：`mvn -B verify` 1539 tests（1292 + 247）、0 skipped、JaCoCo 行覆盖 0.8507 / 0.8220（BRANCH 0.7389；新类 includes 聚合 0.9024 / 0.7893；`core.run` 0.8987 / 0.7938）；PIT `core.run` 1240 变异杀 765（62%，test strength 81%，51s）；真 MySQL 8 集成测试 26 用例 + `VersionInfoIT` 1 通过；225 env 键 / 9 SSE 事件 / 迁移 0011–0015 / 版本 0.6.0；SBOM 两模块 71/72 组件（compile/runtime）；staging Gate 本地 PASS（详见 `baseline.md` 的「W6 后」节）。
+- W6 后实测：`mvn -B verify` 1539 tests（1292 + 247）、0 skipped、JaCoCo 行覆盖 0.8507 / 0.8220（BRANCH 0.7389；新类 includes 聚合 0.9024 / 0.7893；`core.run` 0.8987 / 0.7938）；PIT `core.run` 1240 变异杀 762（61%，test strength 81%，48s）；真 MySQL 8 集成测试 26 用例 + `VersionInfoIT` 1 通过；225 env 键 / 9 SSE 事件 / 迁移 0011–0015 / 版本 0.6.0；SBOM 两模块 83/84 组件（compile/runtime，OSV 预查 0 漏洞）；release profile 本地打包通过，staging Gate 由 CI `release-dry-run` 验证（详见 `baseline.md` 的「W6 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29

@@ -54,8 +54,13 @@
     <pit.skip>false</pit.skip>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <spring-boot.version>3.3.13</spring-boot.version>
+    <spring-boot.version>4.2.1</spring-boot.version>
     <langchain4j.version>1.4.0</langchain4j.version>
+    <!-- langchain4j 1.4.0 传递的 opennlp-tools 2.5.4 与 mysql-connector-j 传递的
+         protobuf-java 3.25.1 存在 OSV HIGH/CRITICAL 公告，升级到同主版本修复版。
+         Jackson 2 由 Boot 4/langchain4j BOM 管理为 2.21.9（OSV 已无公告）。 -->
+    <opennlp.version>2.5.14</opennlp.version>
+    <protobuf.version>3.25.9</protobuf.version>
     <h2.version>2.2.224</h2.version>
     <mysql-connector-j.version>8.4.0</mysql-connector-j.version>
     <pdfbox.version>2.0.31</pdfbox.version>
@@ -64,11 +69,20 @@
     <poi.version>5.4.0</poi.version>
     <jtokkit.version>1.1.0</jtokkit.version>
     <hikaricp.version>5.1.0</hikaricp.version>
-    <junit.version>5.10.2</junit.version>
+    <!-- Boot 4 默认管理 JUnit 6；本项目测试与 PIT 1.17.4/1.2.1 对齐 JUnit 5.10.5，
+         junit-bom 放在 spring-boot-dependencies 之前优先命中。 -->
+    <junit.version>5.10.5</junit.version>
   </properties>
 
   <dependencyManagement>
     <dependencies>
+      <dependency>
+        <groupId>org.junit</groupId>
+        <artifactId>junit-bom</artifactId>
+        <version>${junit.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
       <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-dependencies</artifactId>
@@ -80,13 +94,6 @@
         <groupId>dev.langchain4j</groupId>
         <artifactId>langchain4j-bom</artifactId>
         <version>${langchain4j.version}</version>
-        <type>pom</type>
-        <scope>import</scope>
-      </dependency>
-      <dependency>
-        <groupId>org.junit</groupId>
-        <artifactId>junit-bom</artifactId>
-        <version>${junit.version}</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
@@ -124,6 +131,16 @@
         <groupId>com.zaxxer</groupId>
         <artifactId>HikariCP</artifactId>
         <version>${hikaricp.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.opennlp</groupId>
+        <artifactId>opennlp-tools</artifactId>
+        <version>${opennlp.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.google.protobuf</groupId>
+        <artifactId>protobuf-java</artifactId>
+        <version>${protobuf.version}</version>
       </dependency>
       <!-- 内部模块 -->
       <dependency>

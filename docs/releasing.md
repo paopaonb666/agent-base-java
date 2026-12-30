@@ -47,6 +47,9 @@ bash scripts/release/staging_gate.sh            # REV 缺省读 pom <revision>
 mvn -B -DskipTests package
 python3 scripts/release/osv_gate.py             # HIGH/CRITICAL 非 0；LOW/MEDIUM 仅打印
 
+> 当前 0.6.0 依赖基线（Spring Boot 4.2.1 等，详见 README 质量门）OSV 扫描
+> 无 HIGH/CRITICAL；后续新增公告由门禁阻断，不允许加入忽略列表绕过。
+
 # 4) e2e 全套（真 MySQL 8 + Redis 7 + RabbitMQ 3）
 python -m pip install httpx fastapi uvicorn
 bash scripts/e2e/run_e2e.sh

@@ -55,14 +55,14 @@
       <artifactId>HikariCP</artifactId>
     </dependency>
     <!-- Redis 治理状态外置（ADR-012 Java 对等移植）：Lettuce 同步客户端。
-         版本随 spring-boot-dependencies BOM（Boot 3.3 → lettuce 6.3.x）。
+         版本随 spring-boot-dependencies BOM（Boot 4.2 → lettuce 7.8.x）。
          REDIS_ENABLED=false 时不建立任何连接（惰性装配），依赖仍随包。 -->
     <dependency>
       <groupId>io.lettuce</groupId>
       <artifactId>lettuce-core</artifactId>
     </dependency>
     <!-- 日志外送队列（ADR-015）：RabbitMQ Java 客户端。版本随
-         spring-boot-dependencies BOM（Boot 3.3 → amqp-client 5.21.x）。
+         spring-boot-dependencies BOM（Boot 4.2 → amqp-client 5.37.x）。
          LOG_QUEUE_ENABLED=false 时不建连、不起线程、不挂 appender。 -->
     <dependency>
       <groupId>com.rabbitmq</groupId>

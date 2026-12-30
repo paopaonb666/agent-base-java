@@ -1,6 +1,6 @@
 # 部署与配置
 
-本仓库是 `agent-base` 的 Java 21 / Spring Boot 3 实现。对外配置契约与
+本仓库是 `agent-base` 的 Java 21 / Spring Boot 4 实现。对外配置契约与
 Python 版保持一致（同一份 `.env` 键名与语义），业务表 DDL 逐条对齐，可与
 Python 版共用同一个 MySQL 库（对话状态快照表 `ab_thread_states` 由 Java 侧
 自行管理）。
