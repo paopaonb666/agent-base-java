@@ -153,12 +153,19 @@ class MysqlRunQueueIntegrationTest {
         List<RunOutboxEvent> claimed = store.claimOutboxBatch("dead-relay", 10);
         assertEquals(1, claimed.size());
         assertEquals(thirdEvent, claimed.get(0).eventId());
+        assertEquals("dead-relay", string("SELECT claimed_by FROM outbox_events WHERE event_id = ?",
+                thirdEvent), "领取时落 claimed_by");
+        assertNotNull(string("SELECT claimed_at FROM outbox_events WHERE event_id = ?", thirdEvent),
+                "领取时落 claimed_at");
+        assertEquals(0, store.claimOutboxBatch("other-relay", 10).size(),
+                "inflight 行不可被其他 relay 重复领取");
         exec("UPDATE outbox_events SET claimed_at = DATE_SUB(NOW(6), INTERVAL 130 SECOND)"
                 + " WHERE event_id = ?", thirdEvent);
         assertEquals(1, store.resetStaleOutboxInflight(120));
         assertEquals("pending", string("SELECT status FROM outbox_events WHERE event_id = ?",
                 thirdEvent));
         assertNull(string("SELECT claimed_by FROM outbox_events WHERE event_id = ?", thirdEvent));
+        assertNull(string("SELECT claimed_at FROM outbox_events WHERE event_id = ?", thirdEvent));
         assertEquals(1, relay.relayOnce());
         assertTrue(delivered.contains(thirdEvent));
 
@@ -305,6 +312,27 @@ class MysqlRunQueueIntegrationTest {
         assertEquals(0, tree.get(), "墓碑存在时 Finalizer 跳过树回写");
         assertEquals(0, capture.get());
         assertNotNull(string("SELECT finalized_at FROM runs WHERE run_id = ?", running.runId()));
+
+        // 重启（新 store/checkpointer/finalizer 实例）：墓碑持久、状态仍无新行、旧租约迟到提交仍被拒。
+        MysqlRunStore restartedStore = new MysqlRunStore(settings.checkpointer);
+        MysqlCheckpointer restartedCp = new MysqlCheckpointer(settings.checkpointer);
+        restartedCp.init();
+        assertTrue(restartedStore.isThreadDeleted("chat:t1"), "重启后墓碑仍在");
+        assertEquals(0, count("SELECT COUNT(*) FROM ab_thread_states WHERE thread_id = ?", "chat:t1"));
+        RunCommitter restartedCommitter = new RunCommitter(restartedStore, restartedCp,
+                claim.lease(), 60);
+        assertThrows(RunLeaseLostException.class, () -> restartedCommitter.commit0(new GraphState(),
+                new RunCursor(1, running.runId(), 1, 1, "chat", true), 1));
+        assertEquals(0, count("SELECT COUNT(*) FROM ab_thread_states WHERE thread_id = ?", "chat:t1"),
+                "重启后迟到提交仍不重建快照");
+        RunFinalizer restartedFinalizer = new RunFinalizer(restartedStore,
+                r -> tree.incrementAndGet(), r -> capture.incrementAndGet(), null);
+        assertFalse(restartedFinalizer.finalizeRun(running.runId()),
+                "已 finalized 的 run 不重复回写");
+        assertTrue(restartedFinalizer.finalizeRun(pausedRun.runId()),
+                "重启后补跑未 finalized 的 paused run");
+        assertEquals(0, tree.get(), "墓碑存在时重启后的 Finalizer 仍跳过树回写");
+        assertEquals(0, capture.get(), "墓碑存在时重启后的 Finalizer 仍跳过捕获");
     }
 
     @Test

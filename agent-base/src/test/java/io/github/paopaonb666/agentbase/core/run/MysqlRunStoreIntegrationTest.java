@@ -74,6 +74,16 @@ class MysqlRunStoreIntegrationTest {
         return claim.lease();
     }
 
+    private static void exec(String sql, Object... params) throws SQLException {
+        try (Connection conn = MysqlTestSupport.connect();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) {
+                ps.setObject(i + 1, params[i]);
+            }
+            ps.executeUpdate();
+        }
+    }
+
     private static long count(String sql, Object... params) throws SQLException {
         return MysqlTestSupport.queryLong(sql, params);
     }
@@ -487,6 +497,17 @@ class MysqlRunStoreIntegrationTest {
         assertNotNull(event);
         long delay = Duration.between(event.createdAt(), event.availableAt()).getSeconds();
         assertTrue(delay >= 2 && delay <= 4, "delay=" + delay);
+        // 退避到期后 outbox relay 真的把重投消息发出去（attempt 净不变、busy_retries=1）。
+        exec("UPDATE outbox_events SET available_at = DATE_SUB(NOW(6), INTERVAL 1 SECOND)"
+                + " WHERE event_id = ?", RunDispatch.eventId(runId, 2));
+        List<String> delivered = new ArrayList<>();
+        RunOutboxRelay relay = new RunOutboxRelay(store, e -> delivered.add(e.eventId()),
+                "relay-busy", 10);
+        assertTrue(relay.relayOnce() >= 1);
+        assertTrue(delivered.contains(RunDispatch.eventId(runId, 2)), "重投消息送达 broker");
+        assertEquals(0, count("SELECT attempt FROM runs WHERE run_id = ?", runId),
+                "THREAD_BUSY 不消耗 attempt");
+        assertEquals(1, count("SELECT busy_retries FROM runs WHERE run_id = ?", runId));
         RunClaim again = service.claim(runId, "worker-2");
         assertEquals(1, again.run().attempt());
         RunRecord exhausted = service.finish(again.lease(), Events.RunTermination.THREAD_BUSY, "still busy");

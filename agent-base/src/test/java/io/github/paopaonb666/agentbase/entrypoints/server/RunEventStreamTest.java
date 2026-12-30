@@ -9,6 +9,7 @@ import com.networknt.schema.ValidationMessage;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.run.MemoryRunStore;
 import io.github.paopaonb666.agentbase.core.run.RunEventDraft;
+import io.github.paopaonb666.agentbase.core.run.RunEventRecord;
 import io.github.paopaonb666.agentbase.core.run.RunRecord;
 import io.github.paopaonb666.agentbase.core.run.RunService;
 import io.github.paopaonb666.agentbase.core.run.RunStatus;
@@ -387,6 +388,92 @@ class RunEventStreamTest {
         assertNull(RunEventStream.acquire("fallback-u", 1, broken), "退化进程内计数仍限流");
         lease.release();
         assertNotNull(RunEventStream.acquire("fallback-u", 1, broken));
+    }
+
+    @Test
+    void thirtyDisconnectReconnectMatchesIndependentOracle() throws Exception {
+        RunRecord run = createClaimedRun("t-oracle");
+        List<RunEventDraft> drafts = new ArrayList<>();
+        drafts.add(new RunEventDraft("run", Events.dataJson(
+                new Events.RunEvent(run.runId(), 1, "2026-12-29T00:00:00Z"))));
+        drafts.add(new RunEventDraft("step", Events.dataJson(
+                new Events.StepEvent("chat", "running", null))));
+        for (int i = 0; i < 30; i++) {
+            drafts.add(new RunEventDraft("delta", Events.dataJson(
+                    new Events.DeltaEvent("段" + i))));
+            if (i % 5 == 0) {
+                String callId = "call-" + i;
+                drafts.add(new RunEventDraft("tool_call", Events.dataJson(
+                        new Events.ToolCallEvent(callId, "search", "start",
+                                Map.of("q", "x"), null, null, null, null))));
+                drafts.add(new RunEventDraft("tool_call", Events.dataJson(
+                        new Events.ToolCallEvent(callId, "search", "end",
+                                Map.of("q", "x"), "result", "ok", 5, null))));
+            }
+        }
+        drafts.add(new RunEventDraft("step", Events.dataJson(
+                new Events.StepEvent("chat", "completed", null))));
+        for (int i = 30; i < 40; i++) {
+            drafts.add(new RunEventDraft("delta", Events.dataJson(
+                    new Events.DeltaEvent("尾" + i))));
+        }
+        drafts.add(new RunEventDraft("done", Events.dataJson(
+                new Events.DoneEvent(run.threadId(), Events.RunTermination.DONE, run.runId()))));
+        store.inTransaction(tx -> tx.appendEvents(run.runId(), run.leaseOwner(),
+                run.leaseEpoch(), run.attempt(), drafts));
+        setStatus(run.runId(), RunStatus.SUCCEEDED, null, null);
+        RunRecord terminal = store.findRun(run.runId()).orElseThrow();
+
+        // 独立 Oracle：直读 run_events 行，不经 /events 或 RunEventStream。
+        List<RunEventRecord> oracleRows = store.listEvents(run.runId(), 0, 1000);
+        assertEquals(drafts.size(), oracleRows.size());
+        List<String> oracleIds = oracleRows.stream().map(e -> String.valueOf(e.seq())).toList();
+        List<String> oracleTypes = oracleRows.stream().map(RunEventRecord::eventType).toList();
+        List<String> oracleData = oracleRows.stream().map(RunEventRecord::eventJson).toList();
+
+        // 30 次中途断线重连：交替使用两个独立 RunEventStream 实例（两 app 实例），
+        // 每次从上次已确认的 id 继续（after_seq=Last-Event-ID）。
+        List<RunEventStream.Frame> merged = new ArrayList<>();
+        long afterSeq = 0L;
+        boolean finished = false;
+        for (int i = 0; i < 30 && !finished; i++) {
+            RunEventStream stream = i % 2 == 0
+                    ? new RunEventStream(store, 40L, 10_000L, 10)
+                    : new RunEventStream(store, 40L, 10_000L, 2);
+            final int limit = (i % 3) + 1;
+            List<RunEventStream.Frame> batch = new ArrayList<>();
+            try {
+                stream.pump(terminal, afterSeq, frame -> {
+                    if (batch.size() >= limit) {
+                        throw new IllegalStateException("client-disconnect");
+                    }
+                    batch.add(frame);
+                }, new AtomicBoolean(false));
+                finished = true;
+            } catch (IllegalStateException disconnect) {
+                if (!"client-disconnect".equals(disconnect.getMessage())) {
+                    throw disconnect;
+                }
+            }
+            merged.addAll(batch);
+            if (!batch.isEmpty()) {
+                afterSeq = Long.parseLong(batch.get(batch.size() - 1).id());
+            }
+        }
+        if (!finished) {
+            new RunEventStream(store, 40L, 10_000L, 5).pump(terminal, afterSeq,
+                    merged::add, new AtomicBoolean(false));
+        }
+
+        assertEquals(oracleIds, merged.stream().map(RunEventStream.Frame::id).toList(),
+                "断线重连合并后无缺号/重号，id 连续且与独立 Oracle 一致");
+        assertEquals(oracleTypes, merged.stream().map(RunEventStream.Frame::event).toList());
+        assertEquals(oracleData, merged.stream().map(RunEventStream.Frame::data).toList());
+        assertEquals(1, merged.stream().filter(f -> "done".equals(f.event())).count(),
+                "done 恰一次");
+        for (RunEventStream.Frame frame : merged) {
+            assertFrameValid(frame);
+        }
     }
 
 }

@@ -310,6 +310,12 @@ class MysqlRunExecutorIntegrationTest {
         String runId2 = claim2.run().runId();
         assertEquals(RunStatus.SUCCEEDED, finished.status());
         assertEquals(null, string("SELECT finalized_at FROM runs WHERE run_id = ?", runId2));
+        assertEquals(10, count("SELECT prompt_tokens FROM runs WHERE run_id = ?", runId2));
+        assertEquals(10, count("SELECT COALESCE(SUM(prompt_tokens), 0) FROM usage_records"
+                + " WHERE run_id = ? AND source = 'run'", runId2),
+                "finish COMMIT 后、Finalizer 前明细已与汇总相等（同一事务原子落库）");
+        assertEquals(5, count("SELECT COALESCE(SUM(completion_tokens), 0) FROM usage_records"
+                + " WHERE run_id = ? AND source = 'run'", runId2));
         AtomicInteger tail2 = new AtomicInteger();
         RunFinalizer otherInstance = new RunFinalizer(store, r -> tail2.incrementAndGet(), null, null);
         assertTrue(otherInstance.finalizeRun(runId2));

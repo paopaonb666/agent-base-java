@@ -3,6 +3,7 @@
 #  1) 消息树 e2e（memory 后端 + mock_llm.py / tree_check.py，需 pip 安装 httpx/fastapi/uvicorn）
 #  2) queue 模式 run 协议两档 live（RUN_LIVE_STREAM=redis-stream 与 off）
 #  3) 真 SIGTERM drain（独立 worker 进程，慢 LLM 在途 → 让出 queued → 新 worker 续跑成功）
+#  4) 真进程接管 fencing（T1 kill -9 / T15 SIGSTOP 僵尸 + SIGCONT 零迟到写入）
 # 可用 E2E_SKIP_TREE=1 / E2E_SKIP_QUEUE=1 跳过对应段（本地无中间件时用）。
 set -euo pipefail
 
@@ -64,7 +65,7 @@ wait_http "http://127.0.0.1:$MOCK_STDLIB_PORT/health"
 
 TREE_PORT="${E2E_TREE_PORT:-18080}"
 if [ "${E2E_SKIP_TREE:-0}" != "1" ]; then
-  echo "[e2e] 1/3 消息树 e2e（memory 后端）"
+  echo "[e2e] 1/4 消息树 e2e（memory 后端）"
   MOCK_FASTAPI_PORT="${E2E_MOCK_FASTAPI_PORT:-19998}"
   "$PY" scripts/e2e/mock_llm.py "$MOCK_FASTAPI_PORT" > "$LOG_DIR/mock-llm.log" 2>&1 &
   MOCK_LLM_PID=$!
@@ -86,7 +87,7 @@ else
 fi
 
 if [ "${E2E_SKIP_QUEUE:-0}" != "1" ]; then
-  echo "[e2e] 2/3 queue 模式 run 协议两档 live"
+  echo "[e2e] 2/4 queue 模式 run 协议两档 live"
   MYSQL_HOST="${CHECKPOINTER_MYSQL_HOST:-127.0.0.1}"
   MYSQL_PORT="${CHECKPOINTER_MYSQL_PORT:-3306}"
   MYSQL_USER="${CHECKPOINTER_MYSQL_USER:-root}"
@@ -140,9 +141,13 @@ if [ "${E2E_SKIP_QUEUE:-0}" != "1" ]; then
   kill -TERM "$WORKER_FAST_PID" 2>/dev/null || true
   wait "$WORKER_FAST_PID" 2>/dev/null || true
 
-  echo "[e2e] 3/3 真 SIGTERM drain"
+  echo "[e2e] 3/4 真 SIGTERM drain"
   "$PY" scripts/e2e/run_queue_sigterm_e2e.py --base-url http://127.0.0.1:18081 \
     --worker-jar "$MEM_JAR" --drain-timeout 2
+
+  echo "[e2e] 4/4 真进程接管 fencing（T1 kill -9 / T15 SIGSTOP）"
+  "$PY" scripts/e2e/run_fencing_e2e.py --base-url http://127.0.0.1:18081 \
+    --worker-jar "$MEM_JAR"
 
   kill "$APP_LIVE_PID" "$APP_OFF_PID" 2>/dev/null || true
   wait "$APP_LIVE_PID" 2>/dev/null || true
