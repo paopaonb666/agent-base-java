@@ -123,6 +123,59 @@ public final class MemoryRunStore implements RunStore {
     }
 
     @Override
+    public boolean heartbeat(RunLease lease, int leaseSeconds) {
+        lock.lock();
+        try {
+            RunRecord run = state.runs.get(lease.runId());
+            if (run == null || run.status() != RunStatus.RUNNING
+                    || !java.util.Objects.equals(run.leaseOwner(), lease.owner())
+                    || run.leaseEpoch() != lease.epoch()) {
+                return false;
+            }
+            Instant now = Instant.now();
+            state.runs.put(lease.runId(), RunRecord.builder(run)
+                    .leaseExpiresAt(now.plusSeconds(Math.max(1, leaseSeconds)))
+                    .heartbeatAt(now)
+                    .updatedAt(now)
+                    .build());
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean isLeaseHeld(RunLease lease) {
+        return read(() -> {
+            RunRecord run = state.runs.get(lease.runId());
+            return run != null && run.status() == RunStatus.RUNNING
+                    && java.util.Objects.equals(run.leaseOwner(), lease.owner())
+                    && run.leaseEpoch() == lease.epoch()
+                    && run.leaseExpiresAt() != null
+                    && run.leaseExpiresAt().isAfter(Instant.now());
+        });
+    }
+
+    @Override
+    public List<UsageRecord> listUsageByRun(String runId) {
+        return read(() -> state.usage.stream()
+                .filter(u -> runId != null && runId.equals(u.runId()))
+                .sorted(Comparator.comparingLong(UsageRecord::id))
+                .toList());
+    }
+
+    @Override
+    public List<UsageRecord> listUsageByUser(String userId, int limit) {
+        int max = limit <= 0 ? Integer.MAX_VALUE : limit;
+        return read(() -> state.usage.stream()
+                .filter(u -> userId != null && userId.equals(u.userId()))
+                .sorted(Comparator.comparing(UsageRecord::createdAt)
+                        .thenComparingLong(UsageRecord::id))
+                .limit(max)
+                .toList());
+    }
+
+    @Override
     public void close() {
         // 内存状态随实例回收，无资源可释放。
     }
@@ -149,7 +202,9 @@ public final class MemoryRunStore implements RunStore {
         final Map<String, RunOutboxEvent> outbox = new LinkedHashMap<>();
         final Set<String> threadDeletions = new HashSet<>();
         final Set<String> userGuards = new HashSet<>();
+        final List<UsageRecord> usage = new ArrayList<>();
         long steerIdSeq = 0;
+        long usageIdSeq = 0;
 
         State copy() {
             State copy = new State();
@@ -159,7 +214,9 @@ public final class MemoryRunStore implements RunStore {
             copy.outbox.putAll(outbox);
             copy.threadDeletions.addAll(threadDeletions);
             copy.userGuards.addAll(userGuards);
+            copy.usage.addAll(usage);
             copy.steerIdSeq = steerIdSeq;
+            copy.usageIdSeq = usageIdSeq;
             return copy;
         }
     }
@@ -368,6 +425,21 @@ public final class MemoryRunStore implements RunStore {
         @Override
         public boolean isThreadDeleted(String threadId) {
             return state.threadDeletions.contains(threadId);
+        }
+
+        @Override
+        public void insertUsageRecords(List<UsageRecordDraft> records) {
+            if (records == null || records.isEmpty()) {
+                return;
+            }
+            Instant now = now();
+            for (UsageRecordDraft r : records) {
+                long id = ++state.usageIdSeq;
+                state.usage.add(new UsageRecord(id, r.runId(), r.userId(), r.module(), r.threadId(),
+                        r.source(), r.profile(), r.model(), r.promptTokens(), r.completionTokens(),
+                        r.totalTokens(), r.durationMs(), r.ok(), r.fallbackIndex(), r.errorKind(),
+                        r.attempt(), now));
+            }
         }
     }
 }

@@ -303,15 +303,17 @@ public final class CompactionService implements AutoCloseable {
      * {@code AgentsRoutes.buildCaptureHook} 以同字面量取用并加回 capture 的
      * 滚动摘要门控（两侧键字面量互指）。
      */
-    private static Map<String, Object> compactionExtra(Map<String, Object> prior,
-                                                       int originalCount, int tokenEstimate,
-                                                       int foldedTurns) {
+    static Map<String, Object> compactionExtra(Map<String, Object> prior,
+                                               int originalCount, int tokenEstimate,
+                                               int foldedTurns) {
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("original_message_count", originalCount);
         meta.put("original_token_estimate", tokenEstimate);
         meta.put("folded_turns", foldedTurns);
         meta.put("at", java.time.Instant.now().toString());
         Map<String, Object> extra = new LinkedHashMap<>(prior);
+        // v3 §2.3：压缩写回清 run 游标（压缩后的历史不再属于在途 run）。
+        extra.remove(io.github.paopaonb666.agentbase.core.run.RunCursor.EXTRA_KEY);
         extra.put("compaction", meta);
         return extra;
     }

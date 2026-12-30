@@ -14,7 +14,7 @@
 |---|---|---|---|
 | W0 | 基线治理、契约门禁先行、CI 三容器、发布前置 spike | 本单实现 | `contracts/`、`scripts/contracts/`、`.github/workflows/ci.yml`、`docs/freeze-policy.md`、`docs/reference-differences.md`、`docs/releasing.md`、`EnvKeyCatalog` 骨架 |
 | W1 | Run 存储内核（迁移 0013/0014、RunStore/RunService/RunDispatch、状态机、配额门、线程删除墓碑） | 待开单 | 结束后冻结 RunStore/RunService/RunDispatch 接口 |
-| W2 | 执行内核与提交器（RunCursor、RunCommitter/TxRunner、RunEventCollector、RunExecutor/心跳/LeaseGuard、UsageLedger、Finalizer） | 待开单 | — |
+| W2 | 执行内核与提交器（RunCursor、RunCommitter/TxRunner、RunEventCollector、RunExecutor/心跳/LeaseGuard、UsageLedger、Finalizer） | 本单实现 | `core/run/*`（W2 新引擎） |
 | W3 | 队列、投递与维护（RunOutboxRelay、RunQueueConsumer/RunWorkerMain、RunMaintenance、SIGTERM drain、health/metrics） | 待开单 | 与 W2 并行（文件所有权隔离） |
 | W4 | `/v1/runs*` 协议面与 live 桥（RunsRoutes、RunEventStream、RunLiveBridge、旧路由委托、OpenAPI/SSE 契约） | 待开单 | 契约字段级 schema 在 W4 补齐 |
 | W5 | 计量与配置单源（LlmCallObserver、UsageRecorder、`/v1/usage`、EnvKeyCatalog 驱动 Settings） | 待开单 | — |

@@ -180,3 +180,48 @@ mvn -B verify
 ```
 
 W1 契约门禁复跑（本地）：`gen_env_catalog.py --check` OK（199 键）；契约测试 4 个全绿；5 连变异脚本 5/5 RED（`--tmp-dir D:/agent-base-plan/mut-tmp` 规避 Windows 8.3 短路径下 Maven `-pl` 识别问题；CI Linux 不受影响）。
+
+## W2 后
+
+> 采集时间：2026-12-30；工作树含 W2 改动（执行内核与提交器）；本地 JDK 21.0.3 + Maven 3.9.6 `mvn.cmd`。
+> 真 MySQL 8 集成测试：临时启动 MySQL 8.0.43（独立端口 3307，库 `agent_base_test`），以
+> `CHECKPOINTER_MYSQL_*` + `REQUIRE_MYSQL_IT=true` 运行；`mvn -B verify` 含全部 19 个 MySQL 8 集成用例（0 skipped）。
+
+| 项 | W1 后 | W2 后 | 变化 |
+|---|---|---|---|
+| `mvn -B verify` 耗时 | 113 s | 98 s（01:38 min，含 MySQL 8 集成测试） | -15 s |
+| `agent-base` tests | 1146 | 1176 | +30（W2 新增/扩展用例） |
+| `agent-base-memory` tests | 247 | 247 | 0 |
+| 合计 tests / skipped | 1393 / 0 | **1423 / 0** | +30 |
+| JaCoCo LINE `agent-base` | 14213/16781 = 0.8470 | 14874/17608 = **0.8447** | 覆盖率门（0.78）通过 |
+| JaCoCo BRANCH `agent-base` | 6764/9223 = 0.7334 | 6997/9603 = **0.7286** | — |
+| JaCoCo LINE `agent-base-memory` | 3406/4140 = 0.8227 | 3406/4140 = **0.8227** | 未改动 memory 模块 |
+| JaCoCo BRANCH `agent-base-memory` | 1649/2273 = 0.7255 | 1649/2273 = **0.7255** | — |
+| `core.run` LINE / BRANCH | — | 1672/1891 = **0.8842** / 577/785 = **0.7350** | 新包基线（W6 门禁 ≥0.85 / ≥0.75 前观测值） |
+| HTTP 端点 | 44 | 44 | 未增删路由 |
+| `.env.example` 有效键 | 199 | **200**（+`RUN_HEARTBEAT_SECONDS`） | `contracts/env.contract.json` 同步，`gen_env_catalog.py --check` OK |
+| SSE 事件类型 | 8 | 8 | 未增删事件 |
+| `CoreStoreDdl` 迁移 | 0011–0014 | 0011–0014 | 未改表/迁移 |
+
+W2 新增/扩展测试实测（surefire）：
+
+- `RunCursorTest` 4、`RunEventCollectorTest` 4、`HeartbeatLoopTest` 4、`LeaseGuardTest` 2、`RunExecutorTest` 6、`RunFinalizerTest` 4、`CursorBypassTest` 2（合计 26 个纯内存/单测用例）
+- `MysqlRunExecutorIntegrationTest` 4（真 MySQL 8：T0 多轮/审批恢复、T1/T15 接管与僵尸 fencing、T18 原子计量/Finalizer 幂等、T19 心跳分类）
+- 修改既有 `CompiledGraphTest`：压缩钩子改为仅成功终态触发（v3 §2.3 需求变更）
+
+W2 新增命令：
+
+```bash
+# 真 MySQL 8 集成测试（以独立端口 3307 为例；CI java job 用 3306 服务容器）
+CHECKPOINTER_MYSQL_HOST=127.0.0.1 CHECKPOINTER_MYSQL_PORT=3307 \
+CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
+CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
+mvn -B -pl agent-base -am -Dtest='MysqlRunExecutorIntegrationTest' \
+  -Dsurefire.failIfNoSpecifiedTests=false -Djacoco.skip=true test
+
+# W2 全量验证（含 MySQL 8 集成测试 + JaCoCo 门）
+CHECKPOINTER_MYSQL_HOST=127.0.0.1 CHECKPOINTER_MYSQL_PORT=3307 \
+CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
+CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
+mvn -B verify
+```

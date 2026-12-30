@@ -224,8 +224,12 @@ public final class TreeService {
                                          RunConfig config, String fullThreadId,
                                          List<MessageNodeRecord> pathNodes) {
         GraphState snapshot = graph.getState(config);
-        Map<String, Object> extra = snapshot == null
-                ? Map.of() : snapshot.extra();
+        Map<String, Object> extra = new LinkedHashMap<>();
+        if (snapshot != null) {
+            extra.putAll(snapshot.extra());
+            // v3 §2.3：树物化重建状态时清 run 游标（物化后的历史不属于任何在途 run）。
+            extra.remove(io.github.paopaonb666.agentbase.core.run.RunCursor.EXTRA_KEY);
+        }
         List<ChatMessage> rebuilt = new ArrayList<>();
         for (MessageNodeRecord node : pathNodes) {
             ChatMessage message = TreeNodes.toChatMessage(node);

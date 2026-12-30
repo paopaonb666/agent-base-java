@@ -251,6 +251,93 @@ public final class MysqlRunStore implements RunStore {
     }
 
     @Override
+    public boolean heartbeat(RunLease lease, int leaseSeconds) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "UPDATE runs SET lease_expires_at = DATE_ADD(NOW(6), INTERVAL ? SECOND),"
+                            + " heartbeat_at = NOW(6), updated_at = NOW(6)"
+                            + " WHERE run_id = ? AND lease_owner = ? AND lease_epoch = ?"
+                            + " AND status = 'running'")) {
+                ps.setInt(1, Math.max(1, leaseSeconds));
+                ps.setString(2, lease.runId());
+                ps.setString(3, lease.owner());
+                ps.setLong(4, lease.epoch());
+                return ps.executeUpdate() == 1;
+            } catch (SQLException e) {
+                throw sqlFailure("heartbeat", e);
+            }
+        });
+    }
+
+    @Override
+    public boolean isLeaseHeld(RunLease lease) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT 1 FROM runs WHERE run_id = ? AND lease_owner = ? AND lease_epoch = ?"
+                            + " AND status = 'running' AND lease_expires_at > NOW(6) LIMIT 1")) {
+                ps.setString(1, lease.runId());
+                ps.setString(2, lease.owner());
+                ps.setLong(3, lease.epoch());
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next();
+                }
+            } catch (SQLException e) {
+                throw sqlFailure("isLeaseHeld", e);
+            }
+        });
+    }
+
+    @Override
+    public List<UsageRecord> listUsageByRun(String runId) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT id, run_id, user_id, module, thread_id, source, profile, model,"
+                            + " prompt_tokens, completion_tokens, total_tokens, duration_ms, ok,"
+                            + " fallback_index, error_kind, attempt, created_at"
+                            + " FROM usage_records WHERE run_id = ? ORDER BY id ASC")) {
+                ps.setString(1, runId);
+                return readUsage(ps);
+            } catch (SQLException e) {
+                throw sqlFailure("listUsageByRun", e);
+            }
+        });
+    }
+
+    @Override
+    public List<UsageRecord> listUsageByUser(String userId, int limit) {
+        int max = limit <= 0 ? Integer.MAX_VALUE : limit;
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT id, run_id, user_id, module, thread_id, source, profile, model,"
+                            + " prompt_tokens, completion_tokens, total_tokens, duration_ms, ok,"
+                            + " fallback_index, error_kind, attempt, created_at"
+                            + " FROM usage_records WHERE user_id = ?"
+                            + " ORDER BY created_at ASC, id ASC LIMIT ?")) {
+                ps.setString(1, userId);
+                ps.setInt(2, max);
+                return readUsage(ps);
+            } catch (SQLException e) {
+                throw sqlFailure("listUsageByUser", e);
+            }
+        });
+    }
+
+    private static List<UsageRecord> readUsage(PreparedStatement ps) throws SQLException {
+        List<UsageRecord> out = new ArrayList<>();
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                out.add(new UsageRecord(
+                        rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                        rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8),
+                        rs.getInt(9), rs.getInt(10), rs.getInt(11), rs.getInt(12),
+                        rs.getBoolean(13), rs.getInt(14), rs.getString(15), rs.getInt(16),
+                        instant(rs, 17)));
+            }
+        }
+        return out;
+    }
+
+    @Override
     public void close() {
         // 共享池由 MySqlPools 进程退出钩子关闭；单实例无独占资源。
     }
@@ -696,6 +783,40 @@ public final class MysqlRunStore implements RunStore {
                 }
             } catch (SQLException e) {
                 throw sqlFailure("isThreadDeleted", e);
+            }
+        }
+
+        @Override
+        public void insertUsageRecords(List<UsageRecordDraft> records) {
+            if (records == null || records.isEmpty()) {
+                return;
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO usage_records (run_id, user_id, module, thread_id, source,"
+                            + " profile, model, prompt_tokens, completion_tokens, total_tokens,"
+                            + " duration_ms, ok, fallback_index, error_kind, attempt)"
+                            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                for (UsageRecordDraft r : records) {
+                    setString(ps, 1, r.runId());
+                    setString(ps, 2, r.userId());
+                    setString(ps, 3, r.module());
+                    setString(ps, 4, r.threadId());
+                    ps.setString(5, r.source());
+                    ps.setString(6, r.profile());
+                    ps.setString(7, r.model());
+                    ps.setInt(8, r.promptTokens());
+                    ps.setInt(9, r.completionTokens());
+                    ps.setInt(10, r.totalTokens());
+                    ps.setInt(11, r.durationMs());
+                    ps.setBoolean(12, r.ok());
+                    ps.setInt(13, r.fallbackIndex());
+                    setString(ps, 14, r.errorKind());
+                    ps.setInt(15, r.attempt());
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            } catch (SQLException e) {
+                throw sqlFailure("insertUsageRecords", e);
             }
         }
     }

@@ -19,6 +19,12 @@
 - `CoreStore` 新增 `insertOutboxEventIgnore`，`insertOutboxEvent` 统一为 `INSERT IGNORE` 语义（重复 `event_id` 不再抛 1062）；`RunLocks` 标记 `@Deprecated`（新 Run 引擎不再使用，W4 旧路由委托后退役）。
 - `Settings` 新增 `RunSettings`（`RUN_MAX_ATTEMPTS=3` / `RUN_LEASE_SECONDS=60` / `RUN_BUSY_MAX_RETRIES=10` / `RUN_BUSY_RETRY_SECONDS=3` / `RUN_MAX_ACTIVE_PER_USER=3`），同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 194 → 199）。
 - 新增 W1 测试：`RunStatusTest` / `RunDomainTest` / `RunServiceMemoryTest` / `RunStoresTest` / `SettingsRunTest` / `SchemaMigrationsTest` 条件 DDL 用例，以及真 MySQL 8 集成测试 `MysqlSchemaIntegrationTest`（迁移全列/索引、条件 DDL 修复、双连接 `GET_LOCK` 并发迁移、`insertOutboxEventIgnore`）与 `MysqlRunStoreIntegrationTest`（CAS 并发、事件序号并发、配额 5 创 3、I1 线程独占、resumed 写 `ended_at/outcome`、`uk_runs_resume_of`、THREAD_BUSY 退避、steer 队列、线程删除单事务）。
+- W2 执行内核与提交器（0.6.0 主干一期）：新增 `RunCursor` 信封（`__run_cursor`，归属只看 `run_id`，v=1）、`RunCursorNodeRemovedException`（`cursor_node_removed` 错误码）、`RunEventCollector`（live tap + commit buffer，连续 delta 段合并、step 去重）、`RunCommitter`/`TxRunner`（节点级提交：fencing + checkpoint + cursor + 事件批 + last_seq + 租约续期同事务；`commit0`/`commitNode`/`commitPause`/`commitCancel`/`drainAndCommitSteers`）、`RunExecutionContext`、`LeaseGuard`/`DbLeaseGuard`（工具调用前 DB 校验，查询失败按无法确认中止）、`HeartbeatLoop`（共享 4 线程池；0 行立即自弃 vs SQLException 按本地租约临界分类）、`RunExecutor`（Load 四分支 A 续跑/B 审批恢复/C continue/D 新轮，提交 #0 强制；finish 事务内落账）、`RunFinalizer`（60s claim token 抢占、墓碑跳过树/捕获、仅成功终态 compaction、幂等 `finalized_at`）、`UsageLedger`/`UsageRecord`/`UsageRecordDraft`（上限 500 丢最旧）。
+- `RunService.finish` 新增 5 参重载：同一事务写 `usage_records`（含 `attempt` 列）并累加 `runs.prompt_tokens/completion_tokens/llm_calls`、写终态 `error`/`done` 事件；新增 `fail(lease, errorCode, message)` 强制错误码终态。
+- `CompiledGraph` 新增 `streamWithTermination(input, config, sink, execCtx)` 新引擎入口（跳过旧 `RunLocks`/`RunRegistry`；cursor 落盘、DB 取消节点边界中止、steer 节点边界注入、审批暂停恢复 `resume_node`）；`MysqlCheckpointer.save(Connection, ...)` 同事务写快照；`TreeService.materializeBranch` 与 `CompactionService.compactionExtra` 清 `__run_cursor`；`CompiledGraph` 压缩钩子改为仅成功终态触发。
+- `ToolPool` 在工具执行前经 `LeaseGuard` 校验租约并透传 `RunLeaseLostException`（不归一为错误文本）；`RunStore`/`RunTx`/`MemoryRunStore`/`MysqlRunStore` 新增 `heartbeat`、`isLeaseHeld`、`insertUsageRecords`、`listUsageByRun`、`listUsageByUser`。
+- `Settings.RunSettings` 新增 `RUN_HEARTBEAT_SECONDS=15`（校验 ≥1），同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 199 → 200）。
+- 新增 W2 测试：`RunCursorTest` / `RunEventCollectorTest` / `HeartbeatLoopTest` / `LeaseGuardTest` / `RunExecutorTest` / `RunFinalizerTest` / `CursorBypassTest`，以及真 MySQL 8 集成测试 `MysqlRunExecutorIntegrationTest`（T0 多轮与审批恢复游标落库、T1/T15 接管与僵尸 worker fencing、T18 finish 原子计量与 Finalizer 跨实例幂等、T19 心跳抖动与 0 行易主分类）。
 
 ### Changed
 
@@ -26,11 +32,13 @@
 - `README.md` 顶部增加规范源声明（本仓库为 canonical implementation；Python 仓冻结为对照实现）；`CONTRIBUTING.md` 契约源口径更新为本仓库 `contracts/`（同 PR 更新并过 `contracts` job）。
 - 仅测试范围新增依赖：`com.networknt:json-schema-validator:1.5.6`、`org.yaml:snakeyaml`（版本随 Spring Boot BOM）；无生产运行期新依赖、无表/迁移/路由/事件类型改动、`Settings` 解析逻辑未改。
 - W1：`CoreStore.insertOutboxEvent` 改为 `INSERT IGNORE`（幂等）；`MysqlCoreStore` 自举入口抽出 `MysqlSchema.ensure` 与 `MysqlMigrationExecutor` 供 RunStore 共用；`AgentRuntime` 增加 `runStore()`（随 checkpointer 后端装配 memory/mysql，未知后端为 null）。
+- W2：`CompiledGraph` 压缩钩子由「失败/取消也触发」改为仅 `DONE`/`PARTIAL` 成功终态触发（v3 §2.3）；`RunService.finish` 终态写 `done`/`error` 事件并累加汇总（旧 3/4 参重载保留委托）；`ToolPool` 工具执行前增加租约栅栏。
 
 ### Docs
 
 - 0.6.0 主干一期 W0 基线实测：`mvn -B verify` 1336 tests（1090 + 246）、0 skipped、JaCoCo 行覆盖 0.8354 / 0.8222；44 端点 / 194 env 键 / 8 SSE 事件 / 迁移 0011–0012（详见 `docs/plans/2026-12-29-mainline-phase1/baseline.md`）。
 - W1 后实测：`mvn -B verify` 1393 tests（1146 + 247）、0 skipped、JaCoCo 行覆盖 0.8470 / 0.8227；199 env 键 / 迁移 0011–0014；真 MySQL 8 集成测试 15 用例通过（详见 `baseline.md` 的「W1 后」节）。
+- W2 后实测：`mvn -B verify` 1423 tests（1176 + 247）、0 skipped、JaCoCo 行覆盖 0.8447 / 0.8227（`core.run` 0.8842 / 0.7350）；200 env 键；真 MySQL 8 集成测试 19 用例通过（详见 `baseline.md` 的「W2 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29

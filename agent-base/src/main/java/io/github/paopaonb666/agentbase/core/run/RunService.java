@@ -128,18 +128,26 @@ public final class RunService {
     /** finish（无 cause；INTERNAL_ERROR 按 internal_error 处理）。 */
     public RunRecord finish(RunLease lease, Events.RunTermination termination,
                             String errorMessage) {
-        return finish(lease, termination, null, errorMessage);
+        return finish(lease, termination, null, errorMessage, null);
+    }
+
+    /** finish（无 UsageLedger；兼容 W1 调用方）。 */
+    public RunRecord finish(RunLease lease, Events.RunTermination termination,
+                            Throwable cause, String errorMessage) {
+        return finish(lease, termination, cause, errorMessage, null);
     }
 
     /**
-     * fencing finish（v2 §3.2 映射表 + v3 §5.3 THREAD_BUSY 防御性映射）：
-     * 校验 lease owner/epoch + running；按 termination 计算下一状态/outcome/
-     * error_code/ended_at；可重试且 attempt 未耗尽、THREAD_BUSY 未超限时回
-     * queued 并经 {@link RunDispatch#enqueue(RunTx, String, long)} 入队；
-     * 终态清空 lease（lease_epoch 保持单调）。返回更新后的 run 快照。
+     * fencing finish（v2 §3.2 映射表 + v3 §5.3 THREAD_BUSY 防御性映射 +
+     * v3 §7.4 计量原子落库）：校验 lease owner/epoch + running；按
+     * termination 计算下一状态/outcome/error_code/ended_at；同一事务写入
+     * ledger 的 usage_records 并累加 runs 汇总；终态写 error/done 事件；
+     * 可重试且 attempt 未耗尽、THREAD_BUSY 未超限时回 queued 并经
+     * {@link RunDispatch#enqueue(RunTx, String, long)} 入队；终态清空 lease
+     * （lease_epoch 保持单调）。返回更新后的 run 快照。
      */
     public RunRecord finish(RunLease lease, Events.RunTermination termination,
-                            Throwable cause, String errorMessage) {
+                            Throwable cause, String errorMessage, UsageLedger ledger) {
         Objects.requireNonNull(lease, "lease");
         Objects.requireNonNull(termination, "termination");
         return store.inTransaction(tx -> {
@@ -233,12 +241,109 @@ public final class RunService {
                 }
                 default -> throw new RunStateError("未覆盖的 termination: " + termination);
             }
-            tx.updateRun(b.build());
+            // v3 §7.4：ledger 计量与状态迁移同事务原子落库；汇总只增不减。
+            int ledgerPrompt = 0;
+            int ledgerCompletion = 0;
+            int ledgerCalls = 0;
+            if (ledger != null) {
+                List<UsageRecordDraft> snapshot = ledger.snapshot();
+                if (!snapshot.isEmpty()) {
+                    List<UsageRecordDraft> rows = new java.util.ArrayList<>(snapshot.size());
+                    for (UsageRecordDraft draft : snapshot) {
+                        int attempt = draft.attempt() > 0 ? draft.attempt() : run.attempt();
+                        rows.add(new UsageRecordDraft(draft.runId() == null ? run.runId() : draft.runId(),
+                                draft.userId() == null ? run.userId() : draft.userId(),
+                                draft.module() == null ? run.module() : draft.module(),
+                                draft.threadId() == null ? run.threadId() : draft.threadId(),
+                                draft.source(), draft.profile(), draft.model(),
+                                draft.promptTokens(), draft.completionTokens(), draft.totalTokens(),
+                                draft.durationMs(), draft.ok(), draft.fallbackIndex(),
+                                draft.errorKind(), attempt));
+                        ledgerPrompt += draft.promptTokens();
+                        ledgerCompletion += draft.completionTokens();
+                        ledgerCalls++;
+                    }
+                    tx.insertUsageRecords(rows);
+                    b.promptTokens(run.promptTokens() + ledgerPrompt)
+                            .completionTokens(run.completionTokens() + ledgerCompletion)
+                            .llmCalls(run.llmCalls() + ledgerCalls);
+                }
+            }
+            RunRecord updated = b.build();
+            List<RunEventDraft> terminal = terminalEvents(run, updated, termination, message);
+            if (!terminal.isEmpty()) {
+                List<Long> seqs = tx.appendEvents(lease.runId(), lease.owner(), lease.epoch(),
+                        run.attempt(), terminal);
+                if (!seqs.isEmpty()) {
+                    updated = RunRecord.builder(updated).lastSeq(seqs.get(seqs.size() - 1)).build();
+                }
+            }
+            tx.updateRun(updated);
             if (enqueue) {
                 RunDispatch.enqueue(tx, lease.runId(), delaySeconds);
             }
             return tx.findRun(lease.runId());
         });
+    }
+
+    /** 不可重试的强制错误码终态（W2 cursor_node_removed 等）。 */
+    public RunRecord fail(RunLease lease, RunErrorCode code, String errorMessage) {
+        Objects.requireNonNull(lease, "lease");
+        Objects.requireNonNull(code, "code");
+        return store.inTransaction(tx -> {
+            RunRecord run = tx.lockRun(lease.runId());
+            if (run == null || run.status() != RunStatus.RUNNING
+                    || !Objects.equals(run.leaseOwner(), lease.owner())
+                    || run.leaseEpoch() != lease.epoch()) {
+                throw new RunLeaseLostException(lease.runId(), lease.owner(), lease.epoch());
+            }
+            Instant now = tx.now();
+            String message = RunTexts.truncateErrorMessage(errorMessage);
+            RunStatus.RUNNING.assertTransitionTo(RunStatus.FAILED);
+            RunRecord updated = RunRecord.builder(run)
+                    .status(RunStatus.FAILED)
+                    .outcome(code.wire())
+                    .errorCode(code.wire())
+                    .errorMessage(message)
+                    .endedAt(now)
+                    .leaseOwner(null)
+                    .leaseExpiresAt(null)
+                    .build();
+            List<RunEventDraft> terminal = terminalEvents(run, updated,
+                    Events.RunTermination.INTERNAL_ERROR, message);
+            if (!terminal.isEmpty()) {
+                List<Long> seqs = tx.appendEvents(lease.runId(), lease.owner(), lease.epoch(),
+                        run.attempt(), terminal);
+                if (!seqs.isEmpty()) {
+                    updated = RunRecord.builder(updated).lastSeq(seqs.get(seqs.size() - 1)).build();
+                }
+            }
+            tx.updateRun(updated);
+            return tx.findRun(lease.runId());
+        });
+    }
+
+    /**
+     * 终态事件（v2 §6.1）：失败先 error 再 done；成功/取消仅 done；
+     * 非终态（paused/重排 queued）不写终态事件。
+     */
+    private static List<RunEventDraft> terminalEvents(RunRecord before, RunRecord after,
+                                                      Events.RunTermination termination,
+                                                      String message) {
+        if (!after.status().isTerminal()) {
+            return List.of();
+        }
+        List<RunEventDraft> out = new java.util.ArrayList<>(2);
+        if (after.status() == RunStatus.FAILED || after.status() == RunStatus.CANCELLED) {
+            String text = message != null && !message.isEmpty()
+                    ? message : (after.errorCode() == null ? after.outcome() : after.errorCode());
+            String code = after.errorCode();
+            out.add(new RunEventDraft("error",
+                    Events.dataJson(new Events.ErrorEvent(text, code))));
+        }
+        out.add(new RunEventDraft("done",
+                Events.dataJson(new Events.DoneEvent(after.threadId(), termination))));
+        return out;
     }
 
     // ── cancel ──────────────────────────────────────────────────────
