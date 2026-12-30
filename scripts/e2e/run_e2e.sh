@@ -2,8 +2,10 @@
 # W6 e2e 全套编排（CI 真 MySQL 8 + Redis 7 + RabbitMQ 3）：
 #  1) 消息树 e2e（memory 后端 + mock_llm.py / tree_check.py，需 pip 安装 httpx/fastapi/uvicorn）
 #  2) queue 模式 run 协议两档 live（RUN_LIVE_STREAM=redis-stream 与 off）
-#  3) 真 SIGTERM drain（独立 worker 进程，慢 LLM 在途 → 让出 queued → 新 worker 续跑成功）
-#  4) 真进程接管 fencing（T1 kill -9 / T15 SIGSTOP 僵尸 + SIGCONT 零迟到写入）
+#  3) T3 独立 Python 抓流 Oracle（off 双实例断线重连 + live 归一 + 直读 run_events）
+#  4) 真 SIGTERM drain（独立 worker 进程，慢 LLM 在途 → 让出 queued → 新 worker 续跑成功）
+#  5) T20 真长工具 SIGTERM drain（MCP slow_sleep 在途 → 协作中止 → cursor.next 续跑）
+#  6) 真进程接管 fencing（T1 kill -9 / T15 SIGSTOP 僵尸 + SIGCONT 零迟到写入 + 工具计数）
 # 可用 E2E_SKIP_TREE=1 / E2E_SKIP_QUEUE=1 跳过对应段（本地无中间件时用）。
 set -euo pipefail
 
@@ -65,7 +67,7 @@ wait_http "http://127.0.0.1:$MOCK_STDLIB_PORT/health"
 
 TREE_PORT="${E2E_TREE_PORT:-18080}"
 if [ "${E2E_SKIP_TREE:-0}" != "1" ]; then
-  echo "[e2e] 1/4 消息树 e2e（memory 后端）"
+  echo "[e2e] 1/6 消息树 e2e（memory 后端）"
   MOCK_FASTAPI_PORT="${E2E_MOCK_FASTAPI_PORT:-19998}"
   "$PY" scripts/e2e/mock_llm.py "$MOCK_FASTAPI_PORT" > "$LOG_DIR/mock-llm.log" 2>&1 &
   MOCK_LLM_PID=$!
@@ -87,7 +89,7 @@ else
 fi
 
 if [ "${E2E_SKIP_QUEUE:-0}" != "1" ]; then
-  echo "[e2e] 2/4 queue 模式 run 协议两档 live"
+  echo "[e2e] 2/6 queue 模式 run 协议两档 live"
   MYSQL_HOST="${CHECKPOINTER_MYSQL_HOST:-127.0.0.1}"
   MYSQL_PORT="${CHECKPOINTER_MYSQL_PORT:-3306}"
   MYSQL_USER="${CHECKPOINTER_MYSQL_USER:-root}"
@@ -122,8 +124,13 @@ if [ "${E2E_SKIP_QUEUE:-0}" != "1" ]; then
     "$JAVA" -jar "$MEM_JAR" --server.port=18082 > "$LOG_DIR/app-off.log" 2>&1 &
   APP_OFF_PID=$!
   PIDS+=("$APP_OFF_PID")
+  env "${common_env[@]}" RUN_LIVE_STREAM=off \
+    "$JAVA" -jar "$MEM_JAR" --server.port=18083 > "$LOG_DIR/app-off-b.log" 2>&1 &
+  APP_OFF_B_PID=$!
+  PIDS+=("$APP_OFF_B_PID")
   wait_http "http://127.0.0.1:18081/health"
   wait_http "http://127.0.0.1:18082/health"
+  wait_http "http://127.0.0.1:18083/health"
 
   env "${common_env[@]}" RUN_LIVE_STREAM=redis-stream \
     RUN_WORKER_RELAY_ENABLED=true RUN_WORKER_MAINTENANCE_ENABLED=true \
@@ -141,17 +148,30 @@ if [ "${E2E_SKIP_QUEUE:-0}" != "1" ]; then
   kill -TERM "$WORKER_FAST_PID" 2>/dev/null || true
   wait "$WORKER_FAST_PID" 2>/dev/null || true
 
-  echo "[e2e] 3/4 真 SIGTERM drain"
+  echo "[e2e] 3/6 T3 独立 Python 抓流 Oracle"
+  "$PY" scripts/e2e/run_t3_oracle_e2e.py \
+    --base-url-off-a http://127.0.0.1:18082 \
+    --base-url-off-b http://127.0.0.1:18083 \
+    --base-url-live http://127.0.0.1:18081 \
+    --worker-jar "$MEM_JAR"
+
+  echo "[e2e] 4/6 真 SIGTERM drain（慢 LLM 在途）"
   "$PY" scripts/e2e/run_queue_sigterm_e2e.py --base-url http://127.0.0.1:18081 \
     --worker-jar "$MEM_JAR" --drain-timeout 2
 
-  echo "[e2e] 4/4 真进程接管 fencing（T1 kill -9 / T15 SIGSTOP）"
+  echo "[e2e] 5/6 T20 真长工具 SIGTERM drain"
+  "$PY" scripts/e2e/run_long_tool_drain_e2e.py --base-url http://127.0.0.1:18081 \
+    --base-url-off http://127.0.0.1:18082 \
+    --worker-jar "$MEM_JAR" --drain-timeout 2
+
+  echo "[e2e] 6/6 真进程接管 fencing（T1 kill -9 / T15 SIGSTOP + 工具计数）"
   "$PY" scripts/e2e/run_fencing_e2e.py --base-url http://127.0.0.1:18081 \
     --worker-jar "$MEM_JAR"
 
-  kill "$APP_LIVE_PID" "$APP_OFF_PID" 2>/dev/null || true
+  kill "$APP_LIVE_PID" "$APP_OFF_PID" "$APP_OFF_B_PID" 2>/dev/null || true
   wait "$APP_LIVE_PID" 2>/dev/null || true
   wait "$APP_OFF_PID" 2>/dev/null || true
+  wait "$APP_OFF_B_PID" 2>/dev/null || true
 else
   echo "[e2e] 跳过 queue 模式 e2e（E2E_SKIP_QUEUE=1）"
 fi

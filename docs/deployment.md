@@ -452,5 +452,6 @@ python scripts/e2e/tree_check.py --base-url http://127.0.0.1:8000
 - **发布与升级顺序**：见 [`docs/releasing.md`](releasing.md)——staging 消费者
   Gate 通过才允许打 tag；0.6.0 与 0.5.0 禁止同时接流量（先停旧 → 迁移 →
   起新 → 回滚反向），Central 制品不可撤回。
-- **e2e**：`scripts/e2e/run_e2e.sh` 覆盖消息树、queue 模式 live/off 两档与
-  真 SIGTERM drain（CI `e2e` job 带 MySQL/Redis/RabbitMQ 服务容器）。
+- **e2e**：`scripts/e2e/run_e2e.sh` 覆盖消息树、queue 模式 live/off 两档、
+  T3 独立 Python Oracle、真 SIGTERM drain（慢 LLM / T20 长工具）与 T1/T15
+  真进程接管 fencing（CI `e2e` job 带 MySQL/Redis/RabbitMQ 服务容器）。

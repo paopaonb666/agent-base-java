@@ -25,6 +25,50 @@ import urllib.request
 TERMINAL = {"succeeded", "failed", "cancelled", "resumed"}
 
 
+def mcp_env(count_file):
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mock_mcp_slow.py")
+    servers = {
+        "slow": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [script, count_file],
+            "timeout_seconds": 30,
+        }
+    }
+    return {
+        "MCP_ENABLED": "true",
+        "MCP_SERVERS_JSON": json.dumps(servers, separators=(",", ":")),
+        "TOOL_TIMEOUT_SECONDS": "25",
+    }
+
+
+def read_tool_events(path):
+    if not os.path.isfile(path):
+        return []
+    events = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                continue
+    return events
+
+
+def wait_tool_events(path, predicate, timeout=20.0):
+    deadline = time.time() + timeout
+    events = []
+    while time.time() < deadline:
+        events = read_tool_events(path)
+        if predicate(events):
+            return events
+        time.sleep(0.25)
+    raise SystemExit(f"[fencing-e2e] 工具计数未达预期：{events}")
+
+
 def request(method, url, body=None, user="alice", timeout=15.0):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -208,9 +252,15 @@ def t1_kill9_takeover(base, jar, log_dir):
 def t15_sigstop_zombie_fencing(base, jar, log_dir):
     run_id = create_run(base)
     log1_path = os.path.join(log_dir, "fencing-t15-worker1.log")
+    count_file = os.path.join(log_dir, "fencing-t15-tool-count.jsonl")
+    if os.path.exists(count_file):
+        os.remove(count_file)
+    # worker1 用 slowtool：慢 LLM 在返回 tool_call 前被 SIGSTOP（工具尚未发出）；
     # prefetch=1：worker1 持有初始消息未 ack 时不再接收新投递，避免 SIGSTOP 后
     # RabbitMQ 把接管重排的新消息轮询给冻结消费者而饿死 worker2。
-    worker1, log1 = start_worker(jar, "slow", worker_env(3, False, concurrency=1), log1_path)
+    worker1, log1 = start_worker(jar, "slowtool",
+                                 {**worker_env(3, False, concurrency=1), **mcp_env(count_file)},
+                                 log1_path)
     worker2 = None
     log2 = None
     try:
@@ -219,19 +269,30 @@ def t15_sigstop_zombie_fencing(base, jar, log_dir):
             raise SystemExit(f"[fencing-e2e] T15 claim 后 attempt 应为 1：{running}")
         time.sleep(1.0)
         os.kill(worker1.pid, signal.SIGSTOP)
-        worker2, log2 = start_worker(jar, "mock", worker_env(3, True),
+        worker2, log2 = start_worker(jar, "toolfast",
+                                     {**worker_env(3, True), **mcp_env(count_file)},
                                      os.path.join(log_dir, "fencing-t15-worker2.log"))
         final = wait_status(base, run_id, TERMINAL, timeout=45.0)
         if final.get("status") != "succeeded":
             raise SystemExit(f"[fencing-e2e] T15 接管后未成功：{final}")
         if final.get("attempt") != 2:
             raise SystemExit(f"[fencing-e2e] T15 接管后 attempt 应为 2：{final}")
+        tool_events = wait_tool_events(
+            count_file,
+            lambda evs: sum(1 for e in evs if e.get("event") == "start") == 1
+            and sum(1 for e in evs if e.get("event") == "end") == 1)
+        starts_before = sum(1 for e in tool_events if e.get("event") == "start")
+        ends_before = sum(1 for e in tool_events if e.get("event") == "end")
+        if starts_before != 1 or ends_before != 1:
+            raise SystemExit(f"[fencing-e2e] T15 外部工具计数异常：{tool_events}")
         before = collect_events(base, run_id)
         if not before or before[-1][0] != "done":
             raise SystemExit(f"[fencing-e2e] T15 接管后事件流缺少 done：{before}")
         done_count = sum(1 for name, _, _ in before if name == "done")
         if done_count != 1:
             raise SystemExit(f"[fencing-e2e] T15 done 应恰一次：{before}")
+        if not any(name == "tool_call" for name, _, _ in before):
+            raise SystemExit(f"[fencing-e2e] T15 事件流缺少 tool_call：{before}")
 
         os.kill(worker1.pid, signal.SIGCONT)
         wait_log(log1_path, "租约丢失", timeout=20.0)
@@ -242,8 +303,14 @@ def t15_sigstop_zombie_fencing(base, jar, log_dir):
         still = get_run(base, run_id)
         if still.get("status") != "succeeded":
             raise SystemExit(f"[fencing-e2e] T15 僵尸复活后状态变化：{still}")
+        after_tools = read_tool_events(count_file)
+        starts_after = sum(1 for e in after_tools if e.get("event") == "start")
+        ends_after = sum(1 for e in after_tools if e.get("event") == "end")
+        if starts_after != 1 or ends_after != 1:
+            raise SystemExit(
+                f"[fencing-e2e] T15 僵尸复活后外部工具计数变化（应只 B 的 1 次）：{after_tools}")
         print(f"[fencing-e2e] T15 OK SIGSTOP 接管 + SIGCONT fencing run={run_id} "
-              f"frames={len(before)}", flush=True)
+              f"frames={len(before)} tool_starts={starts_after} tool_ends={ends_after}", flush=True)
     finally:
         if worker1.poll() is None:
             try:

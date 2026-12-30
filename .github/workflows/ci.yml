@@ -272,7 +272,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install e2e Python deps
-        run: python -m pip install --quiet httpx fastapi uvicorn
+        run: python -m pip install --quiet httpx fastapi uvicorn pymysql
       - name: Build exec jars
         run: mvn -B -DskipTests package
       - name: Run e2e suite

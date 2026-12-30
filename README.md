@@ -169,19 +169,29 @@ java -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.logconsumer.LogCo
 
 ```bash
 # 全套（CI e2e job：真 MySQL 8 + Redis 7 + RabbitMQ 3；本地无中间件时可跳过对应段）
-python -m pip install httpx fastapi uvicorn
+python -m pip install httpx fastapi uvicorn pymysql
 bash scripts/e2e/run_e2e.sh
 E2E_SKIP_QUEUE=1 bash scripts/e2e/run_e2e.sh   # 仅消息树 e2e
 ```
 
 - `scripts/e2e/mock_llm.py` / `scripts/e2e/mock_llm_stdlib.py`：OpenAI 兼容 mock
-  LLM（stdlib 版支持 `slow` 模型用于 SIGTERM 在途测试）。
+  LLM（stdlib 版支持 `slow` 在途、`slowtool`/`toolfast`/`tool` 工具调用与
+  `role=tool` 后续文本，用于 T3/T15/T20）。
+- `scripts/e2e/mock_mcp_slow.py`：零依赖 MCP stdio mock（`sleep` 工具 +
+  start/end 计数文件），供长工具/僵尸 fencing 用例。
 - `scripts/e2e/tree_check.py`：消息树完整流程（分岔/重新生成/切换/删除恢复/导出/重启持久化）。
 - `scripts/e2e/run_protocol_e2e.py`：`POST /v1/runs` → `/events` SSE → 详情/用量/
   跨用户 404；支持 `--tier live|off`。
+- `scripts/e2e/run_t3_oracle_e2e.py`：T3 独立 Python 抓流 Oracle（off 双实例断线
+  重连 + `after_seq` 优先冲突 + live 归一 + 直读 MySQL `run_events` 比对）。
 - `scripts/e2e/run_queue_sigterm_e2e.py`：慢 LLM worker1 在途 → 真 SIGTERM →
   drain 让出 queued（attempt-1）→ worker2 续跑 succeeded（attempt 净不变）。
-- `scripts/e2e/run_e2e.sh`：串联以上全部（消息树 + 两档 live + SIGTERM drain）。
+- `scripts/e2e/run_long_tool_drain_e2e.py`：T20 真长工具（MCP `slow_sleep`）在途
+  SIGTERM → 工具协作中止（starts=2/ends=1）→ worker2 从 cursor.next 续跑成功。
+- `scripts/e2e/run_fencing_e2e.py`：T1 真 `kill -9` 接管 + T15 真 `SIGSTOP`
+  僵尸（工具前冻结）→ 接管 → `SIGCONT` 零迟到写入 + 外部工具计数仅 B 一次。
+- `scripts/e2e/run_e2e.sh`：串联以上全部 6 段（消息树 + 两档 live + T3 Oracle +
+  慢 LLM drain + 长工具 drain + 真进程接管 fencing）。
 - `scripts/e2e/e2e_mock_server.py`：确定性 SSE mock 服务（前端联调用）。
 
 ## 文档
