@@ -75,7 +75,7 @@ class FilesRoutesScanTest {
     @Test
     void rejectedUploadReturns400AndDoesNotSave() throws Exception {
         Settings settings = Settings.load(Map.of("ENV", "development"), null);
-        List<String> calls = new ArrayList<>();
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>();
         FilesRoutes routes = new FilesRoutes(runtime(settings, recordingStore(calls)), PASS_THROUGH_AUTH);
         AtomicReference<String> seenName = new AtomicReference<>();
         AtomicReference<byte[]> seenData = new AtomicReference<>();
@@ -98,7 +98,7 @@ class FilesRoutesScanTest {
     @Test
     void acceptedUploadProceedsToSave() throws Exception {
         Settings settings = Settings.load(Map.of("ENV", "development"), null);
-        List<String> calls = new ArrayList<>();
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>();
         FilesRoutes routes = new FilesRoutes(runtime(settings, recordingStore(calls)), PASS_THROUGH_AUTH);
         FilesRoutes.setUploadScanHook((filename, data) -> { });
         Map<String, Object> meta = routes.uploadFile("chat",
