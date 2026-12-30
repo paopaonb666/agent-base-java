@@ -150,14 +150,14 @@ services:
         condition: service_healthy
       logqueue:
         condition: service_healthy
-    command:
-      - sh
-      - -c
-      - >-
-        exec java
-        -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain
-        -cp /app/agent-base-memory-*-exec.jar
-        org.springframework.boot.loader.launch.PropertiesLauncher
+    # 镜像 ENTRYPOINT 固定为 `java -jar /app/agent-base-memory-exec.jar`（app 入口）；
+    # worker 必须覆盖 entrypoint（command 只会追加为 jar 参数，仍起 app）。
+    entrypoint:
+      - java
+      - -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.TaskWorkerMain
+      - -cp
+      - /app/agent-base-memory-exec.jar
+      - org.springframework.boot.loader.launch.PropertiesLauncher
     # 镜像默认 HEALTHCHECK 探 HTTP :8000/health；worker 不起 HTTP 服务，
     # 继承该检查会永远 unhealthy，显式禁用。
     healthcheck:
@@ -194,14 +194,13 @@ services:
         condition: service_healthy
       logqueue:
         condition: service_healthy
-    command:
-      - sh
-      - -c
-      - >-
-        exec java
-        -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.RunWorkerMain
-        -cp /app/agent-base-memory-*-exec.jar
-        org.springframework.boot.loader.launch.PropertiesLauncher
+    # 覆盖镜像 app ENTRYPOINT，真正运行 RunWorkerMain（而非再起一个 app）。
+    entrypoint:
+      - java
+      - -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.RunWorkerMain
+      - -cp
+      - /app/agent-base-memory-exec.jar
+      - org.springframework.boot.loader.launch.PropertiesLauncher
     stop_grace_period: 45s
     healthcheck:
       disable: true
