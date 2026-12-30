@@ -214,6 +214,19 @@ wait_http "http://127.0.0.1:19997/health" 30
 "${COMPOSE[@]}" up -d --no-build mysql redis logqueue app
 wait_http "http://127.0.0.1:8000/health" 150
 "${COMPOSE[@]}" up -d --no-build run-worker
+# 等 run-worker 真正声明队列并启动 consumer 后再建 run，避免首条 outbox 在队列创建前发布丢失。
+worker_ready=""
+for _ in $(seq 1 60); do
+  if "${COMPOSE[@]}" logs --no-color run-worker 2>&1 | grep -q "run-consumer: 已启动"; then
+    worker_ready=1
+    break
+  fi
+  sleep 1
+done
+if [ -z "$worker_ready" ]; then
+  echo "[docker-stop-e2e] 等待 run-worker consumer 就绪超时" >&2
+  exit 1
+fi
 
 thread_id="e2e-docker-stop-$(date +%s)"
 code="$(curl -s -o "$LOG_DIR/create.json" -w '%{http_code}' -X POST \
