@@ -67,7 +67,10 @@ public final class RunWorkerMain {
                 return 1;
             }
             RunService service = new RunService(store, settings);
-            RunFinalizer finalizer = new RunFinalizer(store);
+            final AgentRuntime runtimeRef = runtime;
+            RunFinalizer finalizer = new RunFinalizer(store, null,
+                    run -> io.github.paopaonb666.agentbase.extensions.taskqueue.TaskHandlers
+                            .dispatchCapture(runtimeRef, run), null);
             RunExecutor executor = new RunExecutor(store, service, settings, finalizer);
             String instanceId = "run-worker-" + UUID.randomUUID();
             RunWorker worker = new RunWorker(settings, runtime, service, executor,

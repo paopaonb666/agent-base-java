@@ -22,6 +22,96 @@ KEY_RE = re.compile(r"^([A-Z0-9_]+)=(.*)$")
 CONTRACT_REL = Path("contracts/env.contract.json")
 CATALOG_REL = Path("agent-base/src/main/java/io/github/paopaonb666/agentbase/core/config/EnvKeyCatalog.java")
 
+# 与默认值不同且能通过 Settings 校验的示例值（JSON/枚举/路径/URL/带范围校验的键）。
+SAMPLE_OVERRIDES = {
+    "ENV": "probe-invalid",
+    "AGENT_MODULES": "planner",
+    "AGENT_MODULE_PACKAGES": "io.github.paopaonb666.agentbase.modules",
+    "CORS_ORIGINS": "http://127.0.0.1:9999",
+    "RATE_LIMIT_PROTECTED_PREFIXES": "/probe/",
+    "IDEMPOTENCY_PROTECTED_PREFIXES": "/probe/",
+    "PLANNER_VERDICT": "llm",
+    "LLM_PROVIDER": "openai",
+    "LLM_API_KEY": "probe-key",
+    "LLM_BASE_URL": "http://127.0.0.1:1/v1",
+    "LLM_MODEL": "probe-model",
+    "LLM_FAST_BASE_URL": "http://127.0.0.1:1/v1",
+    "LLM_FAST_MODEL": "probe-fast-model",
+    "LLM_FAST_API_KEY": "probe-fast-key",
+    "LLM_FAST_PROVIDER": "openai",
+    "LLM_FALLBACKS": "[{\"model\":\"probe-model\",\"base_url\":\"http://127.0.0.1:1/v1\",\"api_key\":\"probe-key\"}]",
+    "MCP_SERVERS_JSON": "{\"probe\":{\"command\":\"echo\",\"args\":[\"hi\"]}}",
+    "CHECKPOINTER_BACKEND": "memory",
+    "TOOLKIT_ENABLED": "calculator",
+    "TOOL_FEWSHOT_PATH": "/probe/",
+    "SEARCH_ENGINE_PRIORITY": "probe-invalid",
+    "SEARCH_DDGS_BACKEND": "bing",
+    "TAVILY_API_KEY": "probe-tavily",
+    "MEMORY_PIPELINE_PROFILE": "all_main",
+    "MEMORY_BACKEND": "mysql",
+    "MEMORY_RECALL_MIN_SCORE": "0.25",
+    "MEMORY_DEDUP_SKIP_COSINE": "0.46",
+    "MEMORY_SALIENCE_EXEMPT_THRESHOLD": "0.45",
+    "MEMORY_COMPACTION_RATIO": "0.35",
+    "MEMORY_WEIGHT_VECTOR": "0.2",
+    "MEMORY_WEIGHT_KEYWORD": "0.15",
+    "MEMORY_WEIGHT_RECENCY": "0.07",
+    "MEMORY_WEIGHT_SALIENCE": "0.07",
+    "MEMORY_AUTH_SECRET": "probe-secret",
+    "MEMORY_AUTH_SECRETS": "probe-secret",
+    "LANGSMITH_API_KEY": "probe-key",
+    "LOG_QUEUE_BACKEND": "probe-invalid",
+    "LOG_QUEUE_URL": "amqp://guest:guest@127.0.0.1:1/%2F",
+    "TASK_QUEUE_BACKEND": "probe-invalid",
+    "TASK_QUEUE_URL": "amqp://guest:guest@127.0.0.1:1/%2F",
+    "TASK_QUEUE_TASK_TYPES": "ingest",
+    "TASK_QUEUE_RETRY_DELAYS_SECONDS": "30,120",
+    "RUN_EXECUTION_MODE": "queue",
+    "RUN_QUEUE_URL": "amqp://guest:guest@127.0.0.1:1/%2F",
+    "RUN_QUEUE_NAME": "agent-base.runs.probe",
+    "RUN_LIVE_STREAM": "off",
+    "REDIS_URL": "redis://127.0.0.1:1/1",
+    "REDIS_PASSWORD": "probe-secret",
+    "MYSQL_POOL_SIZE": "9",
+    "METRICS_TOKEN": "probe-token",
+    "HEALTH_PROBE_MODEL": "true",
+    "SCHEDULER_JOBS": "[]",
+    "RETENTION_ENABLED": "true",
+    "TOOL_FEWSHOT_MIN_SCORE": "0.5",
+    "TOOL_RETRY_BACKOFF_BASE_SECONDS": "0.25",
+    "TOOL_RETRY_BACKOFF_CAP_SECONDS": "9",
+    "USAGE_ENABLED": "false",
+    "USAGE_FLUSH_INTERVAL_MS": "250",
+    "USAGE_BATCH_SIZE": "77",
+    "USAGE_QUEUE_CAPACITY": "77",
+    "USAGE_WINDOW_SECONDS": "7",
+}
+
+# 已知仅 Python 侧消费/Java 侧显式忽略的键（不参与 Settings 快照变化断言）。
+IGNORED_LEGACY_KEYS = {"SEARCH_DDGS_BACKEND"}
+
+
+def sample_value(key: str, default: str) -> str:
+    if key in SAMPLE_OVERRIDES:
+        return SAMPLE_OVERRIDES[key]
+    d = (default or "").strip()
+    if d.lower() in ("true", "false"):
+        return "false" if d.lower() == "true" else "true"
+    if re.fullmatch(r"-?\d+", d):
+        return str(int(d) + 1)
+    if re.fullmatch(r"-?\d+\.\d+", d):
+        v = float(d)
+        if 0.0 <= v <= 1.0:
+            return f"{v / 2:.2f}" if v > 0 else "0.5"
+        return f"{v + 1.0:g}"
+    if d.startswith("["):
+        return "[]"
+    if d.startswith("{"):
+        return "{}"
+    if "://" in d or d.startswith("jdbc:"):
+        return "http://127.0.0.1:1/probe"
+    return "probe"
+
 
 def parse_env_example(path: Path) -> list[dict]:
     """解析 .env.example，返回按文件顺序排列的 entry 列表。"""
@@ -67,7 +157,13 @@ def build_contract(entries: list[dict]) -> dict:
             sec = {"name": e["section"], "entries": []}
             index[e["section"]] = sec
             sections.append(sec)
-        sec["entries"].append({"key": e["key"], "default": e["default"], "note": e["note"]})
+        sec["entries"].append({
+            "key": e["key"],
+            "default": e["default"],
+            "note": e["note"],
+            "sampleValue": sample_value(e["key"], e["default"]),
+            "consumedBySettings": e["key"] not in IGNORED_LEGACY_KEYS,
+        })
     return {
         "schemaVersion": 1,
         "source": ".env.example",
@@ -95,23 +191,23 @@ def build_catalog_java(entries: list[dict]) -> str:
     lines.append("import java.util.Set;")
     lines.append("")
     lines.append("/**")
-    lines.append(" * 环境变量键清单骨架（W0）。")
+    lines.append(" * 环境变量键清单（W0 骨架 → W5 带示例值）。")
     lines.append(" *")
     lines.append(" * <p>单一事实源为仓库根 {@code .env.example}；本文件与 {@code contracts/env.contract.json}")
     lines.append(" * 均由 {@code scripts/contracts/gen_env_catalog.py} 生成/校验，三方键集合必须一致。")
-    lines.append(" * 本单只提供键清单，不改 {@code Settings} 解析逻辑；W5 将把 Settings 装载改为由")
-    lines.append(" * 本 catalog 驱动（键 → 字段 + 解析器 + 示例值 + 默认值 + 条件必填），届时本骨架扩展为完整条目。")
+    lines.append(" * 每个条目携带与默认值不同、可驱动 {@code Settings.load} 的 {@code sampleValue}；")
+    lines.append(" * {@code consumedBySettings=false} 表示 Java 侧显式忽略的 Python 专属键。")
     lines.append(" */")
     lines.append("public final class EnvKeyCatalog {")
     lines.append("")
-    lines.append("    /** 一个环境变量键及其所属分节（按 .env.example 出现顺序）。 */")
-    lines.append("    public record Entry(String key, String section) {}")
+    lines.append("    /** 一个环境变量键、所属分节、示例值与是否由 Settings 消费。 */")
+    lines.append("    public record Entry(String key, String section, String sampleValue, boolean consumedBySettings) {}")
     lines.append("")
-    lines.append("    /** 全部键（按 .env.example 出现顺序；W5 改为带解析器的完整条目）。 */")
+    lines.append("    /** 全部键（按 .env.example 出现顺序）。 */")
     lines.append("    public static final List<Entry> ENTRIES = List.of(")
     for i, e in enumerate(entries):
         comma = "," if i < len(entries) - 1 else ""
-        lines.append(f"            new Entry({java_str(e['key'])}, {java_str(e['section'])}){comma}")
+        lines.append(f"            new Entry({java_str(e['key'])}, {java_str(e['section'])}, {java_str(sample_value(e['key'], e['default']))}, {str(e['key'] not in IGNORED_LEGACY_KEYS).lower()}){comma}")
     lines.append("    );")
     lines.append("")
     lines.append("    /** 全部键名集合（保持 .env.example 顺序）。 */")

@@ -155,10 +155,16 @@ public final class CompactionService implements AutoCloseable {
         if (!inFlight.add(threadId)) {
             return;
         }
+        String module = io.github.paopaonb666.agentbase.core.ThreadId.tryParse(threadId) == null
+                ? "chat" : io.github.paopaonb666.agentbase.core.ThreadId.tryParse(threadId).module();
+        io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution usageAttr =
+                new io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution(
+                        null, config.userId(), module, threadId, "compaction", 0, null);
         try {
             executor.execute(() -> {
                 try {
-                    compactOnce(threadId);
+                    io.github.paopaonb666.agentbase.core.llm.UsageContext.run(usageAttr,
+                            () -> compactOnce(threadId));
                 } catch (Exception e) {
                     // 评估失败安全（绝不影响对话主链路）；放弃可观测。
                     abandonedRounds.incrementAndGet();

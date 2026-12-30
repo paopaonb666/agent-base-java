@@ -316,3 +316,46 @@ CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
 CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
 mvn -B verify
 ```
+
+## W5 后
+
+> 采集时间：2026-12-30；工作树含 W5 改动（LlmCallObserver/UsageRecorder 计量、Compaction/memory_capture 归属、MySqlPools socketTimeout/关池顺序、EnvKeyCatalog sampleValue 逐键门禁与 TOOL_*/LANGSMITH_* 配置补齐）；本地 JDK 21.0.3 + Maven 3.9.6 `mvn.cmd`。
+> 真 MySQL 8 集成测试：临时 MySQL 8.0.43（端口 3307，库 `agent_base_test`），`CHECKPOINTER_MYSQL_*` + `REQUIRE_MYSQL_IT=true` 运行；`mvn -B verify` 含全部 26 个 MySQL 8 集成用例（0 skipped）。
+
+| 项 | W4 后 | W5 后 | 变化 |
+|---|---|---|---|
+| `mvn -B verify` 耗时 | 110 s | 112 s（01:50 min，含 MySQL 8 集成测试） | +2 s |
+| `agent-base` tests | 1233 | 1252 | +19（W5 新增/扩展用例） |
+| `agent-base-memory` tests | 247 | 247 | 0 |
+| 合计 tests / skipped | 1480 / 0 | **1499 / 0** | +19 |
+| JaCoCo LINE `agent-base` | 16287/19579 = 0.8319 | 16723/20029 = **0.8349** | 覆盖率门（0.78）通过 |
+| JaCoCo BRANCH `agent-base` | 7572/10513 = 0.7203 | 7795/10768 = **0.7239** | — |
+| JaCoCo LINE `agent-base-memory` | 3406/4140 = 0.8227 | 3406/4140 = **0.8227** | 未改动 memory 模块 |
+| `core.run` LINE / BRANCH | 2311/2728 = 0.8471 / 807/1157 = 0.6975 | 2318/2743 = **0.8451** / 809/1169 = **0.6920** | W5 仅加 `insertUsageRecords` 默认/实现；W6 门禁前需补测 |
+| HTTP 端点 | 54 | **54**（W5 不新增端点） | `/health` 增 `usage` 组件；`/metrics` 增 usage recorder 指标 |
+| `.env.example` 有效键 | 220 | **225**（+5 `USAGE_*`） | `contracts/env.contract.json` 同步，`gen_env_catalog.py --check` OK |
+| SSE 事件类型 | 9 | **9**（W5 不改事件） | `contracts/events.schema.json` 不变 |
+| `CoreStoreDdl` 迁移 | 0011–0015 | **0011–0015**（W5 不改迁移） | 真 MySQL 迁移测试保持通过 |
+
+W5 新增/扩展测试实测（surefire）：
+
+- `LlmCallObserverTest` 5（每候选计时/ok/errorKind/fallbackIndex/双计防护）、`UsageRecorderTest` 5（批刷/队列满丢弃/失败降级/窗口自愈/close drain）、`TaskHandlersCaptureTest` 3（memory_capture source 与 dispatchCapture 队列/本地分支）、`CompactionUsageSourceTest` 1（compaction source 归属）、`SettingsUsageTest` 2、`EnvKeyCatalogParameterizedTest` 2（225 键 sampleValue 逐键消费 + 非默认示例值）、`RunsRoutesTest` +1（签名身份用量隔离）、`MySqlPoolsConfigTest` 扩展 socketTimeout/closeAll 断言
+- 真 MySQL 8 集成测试 26 用例（W5 未新增 IT，沿用 W1–W4 的 11 + 4 + 3 + 4 + 4）
+
+W5 新增命令：
+
+```bash
+# W5 计量/配置定向测试
+mvn -B -pl agent-base -am -Dtest='LlmCallObserverTest,UsageRecorderTest,TaskHandlersCaptureTest,CompactionUsageSourceTest,SettingsUsageTest,EnvKeyCatalogParameterizedTest,MySqlPoolsConfigTest' \
+  -Dsurefire.failIfNoSpecifiedTests=false -Djacoco.skip=true test
+
+# env 契约生成校验
+python scripts/contracts/gen_env_catalog.py --check
+
+# W5 全量验证（含真 MySQL 8 集成测试 + JaCoCo 门）
+CHECKPOINTER_MYSQL_HOST=127.0.0.1 CHECKPOINTER_MYSQL_PORT=3307 \
+CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
+CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
+mvn -B verify
+```
+

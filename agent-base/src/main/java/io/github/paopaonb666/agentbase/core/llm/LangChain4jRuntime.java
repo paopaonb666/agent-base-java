@@ -65,6 +65,8 @@ public final class LangChain4jRuntime implements ModelRuntime {
     private final double tokenFactor;
     /** #340：档位标识（"main"/"fast"）——estimated_input 对账指标的分面之一。 */
     private final String profile;
+    /** W5：每次真实 provider 尝试的观测回调（可空；实现不得抛异常）。 */
+    private final LlmCallObserver observer;
 
     /**
      * @param chatModel         非流式客户端（单次调用 + 流式不可用时的回退）
@@ -131,6 +133,21 @@ public final class LangChain4jRuntime implements ModelRuntime {
                               double tokenFactor,
                               BiConsumer<String, TokenUsage> usageSink,
                               String profile) {
+        this(chatModel, streamingModel, modelName, toolSafeStreaming, contextWindowTokens,
+                streamIdleMillis, tokenFactor, usageSink, profile, null);
+    }
+
+    /** W5 canonical 构造：额外携带 LlmCallObserver（每次真实 provider 尝试计时/ok/fallbackIndex）。 */
+    public LangChain4jRuntime(ChatModel chatModel,
+                              StreamingChatModel streamingModel,
+                              String modelName,
+                              boolean toolSafeStreaming,
+                              int contextWindowTokens,
+                              long streamIdleMillis,
+                              double tokenFactor,
+                              BiConsumer<String, TokenUsage> usageSink,
+                              String profile,
+                              LlmCallObserver observer) {
         this.chatModel = Objects.requireNonNull(chatModel, "chatModel is required");
         this.streamingModel = streamingModel;
         this.modelName = Objects.requireNonNull(modelName, "modelName is required");
@@ -140,6 +157,35 @@ public final class LangChain4jRuntime implements ModelRuntime {
         this.tokenFactor = tokenFactor > 0 ? tokenFactor : 1.0;
         this.usageSink = usageSink == null ? ModelRuntime.noopUsageSink() : usageSink;
         this.profile = profile == null || profile.isBlank() ? "main" : profile;
+        this.observer = observer;
+    }
+
+    private void notifyObserver(long startNanos, TokenUsage usage, boolean ok, String errorKind) {
+        if (observer == null || LlmCallScope.innerSuppressed()) {
+            return;
+        }
+        long durationMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+        int input = usage == null || usage.inputTokenCount() == null ? 0 : usage.inputTokenCount();
+        int output = usage == null || usage.outputTokenCount() == null ? 0 : usage.outputTokenCount();
+        try {
+            observer.onCallEnd(new LlmCallEnd(modelName, profile, input, output, durationMs,
+                    ok, LlmCallScope.fallbackIndex(), errorKind));
+        } catch (RuntimeException ignored) {
+            // 计量只记不拦。
+        }
+    }
+
+    private static String errorKind(Throwable e) {
+        if (e instanceof StreamStalledException) {
+            return "stream_stalled";
+        }
+        if (e instanceof java.util.concurrent.TimeoutException) {
+            return "timeout";
+        }
+        if (e instanceof InterruptedException || (e != null && e.getCause() instanceof InterruptedException)) {
+            return "interrupted";
+        }
+        return "error";
     }
 
     /** #340：估算修正系数（透明面，Graphs/ExecuteNode 等取值点经 ctx.llm() 读取）。 */
@@ -181,15 +227,18 @@ public final class LangChain4jRuntime implements ModelRuntime {
 
     @Override
     public AiMessage invoke(List<ChatMessage> messages) {
+        long started = System.nanoTime();
         ChatResponse response;
         try {
             response = chatModel.chat(messages);
         } catch (RuntimeException e) {
             // X6：失败调用同样计次（token 按 0 记）。
             usageSink.accept(modelName, null);
+            notifyObserver(started, null, false, errorKind(e));
             throw e;
         }
         usageSink.accept(modelName, response.tokenUsage());
+        notifyObserver(started, response.tokenUsage(), true, null);
         // 窗口压力观测：与 usage 记账同一时刻发射 estimated_input（attempt
         // 级 1:1）。core/llm → core/context 单向软引用在此登记为有意（FQN
         // 直引，不 import）：估算口径单源在 ContextEngine（estimateInputTokens
@@ -238,6 +287,7 @@ public final class LangChain4jRuntime implements ModelRuntime {
                 .messages(messages)
                 .parameters(ChatRequestParameters.builder().toolSpecifications(tools).build())
                 .build();
+        long started = System.nanoTime();
         CompletableFuture<ChatResponse> done = new CompletableFuture<>();
         StringBuilder deltas = new StringBuilder();
         // #74：流式 idle 看门狗——provider 半途停止发 delta 且不断连接时，
@@ -278,6 +328,7 @@ public final class LangChain4jRuntime implements ModelRuntime {
             });
         } catch (RuntimeException e) {
             usageSink.accept(modelName, null);
+            notifyObserver(started, null, false, errorKind(e));
             throw e;
         }
         ChatResponse response;
@@ -285,6 +336,7 @@ public final class LangChain4jRuntime implements ModelRuntime {
             response = awaitResponse(done, lastActivity);
         } catch (RuntimeException e) {
             usageSink.accept(modelName, null);
+            notifyObserver(started, null, false, errorKind(e));
             throw e;
         } finally {
             // 出口置位（成功/异常两路都覆盖）：done 完成前的 delta 都已合法
@@ -297,6 +349,7 @@ public final class LangChain4jRuntime implements ModelRuntime {
                 ? List.of()
                 : aggregated.toolExecutionRequests();
         usageSink.accept(modelName, response.tokenUsage());
+        notifyObserver(started, response.tokenUsage(), true, null);
         // 窗口压力观测：与 usage 记账同时刻发射（口径与 core/llm →
         // core/context 软引用说明见 invoke 内注释）；messages 形参就是
         // 最终输入列表（调用方已过上下文引擎修剪）。
@@ -358,6 +411,7 @@ public final class LangChain4jRuntime implements ModelRuntime {
     private AiMessage nonStreamFallback(List<ChatMessage> messages,
                                         List<ToolSpecification> tools,
                                         Consumer<String> onDelta) {
+        long started = System.nanoTime();
         ChatResponse response;
         try {
             response = tools.isEmpty()
@@ -368,6 +422,7 @@ public final class LangChain4jRuntime implements ModelRuntime {
                             .build());
         } catch (RuntimeException e) {
             usageSink.accept(modelName, null);
+            notifyObserver(started, null, false, errorKind(e));
             throw e;
         }
         AiMessage message = response.aiMessage();
@@ -375,6 +430,7 @@ public final class LangChain4jRuntime implements ModelRuntime {
             onDelta.accept(message.text());
         }
         usageSink.accept(modelName, response.tokenUsage());
+        notifyObserver(started, response.tokenUsage(), true, null);
         // 窗口压力观测：非流式回退同样是真实调用，同时刻发射保持 attempt
         // 级 1:1——缺了这里，快档工具轮（回退的高频形态）将缺失窗口压力样本。
         int estimatedInput = io.github.paopaonb666.agentbase.core.context.ContextEngine

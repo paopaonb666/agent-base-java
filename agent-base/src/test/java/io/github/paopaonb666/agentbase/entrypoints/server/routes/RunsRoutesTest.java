@@ -397,6 +397,58 @@ class RunsRoutesTest {
     }
 
     @Test
+    void signedIdentityUsageEndpointsOnlyReturnCurrentUserRows() {
+        io.github.paopaonb666.agentbase.core.config.Secret secret =
+                io.github.paopaonb666.agentbase.core.config.Secret.of("s3cret");
+        settings.memory.authSecret = secret;
+        AuthBackends.HmacHeaderAuth auth = new AuthBackends.HmacHeaderAuth();
+        // 用同一个 mock runtime 重建（settings/runStore/modules 同 setUp）
+        AgentRuntime rt = mock(AgentRuntime.class);
+        when(rt.settings()).thenReturn(settings);
+        when(rt.runStore()).thenReturn(store);
+        when(rt.modules()).thenReturn(Map.of("chat", mock(AgentModule.class)));
+        final RunsRoutes signed = new RunsRoutes(rt, auth);
+        String ts = String.valueOf(java.time.Instant.now().getEpochSecond());
+        String nonce1 = "n1-" + System.nanoTime();
+        String nonce2 = "n2-" + System.nanoTime();
+        String sig1 = AuthBackends.HmacHeaderAuth.hmacSha256Hex("s3cret", "u1\n" + ts + "\n" + nonce1);
+        String sig2 = AuthBackends.HmacHeaderAuth.hmacSha256Hex("s3cret", "u2\n" + ts + "\n" + nonce2);
+        // 未签名 → 401
+        assertEquals(401, expectHttp(401, () -> signed.createRun(req("chat", "s1", "m"),
+                null, null, null, null)).status());
+        String run1 = (String) signed.createRun(req("chat", "s1", "m"), "u1", sig1, ts, nonce1)
+                .getBody().get("run_id");
+        String run2 = (String) signed.createRun(req("chat", "s2", "m"), "u2", sig2, ts, nonce2)
+                .getBody().get("run_id");
+        store.inTransaction(tx -> {
+            tx.insertUsageRecords(List.of(
+                    new io.github.paopaonb666.agentbase.core.run.UsageRecordDraft(
+                            run1, "u1", "chat", "chat:s1", "run", "main", "m", 5, 5, 10,
+                            10, true, 0, null, 1),
+                    new io.github.paopaonb666.agentbase.core.run.UsageRecordDraft(
+                            run2, "u2", "chat", "chat:s2", "run", "main", "m", 9, 9, 18,
+                            10, true, 0, null, 1)));
+            return null;
+        });
+        String ts2 = String.valueOf(java.time.Instant.now().getEpochSecond());
+        String n3 = "n3-" + System.nanoTime();
+        String sig3 = AuthBackends.HmacHeaderAuth.hmacSha256Hex("s3cret", "u1\n" + ts2 + "\n" + n3);
+        Map<String, Object> usage = signed.usage(null, null, null, null, "u1", sig3, ts2, n3);
+        List<?> items = (List<?>) usage.get("items");
+        assertEquals(1, items.size());
+        assertEquals(run1, ((Map<?, ?>) items.get(0)).get("run_id"));
+        // 越权：u1 签名查 u2 的 run usage → 404 掩蔽
+        String n4 = "n4-" + System.nanoTime();
+        String sig4 = AuthBackends.HmacHeaderAuth.hmacSha256Hex("s3cret", "u1\n" + ts2 + "\n" + n4);
+        assertEquals(404, expectHttp(404, () -> signed.runUsage(run2, "u1", sig4, ts2, n4)).status());
+        // 正确属主：u2 查自己的 run usage → 1 条
+        String n5 = "n5-" + System.nanoTime();
+        String sig5 = AuthBackends.HmacHeaderAuth.hmacSha256Hex("s3cret", "u2\n" + ts2 + "\n" + n5);
+        assertEquals(1, ((List<?>) signed.runUsage(run2, "u2", sig5, ts2, n5)
+                .get("items")).size());
+    }
+
+    @Test
     void usageDailyBucketsRespectTimezoneDayBoundary() {
         store.inTransaction(tx -> {
             tx.insertUsageRecords(List.of(

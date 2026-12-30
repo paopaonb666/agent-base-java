@@ -88,6 +88,17 @@ public final class MemoryRunStore implements RunStore {
     }
 
     @Override
+    public void insertUsageRecords(List<UsageRecordDraft> records) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        inTransaction(tx -> {
+            tx.insertUsageRecords(records);
+            return null;
+        });
+    }
+
+    @Override
     public Optional<RunInput> findRunInput(String runId) {
         return read(() -> Optional.ofNullable(state.inputs.get(runId)));
     }

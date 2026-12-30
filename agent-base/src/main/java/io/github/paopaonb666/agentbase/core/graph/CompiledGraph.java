@@ -679,6 +679,14 @@ public final class CompiledGraph {
                 return execCtx;
             }
         };
+        io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution usageAttr = execCtx == null
+                ? null
+                : new io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution(
+                        execCtx.runId(), execCtx.run().userId(), execCtx.run().module(),
+                        execCtx.threadId(), "run", execCtx.attempt(),
+                        execCtx.ledger()::record);
+        io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution previousUsage =
+                io.github.paopaonb666.agentbase.core.llm.UsageContext.bind(usageAttr);
         try {
             Map<String, Object> update = node.apply(state, ctx);
             return update == null ? Map.of() : update;
@@ -693,6 +701,8 @@ public final class CompiledGraph {
             }
             throw new IllegalStateException(
                     "节点执行失败[node=" + nodeName + "]: " + e.getMessage(), e);
+        } finally {
+            io.github.paopaonb666.agentbase.core.llm.UsageContext.restore(previousUsage);
         }
     }
 

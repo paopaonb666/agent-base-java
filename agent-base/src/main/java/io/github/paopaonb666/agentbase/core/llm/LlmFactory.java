@@ -57,6 +57,13 @@ public final class LlmFactory {
      *         流量）。分流决策由调用方按 {@code LLM_FAST_*} 是否配置做出。
      */
     public static ModelRuntime buildLlm(Settings settings, String profile, BiConsumer<String, TokenUsage> usageSink) {
+        return buildLlm(settings, profile, usageSink, null);
+    }
+
+    /** W5：携带 LlmCallObserver 的 buildLlm（每次真实 provider 尝试计时/ok/fallbackIndex）。 */
+    public static ModelRuntime buildLlm(Settings settings, String profile,
+                                        BiConsumer<String, TokenUsage> usageSink,
+                                        LlmCallObserver observer) {
         if (!PROFILES.contains(profile)) {
             throw new IllegalArgumentException(
                     "unknown llm profile '%s'; expected '%s'".formatted(profile, String.join("' or '", PROFILES)));
@@ -124,7 +131,8 @@ public final class LlmFactory {
             // "fast"（分面跟调用方声明的档位走，不跟实际生效的配置走）。
             return buildOpenAiRuntime(baseUrl, apiKey, model, timeout,
                     toolSafeStreaming, contextWindowTokens,
-                    (long) (settings.llm.streamIdleSeconds * 1000), tokenFactor, usageSink, profile);
+                    (long) (settings.llm.streamIdleSeconds * 1000), tokenFactor, usageSink, profile,
+                    observer);
         } catch (RuntimeException exc) {
             // 客户端构造失败（典型：完全没有任何 API key）转成可操作的
             // SettingsError，而不是泄漏 langchain4j 的原始异常——对应 Python
@@ -144,7 +152,7 @@ public final class LlmFactory {
                                                          boolean toolSafeStreaming, int contextWindowTokens,
                                                          long streamIdleMillis, double tokenFactor,
                                                          BiConsumer<String, TokenUsage> usageSink,
-                                                         String profile) {
+                                                         String profile, LlmCallObserver observer) {
         OpenAiChatModel chat = OpenAiChatModel.builder()
                 .baseUrl(baseUrl)
                 .apiKey(apiKey)
@@ -160,7 +168,7 @@ public final class LlmFactory {
                 .timeout(timeout)
                 .build();
         return new LangChain4jRuntime(chat, streaming, model, toolSafeStreaming,
-                contextWindowTokens, streamIdleMillis, tokenFactor, usageSink, profile);
+                contextWindowTokens, streamIdleMillis, tokenFactor, usageSink, profile, observer);
     }
 
     /**
@@ -170,6 +178,13 @@ public final class LlmFactory {
      * 报 SettingsError（构造期 fail-fast，运行期不再探测配置）。
      */
     public static List<ModelRuntime> buildFallbacks(Settings settings, BiConsumer<String, TokenUsage> usageSink) {
+        return buildFallbacks(settings, usageSink, null);
+    }
+
+    /** W5：携带 LlmCallObserver 的 fallback 链构建。 */
+    public static List<ModelRuntime> buildFallbacks(Settings settings,
+                                                    BiConsumer<String, TokenUsage> usageSink,
+                                                    LlmCallObserver observer) {
         if (settings.llm.fallbacks.isEmpty()) {
             return List.of();
         }
@@ -192,7 +207,7 @@ public final class LlmFactory {
                         java.time.Duration.ofMillis((long) (settings.llm.mainTimeoutSeconds * 1000)),
                         false, spec.maxContextTokens(),
                         (long) (settings.llm.streamIdleSeconds * 1000),
-                        settings.llm.tokenFactor, usageSink, "main"));
+                        settings.llm.tokenFactor, usageSink, "main", observer));
             } catch (RuntimeException exc) {
                 throw new Settings.SettingsError(
                         "LLM_FALLBACKS[%d] client build failed: %s".formatted(i, exc.getMessage()));

@@ -152,7 +152,7 @@ public final class CliMain {
         try {
             Observability.setupLogging(settings.observability.logJson,
                     runtime.logQueue() == null ? null : runtime.logQueue().appender());
-            Observability.logTracingConfig();
+            Observability.logTracingConfig(settings);
             String threadId = threadIdArg != null ? threadIdArg
                     : UUID.randomUUID().toString().replace("-", "").substring(0, 12);
             final int[] exit = {0};

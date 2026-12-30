@@ -9,7 +9,7 @@
 |---|---|---|
 | `openapi.yaml` | HTTP 路径/方法/参数名/响应码/流式标注（`x-produces`）；W4 补齐 `/v1/runs*`、`/v1/usage` 核心资源严格 schema（`components.schemas`：Run/RunList/RunEvent/Usage 等） | `ContractsOpenApiCoverageTest`（agent-base，Spring `RequestMappingHandlerMapping` 反射双向覆盖）+ `OpenApiStrictLintTest`（核心资源递归 lint：任意嵌套 required 列全 + `additionalProperties: false` + 禁组合子）+ `agent-base-memory` 的全量覆盖测试（含 `/v1/memory*`） |
 | `events.schema.json` | SSE 封闭事件集（W0：8 类型；W4：新增 `run` 事件、`done`/`error` 可选 `run_id`、`error.code` 增 `run_conflict`）严格 JSON Schema（draft 2020-12） | `EventsSchemaTest`（逐类型/枚举校验 `Events.dataJson` 真实序列化结果） |
-| `env.contract.json` | 从 `.env.example` 提取的 220 个有效键（W1 +5 `RUN_*`；W2 +`RUN_HEARTBEAT_SECONDS`；W3 +15 队列/worker/维护；W4 +5 live/SSE/裁剪）（分节 + default + note） | `EnvContractTest`（`.env.example` ↔ 本文件 ↔ `EnvKeyCatalog` 三向相等） |
+| `env.contract.json` | 从 `.env.example` 提取的 225 个有效键（W1 +5 `RUN_*`；W2 +`RUN_HEARTBEAT_SECONDS`；W3 +15 队列/worker/维护；W4 +5 live/SSE/裁剪；W5 +5 `USAGE_*`）（分节 + default + note + sampleValue + consumedBySettings） | `EnvContractTest`（`.env.example` ↔ 本文件 ↔ `EnvKeyCatalog` 三向相等）+ `EnvKeyCatalogParameterizedTest`（逐键 sampleValue 驱动 Settings 断言） |
 
 `events.md` 说明 SSE 帧格式、事件清单、跨视图切换与 `after_seq` 规则；`EnvKeyCatalog` 位于
 `agent-base/src/main/java/io/github/paopaonb666/agentbase/core/config/EnvKeyCatalog.java`（W5 将改为由它驱动 `Settings` 装载）。

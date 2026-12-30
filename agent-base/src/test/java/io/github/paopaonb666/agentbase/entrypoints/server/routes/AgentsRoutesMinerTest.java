@@ -495,6 +495,9 @@ class AgentsRoutesMinerTest {
         assertNotNull(invoke(routes, "chat", new AgentsRoutes.InvokeRequest(
                 "第一问", "att2", List.of("f1"), "chat", null), "u1"));
         assertTrue(chat.entered.await(5, TimeUnit.SECONDS));
+        // 等首轮异步 run 真正注销线程句柄，避免紧接着的 regenerate 撞上 THREAD_BUSY 竞态。
+        awaitUntil(() -> io.github.paopaonb666.agentbase.core.graph.RunRegistry.lookup("chat:att2") == null,
+                5000);
         chat.entered = new CountDownLatch(1);
 
         assertNotNull(invoke(routes, "chat", new AgentsRoutes.InvokeRequest(

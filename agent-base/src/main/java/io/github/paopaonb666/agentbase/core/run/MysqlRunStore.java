@@ -183,6 +183,17 @@ public final class MysqlRunStore implements RunStore {
     }
 
     @Override
+    public void insertUsageRecords(List<UsageRecordDraft> records) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        inTransaction(tx -> {
+            tx.insertUsageRecords(records);
+            return null;
+        });
+    }
+
+    @Override
     public Optional<RunInput> findRunInput(String runId) {
         return inTransaction(tx -> {
             try (PreparedStatement ps = tx.connection().prepareStatement(

@@ -370,6 +370,11 @@ public class SystemRoutes {
         }
         // Run 引擎组件（W3 v3 §6.3）：仅引擎启动后出现（inline 无引擎线程则缺席）。
         components.putAll(io.github.paopaonb666.agentbase.core.run.RunHealth.healthComponents());
+        // W5：usage 组件窗口化健康（丢弃/刷盘停滞窗口内才 degraded，波动过去自愈）。
+        if (runtime != null && runtime.usageRecorder() != null
+                && runtime.usageRecorder().enabled()) {
+            components.put("usage", runtime.usageRecorder().healthy() ? "ok" : "degraded");
+        }
         // 池水位（#81）：有界池家族的运行计数——工具池（在飞/排队/泄漏累计）、
         // Background 队列。观测数值段，不参与 ok/degraded 判定（与 snapshot
         // debt 同哲学：数值是排障线索，不是健康语义）。
@@ -427,6 +432,9 @@ public class SystemRoutes {
                 + Metrics.locks().render()
                 + io.github.paopaonb666.agentbase.core.storage.MySqlPools.renderMetrics()
                 + io.github.paopaonb666.agentbase.core.run.RunHealth.renderMetrics();
+        if (runtime != null && runtime.usageRecorder() != null) {
+            body += runtime.usageRecorder().renderMetrics();
+        }
         if (runtime != null && runtime.logQueue() != null) {
             runtime.logQueue().refreshDepth();
             body += runtime.logQueue().renderMetrics(false);

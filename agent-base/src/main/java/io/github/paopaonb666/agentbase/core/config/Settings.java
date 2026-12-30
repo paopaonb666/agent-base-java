@@ -156,6 +156,7 @@ public final class Settings {
     public final IdempotencySettings idempotency = new IdempotencySettings();
     public final TaskQueueSettings taskQueue = new TaskQueueSettings();
     public final RunSettings run = new RunSettings();
+    public final UsageSettings usage = new UsageSettings();
     public final MysqlPoolSettings mysqlPool = new MysqlPoolSettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
@@ -299,6 +300,29 @@ public final class Settings {
         public String toolApprovalMode = "off";
         /** 审批决定的有效期（秒；0 = 不过期）。 */
         public long toolApprovalTimeoutSeconds = 600;
+        /** 工具韧性层（ADR-009）：瞬时错误指数退避重试开关。 */
+        public boolean retryEnabled = true;
+        public int retryMaxAttempts = 2;
+        public double retryBackoffBaseSeconds = 0.5;
+        public double retryBackoffCapSeconds = 8.0;
+        public boolean retryOnTimeout = false;
+        /** 连续失败黑名单：阈值 ≤0 禁用。 */
+        public int blacklistThreshold = 3;
+        public double blacklistCooldownSeconds = 60.0;
+        public double blacklistMaxCooldownSeconds = 3600.0;
+        /** 全局滚动窗口失败预算：预算 ≤0 禁用。 */
+        public double globalFailureWindowSeconds = 60.0;
+        public int globalFailureBudget = 10;
+        public int argRepairMaxAttempts = 3;
+        /** 向量工具路由（ADR-010，默认关）。 */
+        public boolean routingEnabled = false;
+        public int routingTopK = 5;
+        public int routingRecentRounds = 3;
+        /** 工具 few-shot（ADR-011，默认关）。 */
+        public boolean fewshotEnabled = false;
+        public int fewshotTopN = 2;
+        public double fewshotMinScore = 0.30;
+        public String fewshotPath = "";
     }
 
     /** 网络搜索（tools/search）配置节：env 前缀 {@code SEARCH_} / {@code TAVILY_}。 */
@@ -632,6 +656,9 @@ public final class Settings {
         public Secret metricsToken = Secret.of("");
         /** 慢请求告警阈值（秒，WP4 条目 115）：仅对非 SSE 响应生效。 */
         public double slowRequestThresholdSeconds = 1.0;
+        /** LangSmith 追踪状态（由环境开关控制；基座不导入厂商 SDK，只记状态）。 */
+        public boolean langsmithTracing = false;
+        public Secret langsmithApiKey = Secret.of("");
     }
 
     /**
@@ -842,6 +869,15 @@ public final class Settings {
         public int sseReplayBatch = 200;
         /** 单 run 事件裁剪水位阈值（默认 2000；超限按 seq 最旧成批删除）。 */
         public int eventsPruneKeep = 2000;
+    }
+
+    /** Usage 计量批刷配置节（W5）：env 前缀 {@code USAGE_}。 */
+    public static final class UsageSettings {
+        public boolean enabled = true;
+        public int flushIntervalMs = 1000;
+        public int batchSize = 200;
+        public int queueCapacity = 4096;
+        public int windowSeconds = 60;
     }
 
     /**
@@ -1108,7 +1144,7 @@ public final class Settings {
             "llm", "llm_fast", "mcp", "checkpointer", "redis", "toolkit", "search",
             "doc_parse", "scheduler", "memory", "planner", "miner", "task_routing",
             "observability", "retention", "log_queue", "rate_limit", "idempotency",
-            "task_queue", "run", "mysql_pool");
+            "task_queue", "run", "usage", "mysql_pool");
 
     static Map<String, Map<String, String>> liftLegacyFlatFields(Map<String, String> data) {
         // 有序：前缀匹配按声明顺序（llm_fast_ 先于 llm_）。
@@ -1125,6 +1161,7 @@ public final class Settings {
                 Map.entry("tool_approval_mode", "toolkit"),
                 Map.entry("tool_approval_timeout_seconds", "toolkit"),
                 Map.entry("tool_result_spill_threshold", "toolkit"),
+                Map.entry("tool_", "toolkit"),
                 Map.entry("search_", "search"),
                 Map.entry("tavily_api_key", "search"),
                 Map.entry("doc_parse_", "doc_parse"),
@@ -1139,11 +1176,14 @@ public final class Settings {
                 Map.entry("idempotency_", "idempotency"),
                 Map.entry("task_queue_", "task_queue"),
                 Map.entry("run_", "run"),
+                Map.entry("usage_", "usage"),
                 Map.entry("mysql_pool_", "mysql_pool"),
                 Map.entry("log_json", "observability"),
                 Map.entry("health_probe_model", "observability"),
                 Map.entry("metrics_token", "observability"),
-                Map.entry("slow_request_threshold_seconds", "observability"));
+                Map.entry("slow_request_threshold_seconds", "observability"),
+                Map.entry("langsmith_tracing", "observability"),
+                Map.entry("langsmith_api_key", "observability"));
         // TOOL_*/观测整键迁移到节内的新名字。
         Map<String, String> sectionInner = Map.ofEntries(
                 Map.entry("tool_timeout_seconds", "timeout_seconds"),
@@ -1156,6 +1196,8 @@ public final class Settings {
                 Map.entry("health_probe_model", "health_probe_model"),
                 Map.entry("metrics_token", "metrics_token"),
                 Map.entry("slow_request_threshold_seconds", "slow_request_threshold_seconds"),
+                Map.entry("langsmith_tracing", "langsmith_tracing"),
+                Map.entry("langsmith_api_key", "langsmith_api_key"),
                 Map.entry("tavily_api_key", "tavily_api_key"),
                 Map.entry("mysql_pool_min", "min_size"));
         Map<String, Map<String, String>> lifted = new LinkedHashMap<>();
@@ -1294,6 +1336,7 @@ public final class Settings {
                 case "idempotency" -> applyIdempotency(s, vals);
                 case "task_queue" -> applyTaskQueue(s, vals);
                 case "run" -> applyRun(s, vals);
+                case "usage" -> applyUsage(s, vals);
                 case "mysql_pool" -> applyMysqlPool(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
@@ -1731,6 +1774,72 @@ public final class Settings {
             }
             t.toolResultSpillThreshold = value;
         }
+        if (v.containsKey("retry_enabled")) t.retryEnabled = requireBool("retry_enabled", v.get("retry_enabled"));
+        if (v.containsKey("retry_max_attempts")) {
+            int value = requireInt("retry_max_attempts", v.get("retry_max_attempts"));
+            if (value < 1) throw new SettingsError("TOOL_RETRY_MAX_ATTEMPTS must be >= 1, got %d".formatted(value));
+            t.retryMaxAttempts = value;
+        }
+        if (v.containsKey("retry_backoff_base_seconds")) {
+            double value = requireFloat("retry_backoff_base_seconds", v.get("retry_backoff_base_seconds"));
+            if (!(value > 0)) throw new SettingsError("TOOL_RETRY_BACKOFF_BASE_SECONDS must be > 0, got %s".formatted(value));
+            t.retryBackoffBaseSeconds = value;
+        }
+        if (v.containsKey("retry_backoff_cap_seconds")) {
+            double value = requireFloat("retry_backoff_cap_seconds", v.get("retry_backoff_cap_seconds"));
+            if (!(value > 0)) throw new SettingsError("TOOL_RETRY_BACKOFF_CAP_SECONDS must be > 0, got %s".formatted(value));
+            t.retryBackoffCapSeconds = value;
+        }
+        if (v.containsKey("retry_on_timeout")) t.retryOnTimeout = requireBool("retry_on_timeout", v.get("retry_on_timeout"));
+        if (v.containsKey("blacklist_threshold")) {
+            t.blacklistThreshold = requireInt("blacklist_threshold", v.get("blacklist_threshold"));
+        }
+        if (v.containsKey("blacklist_cooldown_seconds")) {
+            double value = requireFloat("blacklist_cooldown_seconds", v.get("blacklist_cooldown_seconds"));
+            if (value < 0) throw new SettingsError("TOOL_BLACKLIST_COOLDOWN_SECONDS must be >= 0, got %s".formatted(value));
+            t.blacklistCooldownSeconds = value;
+        }
+        if (v.containsKey("blacklist_max_cooldown_seconds")) {
+            double value = requireFloat("blacklist_max_cooldown_seconds", v.get("blacklist_max_cooldown_seconds"));
+            if (value < 0) throw new SettingsError("TOOL_BLACKLIST_MAX_COOLDOWN_SECONDS must be >= 0, got %s".formatted(value));
+            t.blacklistMaxCooldownSeconds = value;
+        }
+        if (v.containsKey("global_failure_window_seconds")) {
+            double value = requireFloat("global_failure_window_seconds", v.get("global_failure_window_seconds"));
+            if (!(value > 0)) throw new SettingsError("TOOL_GLOBAL_FAILURE_WINDOW_SECONDS must be > 0, got %s".formatted(value));
+            t.globalFailureWindowSeconds = value;
+        }
+        if (v.containsKey("global_failure_budget")) {
+            t.globalFailureBudget = requireInt("global_failure_budget", v.get("global_failure_budget"));
+        }
+        if (v.containsKey("arg_repair_max_attempts")) {
+            int value = requireInt("arg_repair_max_attempts", v.get("arg_repair_max_attempts"));
+            if (value < 1) throw new SettingsError("TOOL_ARG_REPAIR_MAX_ATTEMPTS must be >= 1, got %d".formatted(value));
+            t.argRepairMaxAttempts = value;
+        }
+        if (v.containsKey("routing_enabled")) t.routingEnabled = requireBool("routing_enabled", v.get("routing_enabled"));
+        if (v.containsKey("routing_top_k")) {
+            int value = requireInt("routing_top_k", v.get("routing_top_k"));
+            if (value < 1) throw new SettingsError("TOOL_ROUTING_TOP_K must be >= 1, got %d".formatted(value));
+            t.routingTopK = value;
+        }
+        if (v.containsKey("routing_recent_rounds")) {
+            int value = requireInt("routing_recent_rounds", v.get("routing_recent_rounds"));
+            if (value < 0) throw new SettingsError("TOOL_ROUTING_RECENT_ROUNDS must be >= 0, got %d".formatted(value));
+            t.routingRecentRounds = value;
+        }
+        if (v.containsKey("fewshot_enabled")) t.fewshotEnabled = requireBool("fewshot_enabled", v.get("fewshot_enabled"));
+        if (v.containsKey("fewshot_top_n")) {
+            int value = requireInt("fewshot_top_n", v.get("fewshot_top_n"));
+            if (value < 1) throw new SettingsError("TOOL_FEWSHOT_TOP_N must be >= 1, got %d".formatted(value));
+            t.fewshotTopN = value;
+        }
+        if (v.containsKey("fewshot_min_score")) {
+            double value = requireFloat("fewshot_min_score", v.get("fewshot_min_score"));
+            if (!(value >= 0.0 && value <= 1.0)) throw new SettingsError("TOOL_FEWSHOT_MIN_SCORE must be in [0, 1], got %s".formatted(value));
+            t.fewshotMinScore = value;
+        }
+        if (v.containsKey("fewshot_path")) t.fewshotPath = v.get("fewshot_path").trim();
     }
 
     private static void applySearch(Settings s, Map<String, String> v) {
@@ -2315,6 +2424,41 @@ public final class Settings {
         }
     }
 
+    private static void applyUsage(Settings s, Map<String, String> v) {
+        UsageSettings t = s.usage;
+        if (v.containsKey("enabled")) {
+            t.enabled = requireBool("USAGE_ENABLED", v.get("enabled"));
+        }
+        if (v.containsKey("flush_interval_ms")) {
+            int value = requireInt("USAGE_FLUSH_INTERVAL_MS", v.get("flush_interval_ms"));
+            if (value < 10) {
+                throw new SettingsError("USAGE_FLUSH_INTERVAL_MS must be >= 10, got " + value);
+            }
+            t.flushIntervalMs = value;
+        }
+        if (v.containsKey("batch_size")) {
+            int value = requireInt("USAGE_BATCH_SIZE", v.get("batch_size"));
+            if (value < 1) {
+                throw new SettingsError("USAGE_BATCH_SIZE must be >= 1, got " + value);
+            }
+            t.batchSize = value;
+        }
+        if (v.containsKey("queue_capacity")) {
+            int value = requireInt("USAGE_QUEUE_CAPACITY", v.get("queue_capacity"));
+            if (value < 1) {
+                throw new SettingsError("USAGE_QUEUE_CAPACITY must be >= 1, got " + value);
+            }
+            t.queueCapacity = value;
+        }
+        if (v.containsKey("window_seconds")) {
+            int value = requireInt("USAGE_WINDOW_SECONDS", v.get("window_seconds"));
+            if (value < 1) {
+                throw new SettingsError("USAGE_WINDOW_SECONDS must be >= 1, got " + value);
+            }
+            t.windowSeconds = value;
+        }
+    }
+
     private static void applyObservability(Settings s, Map<String, String> v) {
         ObservabilitySettings t = s.observability;
         if (v.containsKey("log_json")) t.logJson = requireBool("log_json", v.get("log_json"));
@@ -2323,6 +2467,12 @@ public final class Settings {
         if (v.containsKey("slow_request_threshold_seconds")) {
             t.slowRequestThresholdSeconds = requirePositiveSeconds("SLOW_REQUEST_THRESHOLD_SECONDS",
                     v.get("slow_request_threshold_seconds"));
+        }
+        if (v.containsKey("langsmith_tracing")) {
+            t.langsmithTracing = requireBool("langsmith_tracing", v.get("langsmith_tracing"));
+        }
+        if (v.containsKey("langsmith_api_key")) {
+            t.langsmithApiKey = Secret.of(v.get("langsmith_api_key"));
         }
     }
 
