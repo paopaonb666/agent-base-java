@@ -13,6 +13,7 @@ import io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService;
 import jakarta.servlet.FilterChain;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -334,4 +335,33 @@ class MiddlewareFiltersTest {
         filter.doFilter(request, new MockHttpServletResponse(), (rq, rs) -> passed.incrementAndGet());
         assertEquals(1, passed.get(), "Redis 故障 fail-open 放行");
     }
+    @Test
+    void idempotencyFilterDefersPostRunsToRouteHandler() throws Exception {
+        Settings s = settings();
+        s.idempotency.enabled = true;
+        FakeRedisService redis = new FakeRedisService();
+        MiddlewareFilters.IdempotencyFilter filter = new MiddlewareFilters.IdempotencyFilter(s, redis);
+        AtomicInteger passed = new AtomicInteger();
+        FilterChain chain = (request, response) -> passed.incrementAndGet();
+
+        MockHttpServletRequest create = req("POST", "/v1/runs");
+        create.addHeader("Idempotency-Key", "run-key-1");
+        create.setContent("{\"module\":\"chat\"}".getBytes(StandardCharsets.UTF_8));
+        filter.doFilter(create, new MockHttpServletResponse(), chain);
+        assertEquals(1, passed.get(), "POST /v1/runs 由 RunsRoutes 处理幂等");
+        assertNull(redis.get("idem:default:run-key-1"), "过滤器不得抢占幂等占位");
+        filter.doFilter(create, new MockHttpServletResponse(), chain);
+        assertEquals(2, passed.get(), "同键重放也交给路由层判定");
+
+        MockHttpServletRequest other = req("POST", "/v1/agents/chat/invoke");
+        other.addHeader("Idempotency-Key", "run-key-1");
+        other.setContent("body".getBytes(StandardCharsets.UTF_8));
+        filter.doFilter(other, new MockHttpServletResponse(), chain);
+        assertEquals(3, passed.get());
+        assertTrue(redis.get("idem:default:run-key-1").startsWith("done:"),
+                "其他受保护路径仍走全局幂等过滤器");
+        assertTrue(MiddlewareFilters.validIdempotencyKey("a.b_c:d-1"));
+        assertFalse(MiddlewareFilters.validIdempotencyKey("bad key!"));
+    }
+
 }

@@ -42,9 +42,52 @@ public final class MySqlPools {
     private static final long RETRY_BASE_DELAY_MILLIS = 50L;
     private static volatile Settings configuredSettings;
 
+    /** 优雅停机门（W6）：持有者关闭前，JVM 关池 hook 必须等待（避免与 drain 抢连接）。 */
+    public static final class ShutdownGate implements AutoCloseable {
+        private final java.util.concurrent.CountDownLatch done =
+                new java.util.concurrent.CountDownLatch(1);
+
+        @Override
+        public void close() {
+            done.countDown();
+            GRACEFUL_GATES.remove(this);
+        }
+
+        boolean await(long millis) throws InterruptedException {
+            return done.await(Math.max(0, millis), java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static final java.util.List<ShutdownGate> GRACEFUL_GATES =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
     static {
-        Runtime.getRuntime().addShutdownHook(new Thread(() ->
-                POOLS.values().forEach(HikariDataSource::close), "mysql-pools-close"));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            // JVM 并行执行所有 shutdown hook：worker drain / Spring 关上下文
+            // 仍需用连接，先等已登记的优雅停机门关闭（上限 40s，覆盖 25s drain），
+            // 再兜底关闭剩余池。
+            long deadline = System.nanoTime() + 40_000_000_000L;
+            for (ShutdownGate gate : GRACEFUL_GATES) {
+                long remainMs = (deadline - System.nanoTime()) / 1_000_000L;
+                if (remainMs <= 0) {
+                    break;
+                }
+                try {
+                    gate.await(remainMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            closeAll();
+        }, "mysql-pools-close"));
+    }
+
+    /** 登记一个优雅停机门；持有者在完成 drain/关闭后必须 close（幂等）。 */
+    public static ShutdownGate expectGracefulShutdown() {
+        ShutdownGate gate = new ShutdownGate();
+        GRACEFUL_GATES.add(gate);
+        return gate;
     }
 
     private MySqlPools() {}

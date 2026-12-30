@@ -83,6 +83,17 @@ final class LettuceRedisService implements RedisService {
             end
             """;
 
+    /** SSE 每用户订阅配额（v3 §7.2）：清过期、限上限、加入 token 原子执行。 */
+    private static final String SSE_ACQUIRE_LUA = """
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+            if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then
+                return 0
+            end
+            redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+            redis.call('EXPIRE', KEYS[1], ARGV[5])
+            return 1
+            """;
+
     /** 抢锁重试间隔毫秒（对齐 Python _LOCK_RETRY_INTERVAL_SECONDS=0.05）。 */
     private static final long LOCK_RETRY_MILLIS = 50;
 
@@ -329,8 +340,10 @@ final class LettuceRedisService implements RedisService {
     public String xadd(String key, java.util.Map<String, String> fields, int maxLen,
                        long expireSeconds) {
         return timed("xadd", () -> {
-            String id = sync.xadd(k(key), fields,
-                    XAddArgs.Builder.maxlen(Math.max(1, maxLen)).approximateTrimming());
+            // Lettuce 签名为 xadd(key, XAddArgs, body)：顺序写反会落到
+            // xadd(K, Object...) 变参重载，Netty 编码期抛 EncoderException。
+            XAddArgs args = XAddArgs.Builder.maxlen(Math.max(1, maxLen)).approximateTrimming();
+            String id = sync.xadd(k(key), args, fields);
             sync.expire(k(key), Math.max(1, expireSeconds));
             return id;
         });
@@ -352,6 +365,30 @@ final class LettuceRedisService implements RedisService {
             }
             return out;
         });
+    }
+
+    @Override
+    public boolean sseAcquire(String key, String token, long nowMillis,
+                              long expiresAtMillis, int maxPerUser, long keyTtlSeconds) {
+        Long result = timed("sse_acquire", () -> sync.eval(SSE_ACQUIRE_LUA,
+                ScriptOutputType.INTEGER, new String[]{k(key)},
+                String.valueOf(nowMillis), String.valueOf(maxPerUser),
+                String.valueOf(expiresAtMillis), token, String.valueOf(keyTtlSeconds)));
+        return result != null && result == 1;
+    }
+
+    @Override
+    public void sseRefresh(String key, String token, long expiresAtMillis, long keyTtlSeconds) {
+        timed("sse_refresh", () -> {
+            sync.zadd(k(key), expiresAtMillis, token);
+            sync.expire(k(key), Math.max(1, keyTtlSeconds));
+            return null;
+        });
+    }
+
+    @Override
+    public void sseRelease(String key, String token) {
+        timed("sse_release", () -> sync.zrem(k(key), token));
     }
 
     @Override

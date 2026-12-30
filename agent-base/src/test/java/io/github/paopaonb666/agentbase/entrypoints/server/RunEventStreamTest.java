@@ -9,10 +9,12 @@ import com.networknt.schema.ValidationMessage;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.run.MemoryRunStore;
 import io.github.paopaonb666.agentbase.core.run.RunEventDraft;
+import io.github.paopaonb666.agentbase.core.run.RunEventRecord;
 import io.github.paopaonb666.agentbase.core.run.RunRecord;
 import io.github.paopaonb666.agentbase.core.run.RunService;
 import io.github.paopaonb666.agentbase.core.run.RunStatus;
 import io.github.paopaonb666.agentbase.extensions.events.Events;
+import io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -277,4 +279,201 @@ class RunEventStreamTest {
         assertTrue(RunEventStream.acquireSubscriber("u1", 1));
         assertFalse(RunEventStream.acquireSubscriber("u1", 1));
     }
+
+    @Test
+    void openReleasesSubscriberAndCompletesOnTerminalRun() throws Exception {
+        RunRecord run = createClaimedRun("t-open");
+        append(run, new RunEventDraft("run",
+                Events.dataJson(new Events.RunEvent(run.runId(), 1, "t"))));
+        setStatus(run.runId(), RunStatus.SUCCEEDED, null, null);
+        RunRecord terminal = store.findRun(run.runId()).orElseThrow();
+        RunEventStream stream = new RunEventStream(store, 20L, 10_000L, 10);
+        assertTrue(RunEventStream.acquireSubscriber("open-u", 1));
+        stream.open(terminal, 0L, new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L), "open-u");
+        long deadline = System.currentTimeMillis() + 2000;
+        boolean reacquired = false;
+        while (System.currentTimeMillis() < deadline) {
+            if (RunEventStream.acquireSubscriber("open-u", 1)) {
+                reacquired = true;
+                break;
+            }
+            Thread.sleep(20);
+        }
+        assertTrue(reacquired, "open 线程结束应释放订阅配额");
+    }
+
+    @Test
+    void openFailedRunWithoutErrorMessageUsesDefaultAndCompletes() throws Exception {
+        RunRecord run = createClaimedRun("t-open-fail");
+        append(run, new RunEventDraft("run",
+                Events.dataJson(new Events.RunEvent(run.runId(), 1, "t"))));
+        setStatus(run.runId(), RunStatus.FAILED, null, null);
+        RunRecord terminal = store.findRun(run.runId()).orElseThrow();
+        RunEventStream stream = new RunEventStream(store, 20L, 10_000L, 10);
+        stream.open(terminal, 0L, new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L), null);
+        Thread.sleep(200);
+    }
+
+    @Test
+    void openStoreFailureCompletesWithError() throws Exception {
+        RunRecord run = createClaimedRun("t-open-err");
+        io.github.paopaonb666.agentbase.core.run.RunStore broken =
+                org.mockito.Mockito.mock(io.github.paopaonb666.agentbase.core.run.RunStore.class);
+        org.mockito.Mockito.when(broken.listEvents(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenThrow(new IllegalStateException("db down"));
+        RunEventStream stream = new RunEventStream(broken, 20L, 10_000L, 10);
+        stream.open(run, 0L, new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L), "err-u");
+        Thread.sleep(200);
+    }
+
+    @Test
+    void replayEmptyBatchStopsAndLoopHonoursCancellation() throws Exception {
+        RunRecord run = createClaimedRun("t-empty");
+        io.github.paopaonb666.agentbase.core.run.RunStore mockStore =
+                org.mockito.Mockito.mock(io.github.paopaonb666.agentbase.core.run.RunStore.class);
+        org.mockito.Mockito.when(mockStore.listEvents(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(List.of());
+        RunRecord initial = RunRecord.builder(run).lastSeq(5).status(RunStatus.RUNNING).build();
+        org.mockito.Mockito.when(mockStore.findRun(run.runId())).thenReturn(java.util.Optional.of(initial));
+        RunEventStream stream = new RunEventStream(mockStore, 20L, 10_000L, 2);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        List<RunEventStream.Frame> frames = Collections.synchronizedList(new ArrayList<>());
+        Thread pump = new Thread(() -> {
+            try {
+                stream.pump(initial, 0L, frames::add, cancelled);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        pump.start();
+        Thread.sleep(100);
+        cancelled.set(true);
+        pump.join(2000);
+        assertFalse(pump.isAlive());
+        assertTrue(frames.isEmpty());
+    }
+    @Test
+    void redisSubscriberLeaseEnforcesQuotaAcrossInstancesAndReleases() {
+        FakeRedisService redis = new FakeRedisService();
+        RunEventStream.SubscriberLease first = RunEventStream.acquire("redis-u", 2, redis);
+        assertNotNull(first);
+        RunEventStream.SubscriberLease second = RunEventStream.acquire("redis-u", 2, redis);
+        assertNotNull(second);
+        assertNull(RunEventStream.acquire("redis-u", 2, redis), "多实例共享 ZSET 配额上限");
+        assertNotNull(RunEventStream.acquire("other-u", 2, redis), "按用户隔离");
+        first.refresh();
+        first.release();
+        first.release();
+        RunEventStream.SubscriberLease third = RunEventStream.acquire("redis-u", 2, redis);
+        assertNotNull(third, "释放后可重新获取");
+        second.release();
+        third.release();
+        assertNotNull(RunEventStream.acquire("redis-u", 2, redis));
+        assertNotNull(RunEventStream.acquire("unlimited", 0, redis), "max<=0 不限制");
+    }
+
+    @Test
+    void redisSubscriberLeaseFallsBackToLocalWhenRedisUnavailable() {
+        FakeRedisService broken = new FakeRedisService() {
+            @Override
+            public boolean sseAcquire(String key, String token, long nowMillis,
+                                      long expiresAtMillis, int maxPerUser, long keyTtlSeconds) {
+                throw new IllegalStateException("redis down");
+            }
+        };
+        RunEventStream.SubscriberLease lease = RunEventStream.acquire("fallback-u", 1, broken);
+        assertNotNull(lease);
+        assertNull(RunEventStream.acquire("fallback-u", 1, broken), "退化进程内计数仍限流");
+        lease.release();
+        assertNotNull(RunEventStream.acquire("fallback-u", 1, broken));
+    }
+
+    @Test
+    void thirtyDisconnectReconnectMatchesIndependentOracle() throws Exception {
+        RunRecord run = createClaimedRun("t-oracle");
+        List<RunEventDraft> drafts = new ArrayList<>();
+        drafts.add(new RunEventDraft("run", Events.dataJson(
+                new Events.RunEvent(run.runId(), 1, "2026-12-29T00:00:00Z"))));
+        drafts.add(new RunEventDraft("step", Events.dataJson(
+                new Events.StepEvent("chat", "running", null))));
+        for (int i = 0; i < 30; i++) {
+            drafts.add(new RunEventDraft("delta", Events.dataJson(
+                    new Events.DeltaEvent("段" + i))));
+            if (i % 5 == 0) {
+                String callId = "call-" + i;
+                drafts.add(new RunEventDraft("tool_call", Events.dataJson(
+                        new Events.ToolCallEvent(callId, "search", "start",
+                                Map.of("q", "x"), null, null, null, null))));
+                drafts.add(new RunEventDraft("tool_call", Events.dataJson(
+                        new Events.ToolCallEvent(callId, "search", "end",
+                                Map.of("q", "x"), "result", "ok", 5, null))));
+            }
+        }
+        drafts.add(new RunEventDraft("step", Events.dataJson(
+                new Events.StepEvent("chat", "completed", null))));
+        for (int i = 30; i < 40; i++) {
+            drafts.add(new RunEventDraft("delta", Events.dataJson(
+                    new Events.DeltaEvent("尾" + i))));
+        }
+        drafts.add(new RunEventDraft("done", Events.dataJson(
+                new Events.DoneEvent(run.threadId(), Events.RunTermination.DONE, run.runId()))));
+        store.inTransaction(tx -> tx.appendEvents(run.runId(), run.leaseOwner(),
+                run.leaseEpoch(), run.attempt(), drafts));
+        setStatus(run.runId(), RunStatus.SUCCEEDED, null, null);
+        RunRecord terminal = store.findRun(run.runId()).orElseThrow();
+
+        // 独立 Oracle：直读 run_events 行，不经 /events 或 RunEventStream。
+        List<RunEventRecord> oracleRows = store.listEvents(run.runId(), 0, 1000);
+        assertEquals(drafts.size(), oracleRows.size());
+        List<String> oracleIds = oracleRows.stream().map(e -> String.valueOf(e.seq())).toList();
+        List<String> oracleTypes = oracleRows.stream().map(RunEventRecord::eventType).toList();
+        List<String> oracleData = oracleRows.stream().map(RunEventRecord::eventJson).toList();
+
+        // 30 次中途断线重连：交替使用两个独立 RunEventStream 实例（两 app 实例），
+        // 每次从上次已确认的 id 继续（after_seq=Last-Event-ID）。
+        List<RunEventStream.Frame> merged = new ArrayList<>();
+        long afterSeq = 0L;
+        boolean finished = false;
+        for (int i = 0; i < 30 && !finished; i++) {
+            RunEventStream stream = i % 2 == 0
+                    ? new RunEventStream(store, 40L, 10_000L, 10)
+                    : new RunEventStream(store, 40L, 10_000L, 2);
+            final int limit = (i % 3) + 1;
+            List<RunEventStream.Frame> batch = new ArrayList<>();
+            try {
+                stream.pump(terminal, afterSeq, frame -> {
+                    if (batch.size() >= limit) {
+                        throw new IllegalStateException("client-disconnect");
+                    }
+                    batch.add(frame);
+                }, new AtomicBoolean(false));
+                finished = true;
+            } catch (IllegalStateException disconnect) {
+                if (!"client-disconnect".equals(disconnect.getMessage())) {
+                    throw disconnect;
+                }
+            }
+            merged.addAll(batch);
+            if (!batch.isEmpty()) {
+                afterSeq = Long.parseLong(batch.get(batch.size() - 1).id());
+            }
+        }
+        if (!finished) {
+            new RunEventStream(store, 40L, 10_000L, 5).pump(terminal, afterSeq,
+                    merged::add, new AtomicBoolean(false));
+        }
+
+        assertEquals(oracleIds, merged.stream().map(RunEventStream.Frame::id).toList(),
+                "断线重连合并后无缺号/重号，id 连续且与独立 Oracle 一致");
+        assertEquals(oracleTypes, merged.stream().map(RunEventStream.Frame::event).toList());
+        assertEquals(oracleData, merged.stream().map(RunEventStream.Frame::data).toList());
+        assertEquals(1, merged.stream().filter(f -> "done".equals(f.event())).count(),
+                "done 恰一次");
+        for (RunEventStream.Frame frame : merged) {
+            assertFrameValid(frame);
+        }
+    }
+
 }

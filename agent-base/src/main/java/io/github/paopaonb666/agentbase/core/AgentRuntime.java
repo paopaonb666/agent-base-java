@@ -457,6 +457,11 @@ public final class AgentRuntime {
             LOG.warn("\n{}", io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends
                     .unauthenticatedBanner());
         }
+        if (io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends
+                .unsignedDevIdentity(resolved)) {
+            LOG.warn("{}", io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends
+                    .unsignedDevBanner());
+        }
         // 重放防护弱模式横幅（#112）：配了 secret 但窗口为 0——防重放退化
         // 为仅签 user_id。合法配置不拒启，但必须醒目提示而不是静默弱化。
         if (io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends

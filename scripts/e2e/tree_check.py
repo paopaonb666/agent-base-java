@@ -1,9 +1,9 @@
 """消息树端到端验收脚本（ADR-013）：对**真实运行的服务器**跑完整流程。
 
-用法（配合 scripts/mock_llm.py）：
-    python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8210
+用法（配合 scripts/e2e/mock_llm.py）：
+    python scripts/e2e/tree_check.py --base-url http://127.0.0.1:8210
     # 服务器重启后验证持久化：
-    python scripts/e2e_tree_check.py --base-url http://127.0.0.1:8210 \\
+    python scripts/e2e/tree_check.py --base-url http://127.0.0.1:8210 \\
         --phase restart --thread-id <第一步输出的 id>
 
 覆盖：首轮对话 → 从此分岔 → 重新生成 → 分支切换 → 重命名/星标 →

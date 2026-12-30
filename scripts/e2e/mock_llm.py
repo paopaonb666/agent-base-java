@@ -5,7 +5,7 @@
 让多轮对话/分岔/重新生成的每条回复肉眼可辨。
 
 用法：
-    python scripts/mock_llm.py [port]     # 默认 9999
+    python scripts/e2e/mock_llm.py [port]     # 默认 9999
 
 配对启动 agent-base：
     LLM_PROVIDER=openai-compatible LLM_API_KEY=test \\

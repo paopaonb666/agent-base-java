@@ -92,6 +92,7 @@ class SystemRoutesOpsStatusTest {
         assertTrue(locks.containsKey("timeouts"));
         assertEquals(Map.of("enabled", false), body.get("redis"));
         assertEquals(Map.of("enabled", true), body.get("task_queue"));
+        assertEquals("unsigned-dev", body.get("identity_mode"));
     }
 
     @Test
@@ -107,6 +108,10 @@ class SystemRoutesOpsStatusTest {
         assertEquals(401, denied.status());
         Map<String, Object> ok = routes.opsStatus("alice", sign("secret", "alice"), null, null);
         assertEquals("alice", ok.get("user_id"));
+        assertEquals("hmac-signed", ok.get("identity_mode"));
         assertNotNull(ok.get("cache"));
+        assertTrue(AuthBackends.unsignedDevIdentity(
+                Settings.load(Map.of("ENV", "development"), null)));
+        assertTrue(AuthBackends.unsignedDevBanner().contains("identity_mode=unsigned-dev"));
     }
 }

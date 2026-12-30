@@ -8,7 +8,7 @@
   <parent>
     <groupId>io.github.paopaonb666</groupId>
     <artifactId>agent-base-java</artifactId>
-    <version>0.5.0</version>
+    <version>${revision}</version>
   </parent>
 
   <artifactId>agent-base</artifactId>
@@ -55,14 +55,14 @@
       <artifactId>HikariCP</artifactId>
     </dependency>
     <!-- Redis 治理状态外置（ADR-012 Java 对等移植）：Lettuce 同步客户端。
-         版本随 spring-boot-dependencies BOM（Boot 3.3 → lettuce 6.3.x）。
+         版本随 spring-boot-dependencies BOM（Boot 4.2 → lettuce 7.8.x）。
          REDIS_ENABLED=false 时不建立任何连接（惰性装配），依赖仍随包。 -->
     <dependency>
       <groupId>io.lettuce</groupId>
       <artifactId>lettuce-core</artifactId>
     </dependency>
     <!-- 日志外送队列（ADR-015）：RabbitMQ Java 客户端。版本随
-         spring-boot-dependencies BOM（Boot 3.3 → amqp-client 5.21.x）。
+         spring-boot-dependencies BOM（Boot 4.2 → amqp-client 5.37.x）。
          LOG_QUEUE_ENABLED=false 时不建连、不起线程、不挂 appender。 -->
     <dependency>
       <groupId>com.rabbitmq</groupId>
@@ -100,19 +100,60 @@
   </dependencies>
 
   <build>
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+        <filtering>true</filtering>
+        <includes><include>version.properties</include></includes>
+      </resource>
+      <resource>
+        <directory>src/main/resources</directory>
+        <filtering>false</filtering>
+        <excludes><exclude>version.properties</exclude></excludes>
+      </resource>
+    </resources>
     <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <executions>
+          <execution>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.pitest</groupId>
+        <artifactId>pitest-maven</artifactId>
+        <dependencies>
+          <dependency>
+            <groupId>org.pitest</groupId>
+            <artifactId>pitest-junit5-plugin</artifactId>
+            <version>1.2.1</version>
+          </dependency>
+        </dependencies>
+        <executions>
+          <execution>
+            <id>pit-core-run</id>
+            <phase>verify</phase>
+            <goals><goal>mutationCoverage</goal></goals>
+          </execution>
+        </executions>
+      </plugin>
       <!-- 可执行 fat jar：java -jar agent-base.jar（CLI 与 server 共用）。 -->
       <plugin>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-maven-plugin</artifactId>
-        <version>${spring-boot.version}</version>
         <executions>
           <execution>
             <goals><goal>repackage</goal></goals>
             <configuration>
               <!-- classifier=exec：普通 jar 保留原名供 reactor 下游模块解析
                    （否则 repackage 替换后 fat jar 的 BOOT-INF 结构会破坏
-                   下游编译）。运行入口：agent-base-0.5.0-exec.jar。 -->
+                   下游编译）。运行入口：agent-base-${project.version}-exec.jar。 -->
               <classifier>exec</classifier>
             </configuration>
           </execution>

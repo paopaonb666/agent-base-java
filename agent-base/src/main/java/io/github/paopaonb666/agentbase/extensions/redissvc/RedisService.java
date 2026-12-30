@@ -164,6 +164,27 @@ public interface RedisService extends AutoCloseable {
         throw new UnsupportedOperationException("xread not supported");
     }
 
+    // ── Redis ZSET（W4 SSE 每用户订阅配额，多实例） ──────────────────
+
+    /**
+     * 原子清理过期成员、检查上限并加入新 token（ZREMRANGEBYSCORE +
+     * ZCARD + ZADD + EXPIRE）；返回 true 表示取得配额。默认实现不支持。
+     */
+    default boolean sseAcquire(String key, String token, long nowMillis,
+                               long expiresAtMillis, int maxPerUser, long keyTtlSeconds) {
+        throw new UnsupportedOperationException("sseAcquire not supported");
+    }
+
+    /** 刷新 token 到期分（连接 ping 续期）；默认不支持。 */
+    default void sseRefresh(String key, String token, long expiresAtMillis, long keyTtlSeconds) {
+        throw new UnsupportedOperationException("sseRefresh not supported");
+    }
+
+    /** 释放 token（ZREM）；默认不支持。 */
+    default void sseRelease(String key, String token) {
+        throw new UnsupportedOperationException("sseRelease not supported");
+    }
+
     /** 返回命令合并管道：多次往返合并为一次 execute。 */
     RedisPipeline pipeline();
 

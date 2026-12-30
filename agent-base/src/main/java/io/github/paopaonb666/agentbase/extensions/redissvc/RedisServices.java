@@ -54,10 +54,10 @@ public final class RedisServices {
         RedisURI uri = RedisURI.create(rs.url);
         String password = rs.password.value().strip();
         if (!password.isEmpty()) {
-            uri.setPassword(password.toCharArray());
+            uri.setAuthentication(password.toCharArray());
         }
+        uri.setTimeout(Duration.ofMillis(Math.round(rs.socketTimeoutSeconds * 1000)));
         RedisClient client = RedisClient.create(uri);
-        client.setDefaultTimeout(Duration.ofMillis(Math.round(rs.socketTimeoutSeconds * 1000)));
         try {
             StatefulRedisConnection<String, String> conn = client.connect();
             conn.sync().ping();

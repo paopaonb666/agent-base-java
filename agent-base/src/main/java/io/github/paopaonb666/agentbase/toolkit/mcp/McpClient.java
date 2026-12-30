@@ -142,6 +142,7 @@ public final class McpClient implements AutoCloseable {
             // 意味着 server 已经执行过——工具调用不可安全重放，保守不重试
             // （下一次调用经预检自愈）。
             if (transportFactory != null && !closed && !reconnecting.get()
+                    && !Thread.currentThread().isInterrupted()
                     && e.getCause() instanceof IOException) {
                 // force：写侧断开在 connected() 里不可见（读线程/进程都活着），
                 // 明确的发送失败必须强制重连而不是被健康预检短路。

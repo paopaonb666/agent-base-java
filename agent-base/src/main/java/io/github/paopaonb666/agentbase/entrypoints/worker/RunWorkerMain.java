@@ -57,10 +57,27 @@ public final class RunWorkerMain {
             System.err.println("configuration error: RUN_QUEUE_URL must be set for run worker");
             return 2;
         }
+        return runWithSettings(settings, () -> AgentRuntime.create(settings), RunWorkerMain::buildWorkerRuntime,
+                Runtime.getRuntime()::addShutdownHook);
+    }
+
+    @FunctionalInterface
+    interface WorkerRuntimeFactory {
+        RunWorkerRuntime create(Settings settings, AgentRuntime runtime, RunStore store,
+                                RunService service, RunFinalizer finalizer);
+    }
+
+    /** 可测主流程：配置解析后由工厂构造 runtime/workerRuntime，并注册 shutdown hook 等待停机。 */
+    static int runWithSettings(Settings settings,
+                               java.util.function.Supplier<AgentRuntime> runtimeFactory,
+                               WorkerRuntimeFactory workerRuntimeFactory,
+                               java.util.function.Consumer<Thread> hookRegistrar) {
         AgentRuntime runtime = null;
         RunWorkerRuntime workerRuntime = null;
+        io.github.paopaonb666.agentbase.core.storage.MySqlPools.ShutdownGate mysqlGate =
+                io.github.paopaonb666.agentbase.core.storage.MySqlPools.expectGracefulShutdown();
         try {
-            runtime = AgentRuntime.create(settings);
+            runtime = runtimeFactory.get();
             RunStore store = runtime.runStore();
             if (store == null) {
                 System.err.println("error: run store unavailable (check CHECKPOINTER_BACKEND)");
@@ -68,34 +85,20 @@ public final class RunWorkerMain {
             }
             RunService service = new RunService(store, settings);
             final AgentRuntime runtimeRef = runtime;
-            RunFinalizer finalizer = new RunFinalizer(store, null,
+            RunFinalizer finalizer = new RunFinalizer(store,
+                    io.github.paopaonb666.agentbase.core.run.RunTreeTails.writer(runtimeRef, settings),
                     run -> io.github.paopaonb666.agentbase.extensions.taskqueue.TaskHandlers
                             .dispatchCapture(runtimeRef, run), null);
-            RunExecutor executor = new RunExecutor(store, service, settings, finalizer);
-            String instanceId = "run-worker-" + UUID.randomUUID();
-            RunWorker worker = new RunWorker(settings, runtime, service, executor,
-                    run -> store.findRunInput(run.runId())
-                            .map(io.github.paopaonb666.agentbase.core.run.RunInput::toGraphState)
-                            .orElseGet(GraphState::new), instanceId);
-            RunQueuePublisher publisher = settings.run.workerRelayEnabled
-                    ? new RunQueuePublisher(settings.run) : null;
-            RunOutboxRelay relay = publisher == null ? null
-                    : new RunOutboxRelay(store, publisher, instanceId + "-relay", 50);
-            RunMaintenance maintenance = settings.run.workerMaintenanceEnabled
-                    ? new RunMaintenance(store, service, finalizer, settings,
-                    settings.run.autoTakeover)
-                    : null;
-            RunQueueConsumer consumer = new RunQueueConsumer(settings.run, worker::handleRun);
-            workerRuntime = new RunWorkerRuntime(settings, runtime, worker, consumer, relay,
-                    maintenance);
+            workerRuntime = workerRuntimeFactory.create(settings, runtime, store, service, finalizer);
             workerRuntime.start();
             RunWorkerRuntime finalRuntime = workerRuntime;
             CountDownLatch stopped = new CountDownLatch(1);
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            hookRegistrar.accept(new Thread(() -> {
                 try {
                     finalRuntime.shutdown();
                 } finally {
                     stopped.countDown();
+                    mysqlGate.close();
                 }
             }, "run-worker-shutdown"));
             stopped.await();
@@ -108,11 +111,34 @@ public final class RunWorkerMain {
                     + "): " + e.getMessage());
             return 1;
         } finally {
+            mysqlGate.close();
             if (workerRuntime != null) {
                 workerRuntime.shutdown();
             } else if (runtime != null) {
                 runtime.close();
             }
         }
+    }
+
+    static RunWorkerRuntime buildWorkerRuntime(Settings settings, AgentRuntime runtime,
+                                               RunStore store, RunService service,
+                                               RunFinalizer finalizer) {
+        RunExecutor executor = new RunExecutor(store, service, settings, finalizer);
+        String instanceId = "run-worker-" + UUID.randomUUID();
+        RunWorker worker = new RunWorker(settings, runtime, service, executor,
+                run -> store.findRunInput(run.runId())
+                        .map(input -> io.github.paopaonb666.agentbase.entrypoints.server.routes
+                                .RunInputs.build(runtime, run, input))
+                        .orElseGet(GraphState::new), instanceId);
+        RunQueuePublisher publisher = settings.run.workerRelayEnabled
+                ? new RunQueuePublisher(settings.run) : null;
+        RunOutboxRelay relay = publisher == null ? null
+                : new RunOutboxRelay(store, publisher, instanceId + "-relay", 50);
+        RunMaintenance maintenance = settings.run.workerMaintenanceEnabled
+                ? new RunMaintenance(store, service, finalizer, settings,
+                settings.run.autoTakeover)
+                : null;
+        RunQueueConsumer consumer = new RunQueueConsumer(settings.run, worker::handleRun);
+        return new RunWorkerRuntime(settings, runtime, worker, consumer, relay, maintenance);
     }
 }

@@ -85,8 +85,16 @@ public final class TreeNodes {
     public static MessageNodeRecord fromChatMessage(ChatMessage message, String threadId,
                                                     String parentId, int seq,
                                                     String attachmentsJson) {
+        return fromChatMessage(message, threadId, parentId, seq, attachmentsJson, null);
+    }
+
+    /** 同上，允许调用方指定确定性 nodeId（/v1/runs 以 run_id 派生 human 节点 id）。 */
+    public static MessageNodeRecord fromChatMessage(ChatMessage message, String threadId,
+                                                    String parentId, int seq,
+                                                    String attachmentsJson, String explicitNodeId) {
         double now = System.currentTimeMillis() / 1000.0;
-        String nodeId = newNodeId();
+        String nodeId = explicitNodeId == null || explicitNodeId.isEmpty()
+                ? newNodeId() : explicitNodeId;
         if (message instanceof UserMessage user) {
             boolean multi = user.contents() != null && user.contents().size() > 1;
             if (!multi) {
@@ -115,7 +123,8 @@ public final class TreeNodes {
                 }
             }
             return MessageNodeRecord.alive(nodeId, threadId, parentId, "human",
-                    toJson(segments), true, "[]", "", "", "", "", "", false, false, now, seq, "");
+                    toJson(segments), true, "[]", "", "", "", attachmentsJson, "", false, false,
+                    now, seq, "");
         }
         if (message instanceof AiMessage ai) {
             String toolCalls = "[]";

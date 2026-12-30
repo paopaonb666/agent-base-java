@@ -16,6 +16,7 @@ import io.github.paopaonb666.agentbase.entrypoints.server.HttpError;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunEventStream;
 import io.github.paopaonb666.agentbase.entrypoints.server.RunEventsExpiredException;
 import io.github.paopaonb666.agentbase.extensions.events.Events;
+import io.github.paopaonb666.agentbase.extensions.redissvc.FakeRedisService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.ResponseEntity;
@@ -43,6 +44,7 @@ class RunsRoutesTest {
     private Settings settings;
     private MemoryRunStore store;
     private RunService service;
+    private AgentRuntime runtime;
     private RunsRoutes routes;
 
     @BeforeEach
@@ -52,7 +54,7 @@ class RunsRoutesTest {
         settings.run.maxActivePerUser = 100;
         store = new MemoryRunStore();
         service = new RunService(store, settings);
-        AgentRuntime runtime = mock(AgentRuntime.class);
+        runtime = mock(AgentRuntime.class);
         when(runtime.settings()).thenReturn(settings);
         when(runtime.runStore()).thenReturn(store);
         when(runtime.modules()).thenReturn(Map.of("chat", mock(AgentModule.class),
@@ -98,6 +100,92 @@ class RunsRoutesTest {
         assertEquals("chat", run.graphModule());
         assertEquals("你好", store.findRunInput(runId).orElseThrow().message());
         assertEquals(1, store.listOutboxEvents().size());
+    }
+
+    @Test
+    void createRunIdempotencyKeyReplaysSameRunAndRejectsDifferentBody() {
+        settings.idempotency.enabled = true;
+        RunsRoutes.CreateRunRequest body = req("chat", "t-idem", "幂等消息");
+        ResponseEntity<Map<String, Object>> first = routes.createRun(body, "idem-1",
+                "u1", null, null, null);
+        assertEquals(202, first.getStatusCode().value());
+        String runId = (String) first.getBody().get("run_id");
+        assertEquals("queued", first.getBody().get("status"));
+        assertEquals(1, store.listOutboxEvents().size());
+
+        // 同 key 同体：返回同一 run_id，不重复建 run/outbox
+        ResponseEntity<Map<String, Object>> replay = routes.createRun(body, "idem-1",
+                "u1", null, null, null);
+        assertEquals(202, replay.getStatusCode().value());
+        assertEquals(runId, replay.getBody().get("run_id"));
+        assertEquals(1, store.listOutboxEvents().size());
+
+        // 重放状态取当前真实状态（claim 后 running/attempt=1）
+        service.claim(runId, "worker-1");
+        ResponseEntity<Map<String, Object>> replayRunning = routes.createRun(body, "idem-1",
+                "u1", null, null, null);
+        assertEquals("running", replayRunning.getBody().get("status"));
+        assertEquals(1, replayRunning.getBody().get("attempt"));
+
+        // 同 key 异体：409 idempotency_conflict
+        RunsRoutes.CreateRunRequest other = req("chat", "t-idem-other", "另一条消息");
+        HttpError conflict = expectHttp(409, () -> routes.createRun(other, "idem-1",
+                "u1", null, null, null));
+        assertEquals(ErrorCode.IDEMPOTENCY_CONFLICT, conflict.code());
+
+        // 非法 key：400
+        HttpError invalid = expectHttp(400, () -> routes.createRun(body, "bad key!",
+                "u1", null, null, null));
+        assertEquals(ErrorCode.BAD_REQUEST, invalid.code());
+
+        // 不同用户同 key 互相隔离
+        RunsRoutes.CreateRunRequest otherUserBody = req("chat", "t-idem-u2", "幂等消息");
+        ResponseEntity<Map<String, Object>> otherUser = routes.createRun(otherUserBody, "idem-1",
+                "u2", null, null, null);
+        assertEquals(202, otherUser.getStatusCode().value());
+        assertTrue(!runId.equals(otherUser.getBody().get("run_id")));
+    }
+
+    @Test
+    void createRunIdempotencyRedisPointerReplaysAndPendingConflicts() {
+        settings.idempotency.enabled = true;
+        FakeRedisService redis = new FakeRedisService();
+        when(runtime.redis()).thenReturn(redis);
+        RunsRoutes.CreateRunRequest body = req("chat", "t-redis-idem", "redis 幂等");
+        ResponseEntity<Map<String, Object>> first = routes.createRun(body, "rk-1",
+                "u1", null, null, null);
+        assertEquals(202, first.getStatusCode().value());
+        String runId = (String) first.getBody().get("run_id");
+        String key = "idem:u1:POST /v1/runs:rk-1";
+        String stored = redis.get(key);
+        assertNotNull(stored);
+        assertTrue(stored.startsWith("done:"));
+        assertTrue(stored.endsWith(":" + runId));
+
+        ResponseEntity<Map<String, Object>> replay = routes.createRun(body, "rk-1",
+                "u1", null, null, null);
+        assertEquals(runId, replay.getBody().get("run_id"));
+        HttpError conflict = expectHttp(409, () -> routes.createRun(
+                req("chat", "t-redis-idem-2", "不同体"), "rk-1", "u1", null, null, null));
+        assertEquals(ErrorCode.IDEMPOTENCY_CONFLICT, conflict.code());
+
+        redis.setEx("idem:u1:POST /v1/runs:rk-pending", "pending:abc", 60);
+        HttpError pending = expectHttp(409, () -> routes.createRun(
+                req("chat", "t-redis-idem-3", "处理中"), "rk-pending", "u1", null, null, null));
+        assertEquals(ErrorCode.IDEMPOTENCY_CONFLICT, pending.code());
+        assertTrue(pending.getMessage().contains("正在处理中"));
+    }
+
+    @Test
+    void createRunIgnoresIdempotencyKeyWhenDisabled() {
+        settings.idempotency.enabled = false;
+        RunsRoutes.CreateRunRequest body = req("chat", "t-idem-off-1", "幂等关闭");
+        String first = (String) routes.createRun(body, "idem-off", "u1", null, null, null)
+                .getBody().get("run_id");
+        RunsRoutes.CreateRunRequest body2 = req("chat", "t-idem-off-2", "幂等关闭");
+        String second = (String) routes.createRun(body2, "idem-off", "u1", null, null, null)
+                .getBody().get("run_id");
+        assertTrue(!first.equals(second));
     }
 
     @Test
@@ -466,4 +554,151 @@ class RunsRoutesTest {
         assertEquals(2L, ((Map<?, ?>) ((List<?>) utc.get("daily")).get(0)).get("total_tokens"));
         assertEquals(1L, ((Map<?, ?>) ((List<?>) utc.get("daily")).get(0)).get("llm_calls"));
     }
+    @Test
+    void signedIdentityMatrixCoversAllRunEndpointsAndSteerTwoUsers() {
+        settings.memory.authSecret = io.github.paopaonb666.agentbase.core.config.Secret.of("s3cret");
+        AuthBackends.HmacHeaderAuth auth = new AuthBackends.HmacHeaderAuth();
+        final RunsRoutes signed = new RunsRoutes(runtime, auth);
+        java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
+        class Signed {
+            String[] headers(String user) {
+                String ts = String.valueOf(java.time.Instant.now().getEpochSecond());
+                String nonce = "mx-" + seq.incrementAndGet() + "-" + System.nanoTime();
+                String sig = AuthBackends.HmacHeaderAuth.hmacSha256Hex("s3cret",
+                        user + "\n" + ts + "\n" + nonce);
+                return new String[]{user, sig, ts, nonce};
+            }
+        }
+        Signed sign = new Signed();
+        String[] u1 = sign.headers("u1");
+        String runA = (String) signed.createRun(req("chat", "mx-a", "m"), null,
+                u1[0], u1[1], u1[2], u1[3]).getBody().get("run_id");
+        String[] u2 = sign.headers("u2");
+        String runB = (String) signed.createRun(req("chat", "mx-b", "m"), null,
+                u2[0], u2[1], u2[2], u2[3]).getBody().get("run_id");
+        store.inTransaction(tx -> {
+            tx.insertUsageRecords(List.of(
+                    new io.github.paopaonb666.agentbase.core.run.UsageRecordDraft(
+                            runA, "u1", "chat", "chat:mx-a", "run", "main", "m", 1, 1, 2,
+                            10, true, 0, null, 1),
+                    new io.github.paopaonb666.agentbase.core.run.UsageRecordDraft(
+                            runB, "u2", "chat", "chat:mx-b", "run", "main", "m", 3, 3, 6,
+                            10, true, 0, null, 1)));
+            return null;
+        });
+
+        // 未签名一律 401
+        assertEquals(401, expectHttp(401, () -> signed.getRun(runA, null, null, null, null)).status());
+
+        // 1) list：只看到自己的 run
+        String[] a = sign.headers("u1");
+        List<?> listA = (List<?>) signed.listRuns(null, null, null, null,
+                a[0], a[1], a[2], a[3]).get("items");
+        assertTrue(listA.stream().anyMatch(m -> runA.equals(((Map<?, ?>) m).get("run_id"))));
+        assertTrue(listA.stream().noneMatch(m -> runB.equals(((Map<?, ?>) m).get("run_id"))));
+        String[] b = sign.headers("u2");
+        List<?> listB = (List<?>) signed.listRuns(null, null, null, null,
+                b[0], b[1], b[2], b[3]).get("items");
+        assertTrue(listB.stream().anyMatch(m -> runB.equals(((Map<?, ?>) m).get("run_id"))));
+        assertTrue(listB.stream().noneMatch(m -> runA.equals(((Map<?, ?>) m).get("run_id"))));
+
+        // 2) get：越权 404 掩蔽
+        String[] g1 = sign.headers("u1");
+        assertEquals(runA, signed.getRun(runA, g1[0], g1[1], g1[2], g1[3]).get("run_id"));
+        String[] g2 = sign.headers("u1");
+        assertEquals(404, expectHttp(404, () -> signed.getRun(runB, g2[0], g2[1], g2[2], g2[3])).status());
+
+        // 3) run usage + 4) global usage：只返回当前用户
+        String[] ru1 = sign.headers("u1");
+        assertEquals(1, ((List<?>) signed.runUsage(runA, ru1[0], ru1[1], ru1[2], ru1[3])
+                .get("items")).size());
+        String[] ru2 = sign.headers("u1");
+        assertEquals(404, expectHttp(404, () -> signed.runUsage(runB, ru2[0], ru2[1], ru2[2], ru2[3])).status());
+        String[] gu1 = sign.headers("u1");
+        List<?> globalA = (List<?>) signed.usage(null, null, null, null,
+                gu1[0], gu1[1], gu1[2], gu1[3]).get("items");
+        assertTrue(!globalA.isEmpty());
+        assertTrue(globalA.stream().allMatch(m -> runA.equals(((Map<?, ?>) m).get("run_id"))));
+        String[] gu2 = sign.headers("u2");
+        List<?> globalB = (List<?>) signed.usage(null, null, null, null,
+                gu2[0], gu2[1], gu2[2], gu2[3]).get("items");
+        assertTrue(!globalB.isEmpty());
+        assertTrue(globalB.stream().allMatch(m -> runB.equals(((Map<?, ?>) m).get("run_id"))));
+
+        // 5) events：越权 404；属主可打开流（随后完成释放租约）
+        String[] e1 = sign.headers("u1");
+        assertEquals(404, expectHttp(404, () -> signed.events(runB, "0", null,
+                e1[0], e1[1], e1[2], e1[3], new MockHttpServletResponse())).status());
+        String[] e2 = sign.headers("u1");
+        var emitter = signed.events(runA, "0", null, e2[0], e2[1], e2[2], e2[3],
+                new MockHttpServletResponse());
+        assertNotNull(emitter);
+        emitter.complete();
+
+        // 6) cancel：属主 200，越权 404
+        String[] c1 = sign.headers("u1");
+        assertEquals(404, expectHttp(404, () -> signed.cancel(runB,
+                c1[0], c1[1], c1[2], c1[3])).status());
+        String[] c2 = sign.headers("u1");
+        assertNotNull(signed.cancel(runA, c2[0], c2[1], c2[2], c2[3]).get("run_id"));
+        String[] c3 = sign.headers("u2");
+        assertNotNull(signed.cancel(runB, c3[0], c3[1], c3[2], c3[3]).get("run_id"));
+
+        // 7) steer：两个真实签名用户互测（各自 running run，互打 404）
+        String[] s1 = sign.headers("u1");
+        String runC = (String) signed.createRun(req("chat", "mx-c", "m"), null,
+                s1[0], s1[1], s1[2], s1[3]).getBody().get("run_id");
+        String[] s2 = sign.headers("u2");
+        String runD = (String) signed.createRun(req("chat", "mx-d", "m"), null,
+                s2[0], s2[1], s2[2], s2[3]).getBody().get("run_id");
+        service.claim(runC, "w1");
+        service.claim(runD, "w2");
+        String[] st1 = sign.headers("u1");
+        assertNotNull(signed.steer(runC, new RunsRoutes.SteerRequest("hi", "user"),
+                st1[0], st1[1], st1[2], st1[3]).get("steer_id"));
+        String[] st2 = sign.headers("u2");
+        assertNotNull(signed.steer(runD, new RunsRoutes.SteerRequest("hi", "user"),
+                st2[0], st2[1], st2[2], st2[3]).get("steer_id"));
+        String[] st3 = sign.headers("u1");
+        assertEquals(404, expectHttp(404, () -> signed.steer(runD,
+                new RunsRoutes.SteerRequest("hack", "user"), st3[0], st3[1], st3[2], st3[3])).status());
+        String[] st4 = sign.headers("u2");
+        assertEquals(404, expectHttp(404, () -> signed.steer(runC,
+                new RunsRoutes.SteerRequest("hack", "user"), st4[0], st4[1], st4[2], st4[3])).status());
+
+        // 8) resume + retry：越权 404，属主 202
+        String[] r1 = sign.headers("u1");
+        String runE = (String) signed.createRun(req("chat", "mx-e", "m"), null,
+                r1[0], r1[1], r1[2], r1[3]).getBody().get("run_id");
+        service.finish(service.claim(runE, "w3").lease(),
+                Events.RunTermination.PAUSED, null, null);
+        String[] r2 = sign.headers("u2");
+        assertEquals(404, expectHttp(404, () -> signed.resume(runE,
+                r2[0], r2[1], r2[2], r2[3])).status());
+        String[] r3 = sign.headers("u1");
+        ResponseEntity<Map<String, Object>> resumed = signed.resume(runE,
+                r3[0], r3[1], r3[2], r3[3]);
+        assertEquals(202, resumed.getStatusCode().value());
+        assertEquals(true, resumed.getBody().get("created_new_run"));
+
+        String[] t1 = sign.headers("u1");
+        String runF = (String) signed.createRun(req("chat", "mx-f", "m"), null,
+                t1[0], t1[1], t1[2], t1[3]).getBody().get("run_id");
+        service.claim(runF, "w4");
+        store.inTransaction(tx -> {
+            RunRecord locked = tx.lockRun(runF);
+            tx.updateRun(RunRecord.builder(locked).status(RunStatus.INTERRUPTED)
+                    .leaseOwner(null).leaseExpiresAt(null).build());
+            return null;
+        });
+        String[] t2 = sign.headers("u2");
+        assertEquals(404, expectHttp(404, () -> signed.retry(runF,
+                t2[0], t2[1], t2[2], t2[3])).status());
+        String[] t3 = sign.headers("u1");
+        ResponseEntity<Map<String, Object>> retried = signed.retry(runF,
+                t3[0], t3[1], t3[2], t3[3]);
+        assertEquals(202, retried.getStatusCode().value());
+        assertEquals(false, retried.getBody().get("created_new_run"));
+    }
+
 }

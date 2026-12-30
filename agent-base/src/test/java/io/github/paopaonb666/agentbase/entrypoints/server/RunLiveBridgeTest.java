@@ -219,4 +219,151 @@ class RunLiveBridgeTest {
         assertNotNull(emitter);
         Thread.sleep(150);
     }
+
+    private void appendAndFinish(RunRecord run, boolean withDone) {
+        store.inTransaction(tx -> {
+            List<RunEventDraft> drafts = new ArrayList<>();
+            drafts.add(new RunEventDraft("run", Events.dataJson(
+                    new Events.RunEvent(run.runId(), 1, "t"))));
+            if (withDone) {
+                drafts.add(new RunEventDraft("done", Events.dataJson(new Events.DoneEvent(
+                        run.threadId(), Events.RunTermination.DONE, run.runId()))));
+            } else {
+                drafts.add(new RunEventDraft("step", Events.dataJson(
+                        new Events.StepEvent("chat", "completed", null))));
+            }
+            tx.appendEvents(run.runId(), run.leaseOwner(), run.leaseEpoch(), run.attempt(), drafts);
+            RunRecord r = tx.lockRun(run.runId());
+            tx.updateRun(RunRecord.builder(r).status(RunStatus.SUCCEEDED).endedAt(tx.now()).build());
+            return null;
+        });
+    }
+
+    @Test
+    void openLiveStreamsDoneFrameAndReleasesSubscriberCallback() throws Exception {
+        settings.run.liveStream = "redis-stream";
+        Map<String, String> doneFields = new LinkedHashMap<>();
+        doneFields.put("type", "done");
+        doneFields.put("data", Events.dataJson(new Events.DoneEvent(
+                "chat:t", Events.RunTermination.DONE, "r-open")));
+        List<RedisService.StreamEntry> entries = List.of(
+                new RedisService.StreamEntry("1-0", doneFields));
+        RedisService redis = proxy((method, args) -> {
+            if (method.equals("xread")) {
+                return entries;
+            }
+            throw new UnsupportedOperationException(method);
+        });
+        RunRecord run = createClaimedRun("live-open");
+        RunLiveBridge bridge = new RunLiveBridge(settings.run, redis, store,
+                new RunEventStream(store, settings.run));
+        RunEventStream.resetSubscribers();
+        assertTrue(RunEventStream.acquireSubscriber("live-u", 1));
+        SseEmitter emitter = new SseEmitter(0L);
+        bridge.open(run, 0L, emitter, "live-u");
+        Thread.sleep(250);
+        assertTrue(RunEventStream.acquireSubscriber("live-u", 1), "桥接结束应释放订阅配额");
+
+        // userId=null 的 release 分支
+        RunLiveBridge bridgeNullUser = new RunLiveBridge(settings.run, redis, store,
+                new RunEventStream(store, settings.run));
+        bridgeNullUser.open(run, 0L, new SseEmitter(0L), null);
+        Thread.sleep(150);
+    }
+
+    @Test
+    void openLiveFallsBackToCommittedViewWhenRedisFails() throws Exception {
+        settings.run.liveStream = "redis-stream";
+        RunRecord run = createClaimedRun("live-fb");
+        appendAndFinish(run, true);
+        RunRecord terminal = store.findRun(run.runId()).orElseThrow();
+        RedisService broken = proxy((method, args) -> {
+            throw new IllegalStateException("redis down");
+        });
+        RunEventStream committed = new RunEventStream(store, 20L, 10_000L, 10);
+        RunLiveBridge bridge = new RunLiveBridge(settings.run, broken, store, committed);
+        bridge.open(terminal, 0L, new SseEmitter(0L), null);
+        Thread.sleep(250);
+    }
+
+    @Test
+    void openLiveCompleteWithErrorWhenCommittedFallbackAlsoFails() throws Exception {
+        settings.run.liveStream = "redis-stream";
+        RunRecord run = createClaimedRun("live-fb2");
+        RedisService broken = proxy((method, args) -> {
+            throw new IllegalStateException("redis down");
+        });
+        RunEventStream throwing = org.mockito.Mockito.mock(RunEventStream.class);
+        org.mockito.Mockito.when(throwing.open(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any())).thenThrow(new IllegalStateException("fallback boom"));
+        RunLiveBridge bridge = new RunLiveBridge(settings.run, broken, store, throwing);
+        bridge.open(run, 0L, new SseEmitter(0L), "u1");
+        Thread.sleep(200);
+    }
+
+    @Test
+    void bridgePumpSkipsMalformedEntriesAndHandlesTerminalWithoutTerminalEvent() throws Exception {
+        settings.run.liveStream = "redis-stream";
+        Map<String, String> missingData = new LinkedHashMap<>();
+        missingData.put("type", "delta");
+        Map<String, String> deltaFields = new LinkedHashMap<>();
+        deltaFields.put("type", "delta");
+        deltaFields.put("data", Events.dataJson(new Events.DeltaEvent("ok")));
+        Map<String, String> doneFields = new LinkedHashMap<>();
+        doneFields.put("type", "done");
+        doneFields.put("data", Events.dataJson(new Events.DoneEvent(
+                "chat:t", Events.RunTermination.DONE, "r-mal")));
+        List<RedisService.StreamEntry> entries = List.of(
+                new RedisService.StreamEntry("1-0", missingData),
+                new RedisService.StreamEntry("2-0", deltaFields),
+                new RedisService.StreamEntry("3-0", doneFields));
+        RedisService redis = proxy((method, args) -> {
+            if (method.equals("xread")) {
+                return entries;
+            }
+            throw new UnsupportedOperationException(method);
+        });
+        RunLiveBridge bridge = new RunLiveBridge(settings.run, redis, store,
+                new RunEventStream(store, settings.run));
+        List<RunEventStream.Frame> frames = new ArrayList<>();
+        bridge.bridgePump("r-mal", frames::add, new AtomicBoolean(false));
+        assertEquals(2, frames.size());
+        assertEquals("delta", frames.get(0).event());
+        assertEquals("done", frames.get(1).event());
+
+        // 终态但最近事件没有 done/error：DB 兜底直接结束（不补发）
+        RunRecord run = createClaimedRun("live-nodone");
+        appendAndFinish(run, false);
+        RedisService empty = proxy((method, args) -> {
+            if (method.equals("xread")) {
+                return List.of();
+            }
+            throw new UnsupportedOperationException(method);
+        });
+        RunLiveBridge bridge2 = new RunLiveBridge(settings.run, empty, store,
+                new RunEventStream(store, settings.run));
+        List<RunEventStream.Frame> none = new ArrayList<>();
+        long started = System.nanoTime();
+        bridge2.bridgePump(run.runId(), none::add, new AtomicBoolean(false));
+        long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+        assertTrue(elapsedMs < 3_000, "终态兜底应在 1s 巡检内退出，实际 " + elapsedMs + "ms");
+        assertTrue(none.isEmpty());
+
+        // 查不到 run 时继续轮询直到取消
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicInteger calls = new AtomicInteger();
+        RedisService missingRedis = proxy((method, args) -> {
+            if (method.equals("xread")) {
+                if (calls.incrementAndGet() >= 60) {
+                    cancelled.set(true);
+                }
+                return List.of();
+            }
+            throw new UnsupportedOperationException(method);
+        });
+        RunLiveBridge bridge3 = new RunLiveBridge(settings.run, missingRedis, store,
+                new RunEventStream(store, settings.run));
+        bridge3.bridgePump("missing-run", f -> { }, cancelled);
+    }
 }

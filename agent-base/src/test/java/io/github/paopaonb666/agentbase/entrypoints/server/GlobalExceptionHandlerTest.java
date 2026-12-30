@@ -49,7 +49,17 @@ class GlobalExceptionHandlerTest {
     void validationErrorsKeepFastApiListShapeWithCodeAside() {
         // 422 的 detail 仍是 [{msg,type}] 列表（FastAPI 形状）；code 在列表外旁挂。
         ResponseEntity<Map<String, Object>> response = handler.validation(
-                new HttpMessageNotReadableException("bad body"));
+                new HttpMessageNotReadableException("bad body", new org.springframework.http.HttpInputMessage() {
+                    @Override
+                    public java.io.InputStream getBody() {
+                        return java.io.InputStream.nullInputStream();
+                    }
+
+                    @Override
+                    public org.springframework.http.HttpHeaders getHeaders() {
+                        return new org.springframework.http.HttpHeaders();
+                    }
+                }));
         assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, response.getStatusCode());
         Map<String, Object> body = bodyOf(response);
         Object detail = body.get("detail");
@@ -64,7 +74,7 @@ class GlobalExceptionHandlerTest {
     void payloadTooLargeAndInternalFallBacksCarryCodes() {
         ResponseEntity<Map<String, Object>> tooLarge = handler.tooLarge(
                 new org.springframework.web.multipart.MaxUploadSizeExceededException(1024L));
-        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, tooLarge.getStatusCode());
+        assertEquals(HttpStatus.CONTENT_TOO_LARGE, tooLarge.getStatusCode());
         assertEquals("bad_request", bodyOf(tooLarge).get("code"));
 
         ResponseEntity<Map<String, Object>> internal = handler.internal(new RuntimeException("boom"));
@@ -81,7 +91,7 @@ class GlobalExceptionHandlerTest {
         // 500 误判为 /v1/threads 内部错误）。对齐 FastAPI 的 404 语义。
         org.springframework.web.servlet.resource.NoResourceFoundException e =
                 new org.springframework.web.servlet.resource.NoResourceFoundException(
-                        org.springframework.http.HttpMethod.GET, "v1/costs/total");
+                        org.springframework.http.HttpMethod.GET, "/v1/costs/total", "v1/costs/total");
         ResponseEntity<Map<String, Object>> response = handler.noResource(e);
         assertEquals(HttpStatus.NOT_FOUND, response.getStatusCode());
         Map<String, Object> body = bodyOf(response);

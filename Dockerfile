@@ -11,8 +11,11 @@
 #   docker run --rm -p 8000:8000 --env-file .env agent-base-java:local
 # 或经 docker-compose.yml 的 app 服务（docker compose up --build）。
 
+ARG REVISION=0.6.0
+
 FROM maven:3.9-eclipse-temurin-21 AS builder
 
+ARG REVISION
 ENV MAVEN_OPTS="-Dfile.encoding=UTF-8"
 
 WORKDIR /build
@@ -29,6 +32,9 @@ RUN mvn -B -s mvn-settings.xml -Dmaven.repo.local=/build/.m2-repo \
 
 FROM eclipse-temurin:21-jre AS runtime
 
+ARG REVISION
+LABEL org.opencontainers.image.title="agent-base-java"       org.opencontainers.image.version="${REVISION}"       org.opencontainers.image.source="https://github.com/paopaonb666/agent-base-java"
+
 # Dedicated non-root identity (uid/gid 10001)，对齐 Python 镜像。
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid 10001 --no-create-home \
@@ -40,10 +46,10 @@ RUN groupadd --gid 10001 app \
 WORKDIR /app
 
 # 两个 exec jar 都带上：完整部署形态（基座+记忆包）是服务入口；基座
-# exec jar 仅服务 CLI 用法（java -jar agent-base-0.5.0-exec.jar --message …），
+# exec jar 仅服务 CLI 用法（java -jar agent-base-exec.jar --message …），
 # 服务运行本身不需要它。
-COPY --from=builder /build/agent-base/target/agent-base-0.5.0-exec.jar /app/agent-base-0.5.0-exec.jar
-COPY --from=builder /build/agent-base-memory/target/agent-base-memory-0.5.0-exec.jar /app/agent-base-memory-0.5.0-exec.jar
+COPY --from=builder /build/agent-base/target/agent-base-*-exec.jar /app/agent-base-exec.jar
+COPY --from=builder /build/agent-base-memory/target/agent-base-memory-*-exec.jar /app/agent-base-memory-exec.jar
 
 # Writable location for uploads / runtime data.
 RUN mkdir -p /app/data && chown -R app:app /app
@@ -57,4 +63,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:8000/health"]
 
-ENTRYPOINT ["java", "-jar", "/app/agent-base-memory-0.5.0-exec.jar"]
+ENTRYPOINT ["java", "-jar", "/app/agent-base-memory-exec.jar"]

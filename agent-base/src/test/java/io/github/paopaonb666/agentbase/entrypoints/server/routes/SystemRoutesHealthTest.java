@@ -359,4 +359,33 @@ class SystemRoutesHealthTest {
         field.set(runtime, redis);
         return runtime;
     }
+
+    @Test
+    void usageComponentReflectsWindowedHealthAndIsOmittedWhenDisabled() {
+        Settings s = settingsWith("sk-test", "https://api.deepseek.com/v1", false);
+        AgentRuntime runtime = Mockito.mock(AgentRuntime.class);
+        Mockito.when(runtime.settings()).thenReturn(s);
+        var cp = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
+        Mockito.when(cp.healthy()).thenReturn(true);
+        Mockito.when(runtime.checkpointer()).thenReturn(cp);
+        var recorder = Mockito.mock(io.github.paopaonb666.agentbase.core.llm.UsageRecorder.class);
+        Mockito.when(recorder.enabled()).thenReturn(true);
+        Mockito.when(runtime.usageRecorder()).thenReturn(recorder);
+
+        Mockito.when(recorder.healthy()).thenReturn(false);
+        Map<String, String> degraded = components(routes(runtime).health());
+        assertEquals("degraded", degraded.get("usage"));
+        assertEquals("degraded", routes(runtime).health().get("status"),
+                "usage 降级拖垮整体健康");
+
+        Mockito.when(recorder.healthy()).thenReturn(true);
+        Map<String, Object> healed = routes(runtime).health();
+        assertEquals("ok", components(healed).get("usage"));
+        assertEquals("ok", healed.get("status"), "窗口过后自愈");
+
+        Mockito.when(recorder.enabled()).thenReturn(false);
+        assertFalse(components(routes(runtime).health()).containsKey("usage"),
+                "recorder 关闭时不出现在组件表");
+    }
+
 }
