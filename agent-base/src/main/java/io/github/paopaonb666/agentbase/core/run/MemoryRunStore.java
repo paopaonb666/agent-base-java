@@ -176,6 +176,266 @@ public final class MemoryRunStore implements RunStore {
     }
 
     @Override
+    public List<RunOutboxEvent> claimOutboxBatch(String instance, int limit) {
+        lock.lock();
+        try {
+            Instant now = Instant.now();
+            List<RunOutboxEvent> candidates = state.outbox.values().stream()
+                    .filter(e -> "pending".equals(e.status()) && e.availableAt() != null
+                            && !e.availableAt().isAfter(now))
+                    .sorted(Comparator.comparing(RunOutboxEvent::createdAt)
+                            .thenComparing(RunOutboxEvent::eventId))
+                    .limit(Math.max(1, limit))
+                    .toList();
+            List<RunOutboxEvent> claimed = new ArrayList<>(candidates.size());
+            for (RunOutboxEvent e : candidates) {
+                RunOutboxEvent updated = new RunOutboxEvent(e.eventId(), e.eventType(),
+                        e.payloadJson(), "inflight", e.attempts(), e.createdAt(), e.availableAt(),
+                        e.publishedAt(), instance, now);
+                state.outbox.put(e.eventId(), updated);
+                claimed.add(updated);
+            }
+            return claimed;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int resetStaleOutboxInflight(int staleSeconds) {
+        lock.lock();
+        try {
+            Instant cutoff = Instant.now().minusSeconds(Math.max(1, staleSeconds));
+            int reset = 0;
+            for (RunOutboxEvent e : new ArrayList<>(state.outbox.values())) {
+                if ("inflight".equals(e.status()) && e.claimedAt() != null
+                        && e.claimedAt().isBefore(cutoff)) {
+                    state.outbox.put(e.eventId(), new RunOutboxEvent(e.eventId(), e.eventType(),
+                            e.payloadJson(), "pending", e.attempts(), e.createdAt(),
+                            e.availableAt(), e.publishedAt(), null, null));
+                    reset++;
+                }
+            }
+            return reset;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean markOutboxPublished(String eventId, String instance) {
+        lock.lock();
+        try {
+            RunOutboxEvent e = state.outbox.get(eventId);
+            if (e == null || !"inflight".equals(e.status())
+                    || !java.util.Objects.equals(e.claimedBy(), instance)) {
+                return false;
+            }
+            state.outbox.put(eventId, new RunOutboxEvent(e.eventId(), e.eventType(),
+                    e.payloadJson(), "published", e.attempts(), e.createdAt(), e.availableAt(),
+                    Instant.now(), e.claimedBy(), e.claimedAt()));
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int markOutboxFailure(String eventId, String instance) {
+        lock.lock();
+        try {
+            RunOutboxEvent e = state.outbox.get(eventId);
+            if (e == null || !"inflight".equals(e.status())
+                    || !java.util.Objects.equals(e.claimedBy(), instance)) {
+                return 0;
+            }
+            int attempts = e.attempts() + 1;
+            boolean dead = attempts >= 20;
+            long delay = dead ? 0 : Math.min(60L, 1L << Math.min(attempts, 6));
+            Instant now = Instant.now();
+            state.outbox.put(eventId, new RunOutboxEvent(e.eventId(), e.eventType(),
+                    e.payloadJson(), dead ? "dead" : "pending", attempts, e.createdAt(),
+                    dead ? e.availableAt() : now.plusSeconds(delay), e.publishedAt(), null, null));
+            return 1;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public OutboxStats outboxStats() {
+        return read(() -> {
+            Instant now = Instant.now();
+            long pending = 0;
+            long dead = 0;
+            long inflight = 0;
+            Instant oldest = null;
+            for (RunOutboxEvent e : state.outbox.values()) {
+                switch (e.status()) {
+                    case "pending" -> {
+                        pending++;
+                        if (oldest == null || e.createdAt().isBefore(oldest)) {
+                            oldest = e.createdAt();
+                        }
+                    }
+                    case "dead" -> dead++;
+                    case "inflight" -> inflight++;
+                    default -> { }
+                }
+            }
+            long age = oldest == null ? 0 : Math.max(0, now.getEpochSecond() - oldest.getEpochSecond());
+            return new OutboxStats(pending, dead, inflight, age);
+        });
+    }
+
+    @Override
+    public List<String> findExpiredLeaseRunIds(int limit) {
+        return read(() -> {
+            Instant now = Instant.now();
+            return state.runs.values().stream()
+                    .filter(r -> r.status() == RunStatus.RUNNING && r.leaseExpiresAt() != null
+                            && !r.leaseExpiresAt().isAfter(now))
+                    .sorted(Comparator.comparing(RunRecord::leaseExpiresAt))
+                    .limit(Math.max(1, limit))
+                    .map(RunRecord::runId)
+                    .toList();
+        });
+    }
+
+    @Override
+    public List<String> findStaleQueuedRunIds(int staleSeconds, int limit) {
+        return read(() -> {
+            Instant cutoff = Instant.now().minusSeconds(Math.max(1, staleSeconds));
+            return state.runs.values().stream()
+                    .filter(r -> r.status() == RunStatus.QUEUED)
+                    .filter(r -> {
+                        Instant at = r.queuedAt() != null ? r.queuedAt() : r.createdAt();
+                        return at != null && at.isBefore(cutoff);
+                    })
+                    .sorted(Comparator.comparing(RunRecord::createdAt))
+                    .limit(Math.max(1, limit))
+                    .map(RunRecord::runId)
+                    .toList();
+        });
+    }
+
+    @Override
+    public List<String> findStaleInterruptedRunIds(int ttlSeconds, int limit) {
+        return read(() -> {
+            Instant cutoff = Instant.now().minusSeconds(Math.max(1, ttlSeconds));
+            return state.runs.values().stream()
+                    .filter(r -> r.status() == RunStatus.INTERRUPTED)
+                    .filter(r -> r.updatedAt() != null && r.updatedAt().isBefore(cutoff))
+                    .sorted(Comparator.comparing(RunRecord::updatedAt))
+                    .limit(Math.max(1, limit))
+                    .map(RunRecord::runId)
+                    .toList();
+        });
+    }
+
+    @Override
+    public RetentionResult purgeExpiredRuns(int runRetentionDays, int eventsRetentionDays,
+                                            int batchSize) {
+        lock.lock();
+        try {
+            Instant now = Instant.now();
+            Instant runCutoff = now.minusSeconds(runRetentionDays * 86400L);
+            List<RunRecord> expired = state.runs.values().stream()
+                    .filter(r -> r.status().isTerminal() && r.endedAt() != null
+                            && r.endedAt().isBefore(runCutoff))
+                    .sorted(Comparator.comparing(RunRecord::endedAt))
+                    .limit(Math.max(1, batchSize))
+                    .toList();
+            int runs = 0;
+            int events = 0;
+            int steers = 0;
+            for (RunRecord run : expired) {
+                List<RunEventRecord> evs = state.events.remove(run.runId());
+                events += evs == null ? 0 : evs.size();
+                List<RunSteer> sts = state.steers.remove(run.runId());
+                steers += sts == null ? 0 : sts.size();
+                state.runs.remove(run.runId());
+                runs++;
+            }
+            Instant eventsCutoff = now.minusSeconds(eventsRetentionDays * 86400L);
+            for (Map.Entry<String, List<RunEventRecord>> e : new ArrayList<>(state.events.entrySet())) {
+                if (!state.runs.containsKey(e.getKey())) {
+                    List<RunEventRecord> kept = new ArrayList<>();
+                    for (RunEventRecord ev : e.getValue()) {
+                        if (ev.createdAt() != null && ev.createdAt().isBefore(eventsCutoff)) {
+                            events++;
+                        } else {
+                            kept.add(ev);
+                        }
+                    }
+                    if (kept.isEmpty()) {
+                        state.events.remove(e.getKey());
+                    } else {
+                        state.events.put(e.getKey(), kept);
+                    }
+                }
+            }
+            Instant steerCutoff = now.minusSeconds(7 * 86400L);
+            for (Map.Entry<String, List<RunSteer>> e : new ArrayList<>(state.steers.entrySet())) {
+                List<RunSteer> kept = new ArrayList<>();
+                for (RunSteer s : e.getValue()) {
+                    if (s.consumedAt() != null && s.consumedAt().isBefore(steerCutoff)) {
+                        steers++;
+                    } else {
+                        kept.add(s);
+                    }
+                }
+                if (kept.isEmpty()) {
+                    state.steers.remove(e.getKey());
+                } else {
+                    state.steers.put(e.getKey(), kept);
+                }
+            }
+            return new RetentionResult(runs, events, steers);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public List<String> findUnfinalizedRunIds(int limit) {
+        return read(() -> {
+            Instant cutoff = Instant.now().minusSeconds(60);
+            return state.runs.values().stream()
+                    .filter(r -> r.endedAt() != null && r.finalizedAt() == null
+                            && r.endedAt().isBefore(cutoff))
+                    .sorted(Comparator.comparing(RunRecord::endedAt))
+                    .limit(Math.max(1, limit))
+                    .map(RunRecord::runId)
+                    .toList();
+        });
+    }
+
+    @Override
+    public EngineStats engineStats() {
+        return read(() -> {
+            Map<RunStatus, Long> active = new LinkedHashMap<>();
+            for (RunStatus status : RunStatus.OCCUPYING) {
+                long n = state.runs.values().stream().filter(r -> r.status() == status).count();
+                if (n > 0) {
+                    active.put(status, n);
+                }
+            }
+            Instant now = Instant.now();
+            long oldestQueued = 0;
+            for (RunRecord r : state.runs.values()) {
+                if (r.status() == RunStatus.QUEUED && r.queuedAt() != null) {
+                    oldestQueued = Math.max(oldestQueued,
+                            Math.max(0, now.getEpochSecond() - r.queuedAt().getEpochSecond()));
+                }
+            }
+            long inflight = state.runs.values().stream()
+                    .filter(r -> r.status() == RunStatus.RUNNING).count();
+            return new EngineStats(active, oldestQueued, inflight);
+        });
+    }
+
+    @Override
     public void close() {
         // 内存状态随实例回收，无资源可释放。
     }

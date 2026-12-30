@@ -28,6 +28,8 @@ public enum ErrorCode {
     RATE_LIMITED("rate_limited"),
     RUN_GATE_SATURATED("run_gate_saturated"),
     THREAD_BUSY("thread_busy"),
+    /** W4 /v1/runs* 状态冲突（409）；404 通用 not_found 不泄露存在性。 */
+    RUN_CONFLICT("run_conflict"),
     IDEMPOTENCY_CONFLICT("idempotency_conflict"),
     UNAUTHORIZED("unauthorized"),
     NOT_FOUND("not_found"),

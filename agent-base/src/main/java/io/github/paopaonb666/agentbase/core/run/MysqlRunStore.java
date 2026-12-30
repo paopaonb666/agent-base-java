@@ -13,7 +13,9 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.StringJoiner;
@@ -241,6 +243,291 @@ public final class MysqlRunStore implements RunStore {
                 return out;
             } catch (SQLException e) {
                 throw sqlFailure("listOutboxEvents", e);
+            }
+        });
+    }
+
+    @Override
+    public List<RunOutboxEvent> claimOutboxBatch(String instance, int limit) {
+        return inTransaction(tx -> {
+            Connection conn = tx.connection();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT event_id, event_type, payload_json, status, attempts, created_at,"
+                            + " available_at, published_at, claimed_by, claimed_at"
+                            + " FROM outbox_events WHERE status = 'pending'"
+                            + " AND available_at <= NOW(6)"
+                            + " ORDER BY created_at ASC, event_id ASC LIMIT ?"
+                            + " FOR UPDATE SKIP LOCKED")) {
+                ps.setInt(1, Math.max(1, limit));
+                List<RunOutboxEvent> claimed = new ArrayList<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        claimed.add(new RunOutboxEvent(rs.getString(1), rs.getString(2),
+                                rs.getString(3), rs.getString(4), rs.getInt(5),
+                                instant(rs, 6), instant(rs, 7), instant(rs, 8),
+                                rs.getString(9), instant(rs, 10)));
+                    }
+                }
+                if (claimed.isEmpty()) {
+                    return claimed;
+                }
+                Instant now = tx.now();
+                List<RunOutboxEvent> out = new ArrayList<>(claimed.size());
+                for (RunOutboxEvent e : claimed) {
+                    try (PreparedStatement up = conn.prepareStatement(
+                            "UPDATE outbox_events SET status = 'inflight', claimed_by = ?,"
+                                    + " claimed_at = NOW(6) WHERE event_id = ?"
+                                    + " AND status = 'pending'")) {
+                        up.setString(1, instance);
+                        up.setString(2, e.eventId());
+                        up.executeUpdate();
+                    }
+                    out.add(new RunOutboxEvent(e.eventId(), e.eventType(), e.payloadJson(),
+                            "inflight", e.attempts(), e.createdAt(), e.availableAt(),
+                            e.publishedAt(), instance, now));
+                }
+                return out;
+            } catch (SQLException e) {
+                throw sqlFailure("claimOutboxBatch", e);
+            }
+        });
+    }
+
+    @Override
+    public int resetStaleOutboxInflight(int staleSeconds) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "UPDATE outbox_events SET status = 'pending', claimed_by = NULL,"
+                            + " claimed_at = NULL WHERE status = 'inflight'"
+                            + " AND claimed_at < DATE_SUB(NOW(6), INTERVAL ? SECOND)")) {
+                ps.setInt(1, Math.max(1, staleSeconds));
+                return ps.executeUpdate();
+            } catch (SQLException e) {
+                throw sqlFailure("resetStaleOutboxInflight", e);
+            }
+        });
+    }
+
+    @Override
+    public boolean markOutboxPublished(String eventId, String instance) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "UPDATE outbox_events SET status = 'published', published_at = NOW(6)"
+                            + " WHERE event_id = ? AND status = 'inflight' AND claimed_by = ?")) {
+                ps.setString(1, eventId);
+                ps.setString(2, instance);
+                return ps.executeUpdate() > 0;
+            } catch (SQLException e) {
+                throw sqlFailure("markOutboxPublished", e);
+            }
+        });
+    }
+
+    @Override
+    public int markOutboxFailure(String eventId, String instance) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "UPDATE outbox_events SET"
+                            + " status = CASE WHEN attempts + 1 >= 20 THEN 'dead' ELSE 'pending' END,"
+                            + " available_at = CASE WHEN attempts + 1 >= 20 THEN available_at"
+                            + " ELSE DATE_ADD(NOW(6), INTERVAL LEAST(60, POW(2, LEAST(attempts + 1, 6))) SECOND) END,"
+                            + " attempts = attempts + 1, claimed_by = NULL, claimed_at = NULL"
+                            + " WHERE event_id = ? AND status = 'inflight' AND claimed_by = ?")) {
+                ps.setString(1, eventId);
+                ps.setString(2, instance);
+                return ps.executeUpdate();
+            } catch (SQLException e) {
+                throw sqlFailure("markOutboxFailure", e);
+            }
+        });
+    }
+
+    @Override
+    public OutboxStats outboxStats() {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT COALESCE(SUM(status = 'pending'), 0),"
+                            + " COALESCE(SUM(status = 'dead'), 0),"
+                            + " COALESCE(SUM(status = 'inflight'), 0),"
+                            + " COALESCE(GREATEST(0, TIMESTAMPDIFF(SECOND,"
+                            + "   MIN(CASE WHEN status = 'pending' THEN created_at END), NOW(6))), 0)"
+                            + " FROM outbox_events")) {
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    return new OutboxStats(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4));
+                }
+            } catch (SQLException e) {
+                throw sqlFailure("outboxStats", e);
+            }
+        });
+    }
+
+    @Override
+    public List<String> findExpiredLeaseRunIds(int limit) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT run_id FROM runs WHERE status = 'running'"
+                            + " AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW(6)"
+                            + " ORDER BY lease_expires_at ASC LIMIT ?")) {
+                ps.setInt(1, Math.max(1, limit));
+                return readIds(ps);
+            } catch (SQLException e) {
+                throw sqlFailure("findExpiredLeaseRunIds", e);
+            }
+        });
+    }
+
+    @Override
+    public List<String> findStaleQueuedRunIds(int staleSeconds, int limit) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT run_id FROM runs WHERE status = 'queued'"
+                            + " AND COALESCE(queued_at, created_at) < DATE_SUB(NOW(6), INTERVAL ? SECOND)"
+                            + " ORDER BY COALESCE(queued_at, created_at) ASC LIMIT ?")) {
+                ps.setInt(1, Math.max(1, staleSeconds));
+                ps.setInt(2, Math.max(1, limit));
+                return readIds(ps);
+            } catch (SQLException e) {
+                throw sqlFailure("findStaleQueuedRunIds", e);
+            }
+        });
+    }
+
+    @Override
+    public List<String> findStaleInterruptedRunIds(int ttlSeconds, int limit) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT run_id FROM runs WHERE status = 'interrupted'"
+                            + " AND updated_at < DATE_SUB(NOW(6), INTERVAL ? SECOND)"
+                            + " ORDER BY updated_at ASC LIMIT ?")) {
+                ps.setInt(1, Math.max(1, ttlSeconds));
+                ps.setInt(2, Math.max(1, limit));
+                return readIds(ps);
+            } catch (SQLException e) {
+                throw sqlFailure("findStaleInterruptedRunIds", e);
+            }
+        });
+    }
+
+    private static List<String> readIds(PreparedStatement ps) throws SQLException {
+        List<String> ids = new ArrayList<>();
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                ids.add(rs.getString(1));
+            }
+        }
+        return ids;
+    }
+
+    @Override
+    public RetentionResult purgeExpiredRuns(int runRetentionDays, int eventsRetentionDays,
+                                            int batchSize) {
+        int max = Math.max(1, batchSize);
+        return inTransaction(tx -> {
+            Connection conn = tx.connection();
+            int runs = 0;
+            int events = 0;
+            int steers = 0;
+            try {
+                List<String> ids = new ArrayList<>();
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT run_id FROM runs WHERE status IN ('succeeded','failed','cancelled','resumed')"
+                                + " AND ended_at IS NOT NULL"
+                                + " AND ended_at < DATE_SUB(NOW(6), INTERVAL ? DAY)"
+                                + " ORDER BY ended_at ASC LIMIT ?")) {
+                    ps.setInt(1, Math.max(1, runRetentionDays));
+                    ps.setInt(2, max);
+                    ids = readIds(ps);
+                }
+                if (!ids.isEmpty()) {
+                    String in = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+                    events += deleteByIds(conn, "DELETE FROM run_events WHERE run_id IN (" + in + ")", ids);
+                    steers += deleteByIds(conn, "DELETE FROM run_steers WHERE run_id IN (" + in + ")", ids);
+                    runs = deleteByIds(conn, "DELETE FROM runs WHERE run_id IN (" + in + ")", ids);
+                }
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM run_events WHERE created_at < DATE_SUB(NOW(6), INTERVAL ? DAY)"
+                                + " AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.run_id = run_events.run_id)"
+                                + " LIMIT ?")) {
+                    ps.setInt(1, Math.max(1, eventsRetentionDays));
+                    ps.setInt(2, max);
+                    events += ps.executeUpdate();
+                }
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM run_steers WHERE consumed_at IS NOT NULL"
+                                + " AND consumed_at < DATE_SUB(NOW(6), INTERVAL 7 DAY) LIMIT ?")) {
+                    ps.setInt(1, max);
+                    steers += ps.executeUpdate();
+                }
+            } catch (SQLException e) {
+                throw sqlFailure("purgeExpiredRuns", e);
+            }
+            return new RetentionResult(runs, events, steers);
+        });
+    }
+
+    private static int deleteByIds(Connection conn, String sql, List<String> ids) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < ids.size(); i++) {
+                ps.setString(i + 1, ids.get(i));
+            }
+            return ps.executeUpdate();
+        }
+    }
+
+    @Override
+    public List<String> findUnfinalizedRunIds(int limit) {
+        return inTransaction(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT run_id FROM runs WHERE ended_at IS NOT NULL AND finalized_at IS NULL"
+                            + " AND ended_at < DATE_SUB(NOW(6), INTERVAL 1 MINUTE)"
+                            + " ORDER BY ended_at ASC LIMIT ?")) {
+                ps.setInt(1, Math.max(1, limit));
+                return readIds(ps);
+            } catch (SQLException e) {
+                throw sqlFailure("findUnfinalizedRunIds", e);
+            }
+        });
+    }
+
+    @Override
+    public EngineStats engineStats() {
+        return inTransaction(tx -> {
+            Connection conn = tx.connection();
+            Map<RunStatus, Long> active = new LinkedHashMap<>();
+            try {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT status, COUNT(*) FROM runs WHERE status IN"
+                                + " ('queued','running','paused','interrupted') GROUP BY status")) {
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            active.put(RunStatus.fromWire(rs.getString(1)), rs.getLong(2));
+                        }
+                    }
+                }
+                long oldestQueued = 0;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT COALESCE(GREATEST(0, TIMESTAMPDIFF(SECOND,"
+                                + " MIN(COALESCE(queued_at, created_at)), NOW(6))), 0)"
+                                + " FROM runs WHERE status = 'queued'")) {
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            oldestQueued = rs.getLong(1);
+                        }
+                    }
+                }
+                long inflight = 0;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT COUNT(*) FROM runs WHERE status = 'running'")) {
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            inflight = rs.getLong(1);
+                        }
+                    }
+                }
+                return new EngineStats(active, oldestQueued, inflight);
+            } catch (SQLException e) {
+                throw sqlFailure("engineStats", e);
             }
         });
     }
@@ -497,8 +784,11 @@ public final class MysqlRunStore implements RunStore {
 
         @Override
         public void lockUserGuard(String userId) {
+            // ON DUPLICATE KEY UPDATE 直接取 X 锁建门（避免 INSERT IGNORE 共享锁
+            // 升级 SELECT ... FOR UPDATE 排他锁时多事务互等死锁/重试耗尽）。
             try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT IGNORE INTO user_run_guards (user_id) VALUES (?)")) {
+                    "INSERT INTO user_run_guards (user_id) VALUES (?)"
+                            + " ON DUPLICATE KEY UPDATE user_id = user_id")) {
                 ps.setString(1, userId);
                 ps.executeUpdate();
             } catch (SQLException e) {

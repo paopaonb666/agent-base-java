@@ -96,11 +96,16 @@ public final class Events {
      * 统一终止标注；null 时不序列化——未标注的 done 与旧 wire 逐字节一致
      * （前端向后兼容）。
      */
-    @JsonPropertyOrder({"type", "thread_id", "termination"})
-    public record DoneEvent(String threadId, RunTermination termination) {
+    @JsonPropertyOrder({"type", "thread_id", "termination", "run_id"})
+    public record DoneEvent(String threadId, RunTermination termination, String runId) {
+        /** 既有双参形态：不标注 run_id（wire 上不出现 run_id 字段）。 */
+        public DoneEvent(String threadId, RunTermination termination) {
+            this(threadId, termination, null);
+        }
+
         /** 既有单参形态：不标注终止原因（wire 上不出现 termination 字段）。 */
         public DoneEvent(String threadId) {
-            this(threadId, null);
+            this(threadId, null, null);
         }
 
         @JsonProperty("type")
@@ -110,6 +115,9 @@ public final class Events {
         @JsonInclude(JsonInclude.Include.NON_NULL)
         @JsonProperty("termination")
         public RunTermination termination() { return termination; }
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @JsonProperty("run_id")
+        public String runId() { return runId; }
     }
 
     /**
@@ -118,11 +126,16 @@ public final class Events {
      * 消费端逐字节兼容；枚举值见 {@link io.github.paopaonb666.agentbase.entrypoints.server.ErrorCode}
      * （extensions 不 import server 包，此处持 wire 字符串形态）。
      */
-    @JsonPropertyOrder({"type", "message", "code"})
-    public record ErrorEvent(String message, String code) {
+    @JsonPropertyOrder({"type", "message", "code", "run_id"})
+    public record ErrorEvent(String message, String code, String runId) {
+        /** 既有双参形态：不带 run_id（wire 上不出现 run_id 字段）。 */
+        public ErrorEvent(String message, String code) {
+            this(message, code, null);
+        }
+
         /** 既有单参形态：不带错误码（wire 上不出现 code 字段）。 */
         public ErrorEvent(String message) {
-            this(message, null);
+            this(message, null, null);
         }
 
         @JsonProperty("type")
@@ -130,6 +143,22 @@ public final class Events {
         @JsonInclude(JsonInclude.Include.NON_NULL)
         @JsonProperty("code")
         public String code() { return code; }
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @JsonProperty("run_id")
+        public String runId() { return runId; }
+    }
+
+    /** W4 run 首事件（持久事件 seq=1；type=run；无 run_id 时为旧流兼容省略）。 */
+    @JsonPropertyOrder({"type", "run_id", "attempt", "started_at"})
+    public record RunEvent(String runId, int attempt, String startedAt) {
+        @JsonProperty("type")
+        public String type() { return "run"; }
+        @JsonProperty("run_id")
+        public String runId() { return runId; }
+        @JsonProperty("attempt")
+        public int attempt() { return attempt; }
+        @JsonProperty("started_at")
+        public String startedAt() { return startedAt; }
     }
 
     /** 心跳，防止中间环节关闭空闲的流。 */
@@ -191,6 +220,7 @@ public final class Events {
     /** 事件的 type 字段（SSE event 行）。 */
     public static String typeOf(Object event) {
         if (event instanceof PingEvent) return "ping";
+        if (event instanceof RunEvent) return "run";
         if (event instanceof StepEvent) return "step";
         if (event instanceof DeltaEvent) return "delta";
         if (event instanceof SourcesEvent) return "sources";

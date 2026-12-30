@@ -161,6 +161,9 @@ public final class RunCommitter {
                 || run.leaseEpoch() != lease.epoch()) {
             throw new RunLeaseLostException(lease.runId(), lease.owner(), lease.epoch());
         }
+        if (tx.isThreadDeleted(run.threadId())) {
+            throw new RunLeaseLostException(lease.runId(), lease.owner(), lease.epoch());
+        }
         return run;
     }
 

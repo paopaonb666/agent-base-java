@@ -87,6 +87,30 @@ public class ServerConfiguration {
         return worker;
     }
 
+    /**
+     * app 侧 outbox relay（W3 v3 §6.3）：仅 queue 模式且 RUN_OUTBOX_RELAY_ENABLED=true
+     * 时启动兜底 relay；inline 模式不建任何 Run 引擎线程。broker 不可达时
+     * 后台重试并由 /health run_outbox 报 degraded。
+     */
+    @Bean(destroyMethod = "close")
+    public io.github.paopaonb666.agentbase.core.run.RunRelayRunner runOutboxRelay(
+            Settings settings, AgentRuntime runtime) {
+        if (!"queue".equals(settings.run.executionMode)
+                || !settings.run.outboxRelayEnabled
+                || runtime.runStore() == null
+                || settings.run.queueUrl.value().isBlank()) {
+            return null;
+        }
+        var publisher = new io.github.paopaonb666.agentbase.extensions.runqueue.RunQueuePublisher(
+                settings.run);
+        var relay = new io.github.paopaonb666.agentbase.core.run.RunOutboxRelay(
+                runtime.runStore(), publisher, "app-relay-" + java.util.UUID.randomUUID(), 50);
+        var runner = new io.github.paopaonb666.agentbase.core.run.RunRelayRunner(relay, 1_000L,
+                publisher);
+        runner.start();
+        return runner;
+    }
+
     @Bean
     public AuthBackends.AuthBackend authBackend(Settings settings, AgentRuntime runtime) {
         // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）；
