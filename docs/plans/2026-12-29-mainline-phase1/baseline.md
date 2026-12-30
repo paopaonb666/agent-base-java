@@ -134,3 +134,49 @@ mvn -B -pl agent-base -am -Dtest='ContractsOpenApiCoverageTest,EventsSchemaTest,
   -Dsurefire.failIfNoSpecifiedTests=false test
 mvn -B -s mvn-settings.xml -DskipTests help:effective-pom       # 验证 pom 元数据
 ```
+
+## W1 后
+
+> 采集时间：2026-12-29；工作树含 W1 改动（Run 存储内核）；本地 JDK 21.0.3 + Maven 3.9.6 `mvn.cmd`。
+> 真 MySQL 8 集成测试：临时启动 MySQL 8.0.43（独立端口 3307，库 `agent_base_test`），以
+> `CHECKPOINTER_MYSQL_*` + `REQUIRE_MYSQL_IT=true` 运行；`mvn -B verify` 含全部 15 个 MySQL 8 集成用例（0 skipped）。
+
+| 项 | W0 后 | W1 后 | 变化 |
+|---|---|---|---|
+| `mvn -B verify` 耗时 | 71–72 s | 113 s（01:53 min，含 MySQL 8 集成测试） | +41 s |
+| `agent-base` tests | 1094 | 1146 | +52（W1 新增/扩展用例） |
+| `agent-base-memory` tests | 247 | 247 | 0 |
+| 合计 tests / skipped | 1341 / 0 | **1393 / 0** | +52 |
+| JaCoCo LINE `agent-base` | 12909/15448 = 0.8356 | 14213/16781 = **0.8470** | 覆盖率门（0.78）通过 |
+| JaCoCo BRANCH `agent-base` | 6312/8686 = 0.7267 | 6764/9223 = **0.7334** | — |
+| JaCoCo LINE `agent-base-memory` | 3406/4140 = 0.8227 | 3406/4140 = **0.8227** | 未改动 memory 模块 |
+| JaCoCo BRANCH `agent-base-memory` | 1649/2273 = 0.7255 | 1649/2273 = **0.7255** | — |
+| HTTP 端点 | 44 | 44 | 未增删路由 |
+| `.env.example` 有效键 | 194 | **199**（+5 个 `RUN_*` 键） | `contracts/env.contract.json` 同步，`gen_env_catalog.py --check` OK |
+| SSE 事件类型 | 8 | 8 | 未增删事件 |
+| `CoreStoreDdl` 迁移 | 0011/0012 | **0011/0012/0013_run_engine/0014_usage_ledger** | 新增 0013/0014 |
+
+W1 新增/扩展测试实测（surefire）：
+
+- `RunStatusTest` 4、`RunDomainTest` 5、`RunServiceMemoryTest` 14、`RunStoresTest` 4、`SettingsRunTest` 4（合计 31 个纯内存/配置/装配用例）
+- `MysqlSchemaIntegrationTest` 4、`MysqlRunStoreIntegrationTest` 11（合计 15 个真 MySQL 8 用例）
+- 既有 `CoreStoreDdlTest` 6、`SchemaMigrationsTest` 8、`ThreadDataPurgerTest` 6（含 W1 扩展断言）
+
+W1 新增命令：
+
+```bash
+# 真 MySQL 8 集成测试（以独立端口 3307 为例；CI java job 用 3306 服务容器）
+CHECKPOINTER_MYSQL_HOST=127.0.0.1 CHECKPOINTER_MYSQL_PORT=3307 \
+CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
+CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
+mvn -B -pl agent-base -am -Dtest='MysqlSchemaIntegrationTest,MysqlRunStoreIntegrationTest' \
+  -Dsurefire.failIfNoSpecifiedTests=false -Djacoco.skip=true test
+
+# W1 全量验证（含 MySQL 8 集成测试 + JaCoCo 门）
+CHECKPOINTER_MYSQL_HOST=127.0.0.1 CHECKPOINTER_MYSQL_PORT=3307 \
+CHECKPOINTER_MYSQL_USER=root CHECKPOINTER_MYSQL_PASSWORD=agent_test_pw \
+CHECKPOINTER_MYSQL_DATABASE=agent_base_test REQUIRE_MYSQL_IT=true \
+mvn -B verify
+```
+
+W1 契约门禁复跑（本地）：`gen_env_catalog.py --check` OK（199 键）；契约测试 4 个全绿；5 连变异脚本 5/5 RED（`--tmp-dir D:/agent-base-plan/mut-tmp` 规避 Windows 8.3 短路径下 Maven `-pl` 识别问题；CI Linux 不受影响）。

@@ -265,7 +265,12 @@ public final class MemoryCoreStore implements CoreStore, CoreStore.ClaimOrGetAwa
 
     @Override
     public void insertOutboxEvent(OutboxEvent event) {
-        outbox.put(event.eventId(), event);
+        insertOutboxEventIgnore(event);
+    }
+
+    @Override
+    public void insertOutboxEventIgnore(OutboxEvent event) {
+        outbox.putIfAbsent(event.eventId(), event);
     }
 
     @Override

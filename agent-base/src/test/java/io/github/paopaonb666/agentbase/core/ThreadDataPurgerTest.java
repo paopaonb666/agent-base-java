@@ -54,6 +54,31 @@ class ThreadDataPurgerTest {
                 null, null, redis);
     }
 
+    private static AgentRuntime runtimeWithRunStore(Map<String, AgentModule> modules,
+                                                    Checkpointer checkpointer,
+                                                    UploadedFileStore fileStore,
+                                                    AgentModule.MemoryServicePort memory,
+                                                    CoreStore threadIndex,
+                                                    io.github.paopaonb666.agentbase.core.run.RunStore runStore)
+            throws Exception {
+        Constructor<AgentRuntime> ctor = AgentRuntime.class.getDeclaredConstructor(
+                Settings.class, io.github.paopaonb666.agentbase.core.llm.ModelRuntime.class,
+                Map.class, io.github.paopaonb666.agentbase.core.tools.ToolPool.class,
+                Checkpointer.class, ToolCallRecorder.class, UploadedFileStore.class,
+                AgentModule.MemoryServicePort.class, CoreStore.class,
+                AgentModule.PlanStorePort.class, McpSources.McpAssembly.class,
+                io.github.paopaonb666.agentbase.core.graph.CompactionService.class,
+                io.github.paopaonb666.agentbase.extensions.redissvc.RedisService.class,
+                io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder.class,
+                io.github.paopaonb666.agentbase.extensions.taskqueue.TaskQueue.class,
+                io.github.paopaonb666.agentbase.core.run.RunStore.class);
+        ctor.setAccessible(true);
+        return ctor.newInstance(Settings.load(Map.of("ENV", "development",
+                        "CHECKPOINTER_BACKEND", "memory"), null), null,
+                modules, null, checkpointer, null, fileStore, memory, threadIndex, null,
+                null, null, null, null, null, runStore);
+    }
+
     private static MessageNodeRecord node(String id) {
         return MessageNodeRecord.alive(id, "chat:t1", null, "human", "hi", false,
                 null, null, null, null, null, null, false, false, 1.0, 1, "m-" + id);
@@ -125,6 +150,42 @@ class ThreadDataPurgerTest {
         AgentRuntime rt = runtime(Map.of(), checkpointer, null, memory, null, null);
         ThreadDataPurger.purge(rt, "chat:t1", true);
         verify(memory).purgeThread("chat:t1", true);
+    }
+
+    @Test
+    void purgeWithRunStoreWritesTombstoneCancelsRunAndDeletesState() throws Exception {
+        io.github.paopaonb666.agentbase.core.run.MemoryRunStore runStore =
+                new io.github.paopaonb666.agentbase.core.run.MemoryRunStore();
+        Settings settings = Settings.load(Map.of("ENV", "development",
+                "CHECKPOINTER_BACKEND", "memory"), null);
+        io.github.paopaonb666.agentbase.core.run.RunService runService =
+                new io.github.paopaonb666.agentbase.core.run.RunService(runStore, settings);
+        io.github.paopaonb666.agentbase.core.graph.InMemoryCheckpointer checkpointer =
+                new io.github.paopaonb666.agentbase.core.graph.InMemoryCheckpointer();
+        io.github.paopaonb666.agentbase.core.storage.MemoryCoreStore index =
+                new io.github.paopaonb666.agentbase.core.storage.MemoryCoreStore();
+        index.claimThreadIndex(io.github.paopaonb666.agentbase.core.storage.ThreadIndexRecord
+                .create("chat:t1", "u1", "chat", "标题"));
+        checkpointer.put("chat:t1", new io.github.paopaonb666.agentbase.core.graph.GraphState());
+        checkpointer.put("chat:t1@chat", new io.github.paopaonb666.agentbase.core.graph.GraphState());
+        io.github.paopaonb666.agentbase.core.run.RunRecord run = runService.createRun(
+                io.github.paopaonb666.agentbase.core.run.NewRunRequest.of("u1", "chat", "chat", "chat:t1"));
+        UploadedFileStore fileStore = mock(UploadedFileStore.class);
+        AgentModule.MemoryServicePort memory = mock(AgentModule.MemoryServicePort.class);
+        Map<String, AgentModule> modules = new LinkedHashMap<>();
+        modules.put("chat", mock(AgentModule.class));
+        AgentRuntime rt = runtimeWithRunStore(modules, checkpointer, fileStore, memory, index, runStore);
+
+        ThreadDataPurger.purge(rt, "chat:t1");
+
+        org.junit.jupiter.api.Assertions.assertTrue(runStore.isThreadDeleted("chat:t1"));
+        assertEquals(io.github.paopaonb666.agentbase.core.run.RunStatus.CANCELLED,
+                runStore.findRun(run.runId()).orElseThrow().status());
+        org.junit.jupiter.api.Assertions.assertNull(checkpointer.get("chat:t1"));
+        org.junit.jupiter.api.Assertions.assertNull(checkpointer.get("chat:t1@chat"));
+        org.junit.jupiter.api.Assertions.assertNull(index.getThreadIndex("chat:t1"));
+        verify(fileStore).deleteForThread("chat:t1");
+        verify(memory).purgeThread("chat:t1", false);
     }
 
     @Test

@@ -217,7 +217,12 @@ public final class EnvKeyCatalog {
             new Entry("TASK_QUEUE_PREFETCH_COUNT", "异步任务队列（ADR-017，WP3，默认关闭）"),
             new Entry("TASK_QUEUE_TASK_TIMEOUT_SECONDS", "异步任务队列（ADR-017，WP3，默认关闭）"),
             new Entry("TASK_QUEUE_RECONNECT_MAX_SECONDS", "异步任务队列（ADR-017，WP3，默认关闭）"),
-            new Entry("TASK_QUEUE_EMBEDDED_WORKER", "异步任务队列（ADR-017，WP3，默认关闭）")
+            new Entry("TASK_QUEUE_EMBEDDED_WORKER", "异步任务队列（ADR-017，WP3，默认关闭）"),
+            new Entry("RUN_MAX_ATTEMPTS", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
+            new Entry("RUN_LEASE_SECONDS", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
+            new Entry("RUN_BUSY_MAX_RETRIES", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
+            new Entry("RUN_BUSY_RETRY_SECONDS", "Run 引擎（0.6.0 主干改造；W1 存储内核）"),
+            new Entry("RUN_MAX_ACTIVE_PER_USER", "Run 引擎（0.6.0 主干改造；W1 存储内核）")
     );
 
     /** 全部键名集合（保持 .env.example 顺序）。 */

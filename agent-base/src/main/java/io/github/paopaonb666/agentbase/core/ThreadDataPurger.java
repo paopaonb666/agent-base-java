@@ -40,9 +40,21 @@ public final class ThreadDataPurger {
         }
         List<String> treeNodeIds = new ArrayList<>();
         try (TreeService.Lock ignored = TreeService.writeLock(runtime.redis(), fullThreadId)) {
-            runtime.checkpointer().deleteThread(fullThreadId);
-            for (String moduleName : runtime.modules().keySet()) {
-                runtime.checkpointer().deleteThread(fullThreadId + "@" + moduleName);
+            var runStore = runtime.runStore();
+            boolean deletionViaService = runStore != null;
+            if (deletionViaService) {
+                List<String> derivedKeys = new ArrayList<>();
+                for (String moduleName : runtime.modules().keySet()) {
+                    derivedKeys.add(fullThreadId + "@" + moduleName);
+                }
+                new io.github.paopaonb666.agentbase.core.run.ThreadDeletionService(
+                        runStore, runtime.checkpointer(), runtime.threadIndex())
+                        .deleteThread(fullThreadId, derivedKeys);
+            } else {
+                runtime.checkpointer().deleteThread(fullThreadId);
+                for (String moduleName : runtime.modules().keySet()) {
+                    runtime.checkpointer().deleteThread(fullThreadId + "@" + moduleName);
+                }
             }
             if (runtime.fileStore() != null) {
                 runtime.fileStore().deleteForThread(fullThreadId);
@@ -62,7 +74,7 @@ public final class ThreadDataPurger {
             if (memory != null) {
                 memory.purgeThread(fullThreadId, purgeMemories);
             }
-            if (threadIndex != null) {
+            if (threadIndex != null && !deletionViaService) {
                 threadIndex.deleteThreadIndex(fullThreadId);
             }
         }

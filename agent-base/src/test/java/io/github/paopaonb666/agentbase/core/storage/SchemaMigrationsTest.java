@@ -22,10 +22,40 @@ class SchemaMigrationsTest {
     private static final class FakeExecutor implements SchemaMigrations.Executor {
         final List<String> appliedSql = new ArrayList<>();
         final Set<String> versions = new LinkedHashSet<>();
+        final Set<String> columns = new LinkedHashSet<>();
+        final Set<String> indexes = new LinkedHashSet<>();
+        int lockAttempts = 0;
+        int releaseCount = 0;
+        int failuresBeforeLock = 0;
         private String failOnSql = null;
 
         void failNextTimeOn(String sqlFragment) {
             failOnSql = sqlFragment;
+        }
+
+        @Override
+        public boolean tryAcquireLock(String lockName, int timeoutSeconds) {
+            lockAttempts++;
+            if (failuresBeforeLock > 0) {
+                failuresBeforeLock--;
+                return false;
+            }
+            return true;
+        }
+
+        @Override
+        public void releaseLock(String lockName) {
+            releaseCount++;
+        }
+
+        @Override
+        public boolean columnExists(String table, String column) {
+            return columns.contains(table + "." + column);
+        }
+
+        @Override
+        public boolean indexExists(String table, String index) {
+            return indexes.contains(table + "." + index);
         }
 
         @Override
@@ -95,6 +125,59 @@ class SchemaMigrationsTest {
     private static List<String> statementsWithoutEnsure(FakeExecutor executor) {
         return executor.appliedSql.stream()
                 .filter(sql -> !sql.startsWith("ensure:")).toList();
+    }
+
+    @Test
+    void acquiresAndReleasesMigrationLock() {
+        FakeExecutor executor = new FakeExecutor();
+        SchemaMigrations.apply("test", executor, MIGRATIONS,
+                LoggerFactory.getLogger(SchemaMigrationsTest.class));
+        assertEquals(1, executor.lockAttempts);
+        assertEquals(1, executor.releaseCount);
+    }
+
+    @Test
+    void retriesLockBeforeApplyingAndReleasesAfterSuccess() {
+        FakeExecutor executor = new FakeExecutor();
+        executor.failuresBeforeLock = 2;
+        SchemaMigrations.apply("test", executor, MIGRATIONS,
+                LoggerFactory.getLogger(SchemaMigrationsTest.class));
+        assertEquals(3, executor.lockAttempts);
+        assertEquals(1, executor.releaseCount);
+        assertEquals(Set.of("001_a", "002_b"), executor.versions);
+    }
+
+    @Test
+    void lockExhaustionFailsFastWithoutApplyingOrRecording() {
+        FakeExecutor executor = new FakeExecutor();
+        executor.failuresBeforeLock = 3;
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> SchemaMigrations.apply("test", executor, MIGRATIONS,
+                        LoggerFactory.getLogger(SchemaMigrationsTest.class)));
+        assertTrue(error.getMessage().contains("agent_base_schema_migration"));
+        assertEquals(3, executor.lockAttempts);
+        assertEquals(0, executor.releaseCount);
+        assertEquals(Set.of(), executor.versions);
+        assertEquals(List.of(), executor.appliedSql);
+    }
+
+    @Test
+    void conditionalStepsQueryMetadataAndOnlyApplyMissingDdl() {
+        FakeExecutor executor = new FakeExecutor();
+        executor.columns.add("t.existing_col");
+        executor.indexes.add("t.idx_existing");
+        SchemaMigrations.Migration migration = SchemaMigrations.Migration.ofSteps("003_c", "条件 DDL",
+                new SchemaMigrations.SqlStep("CREATE TABLE IF NOT EXISTS t (id INT)"),
+                new SchemaMigrations.EnsureColumn("t", "existing_col", "ALTER TABLE t ADD COLUMN existing_col INT"),
+                new SchemaMigrations.EnsureColumn("t", "missing_col", "ALTER TABLE t ADD COLUMN missing_col INT"),
+                new SchemaMigrations.EnsureIndex("t", "idx_existing", "ALTER TABLE t ADD KEY idx_existing (id)"),
+                new SchemaMigrations.EnsureIndex("t", "idx_missing", "ALTER TABLE t ADD KEY idx_missing (id)"));
+        SchemaMigrations.apply("test", executor, List.of(migration),
+                LoggerFactory.getLogger(SchemaMigrationsTest.class));
+        assertEquals(List.of("CREATE TABLE IF NOT EXISTS t (id INT)",
+                "ALTER TABLE t ADD COLUMN missing_col INT",
+                "ALTER TABLE t ADD KEY idx_missing (id)"), statementsWithoutEnsure(executor));
+        assertEquals(Set.of("003_c"), executor.versions);
     }
 
     @Test

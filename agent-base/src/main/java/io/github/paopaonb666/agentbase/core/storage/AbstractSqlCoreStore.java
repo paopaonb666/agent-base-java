@@ -504,7 +504,12 @@ abstract class AbstractSqlCoreStore implements CoreStore, CoreStore.ClaimOrGetAw
 
     @Override
     public void insertOutboxEvent(OutboxEvent event) {
-        execute("INSERT INTO outbox_events (event_id, event_type, payload_json, status, attempts, created_at)"
+        insertOutboxEventIgnore(event);
+    }
+
+    @Override
+    public void insertOutboxEventIgnore(OutboxEvent event) {
+        execute("INSERT IGNORE INTO outbox_events (event_id, event_type, payload_json, status, attempts, created_at)"
                         + " VALUES (?, ?, ?, ?, ?, ?)",
                 event.eventId(), event.eventType(), event.payloadJson(),
                 event.status() == null ? "pending" : event.status(), event.attempts(),

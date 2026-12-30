@@ -14,16 +14,23 @@
 - CI `java` job 增加 MySQL 8.0 / Redis 7 / RabbitMQ 3-management 服务容器与中间件连接 env（供 W1+ 的 `*IT` 使用；W0 现有测试仍不连外部依赖）。
 - 根 `pom.xml` 补齐 Maven Central 元数据：`url`、`licenses`（Apache-2.0）、`developers`、`scm`（不发布、不新增发布 workflow）。
 - 新增 `docs/freeze-policy.md`（规范源与 Python 冻结口径）、`docs/plans/2026-12-29-mainline-phase1/`（v3 方案存档、基线实测 `baseline.md`、计划索引、`spikes/release-central.md` 发布前置 spike）、`docs/releasing.md`（v0 骨架）。
+- W1 Run 存储内核（0.6.0 主干一期）：新增迁移 `0013_run_engine`（`runs` 全列含 v3 `dispatch_seq/busy_retries/queued_at/events_pruned_before_seq/finalizer_claim_token/finalizer_claimed_at`、`run_events`、`run_steers`、`user_run_guards`、`thread_deletions`，以及 `outbox_events` 的 `available_at/claimed_by/claimed_at` 与 `idx_outbox_available`）与 `0014_usage_ledger`（`usage_records` 含 `attempt`）；`SchemaMigrations` 增加 `GET_LOCK('agent_base_schema_migration',30)` 领跑与 `information_schema` 条件 DDL（`EnsureColumn`/`EnsureIndex`，不使用 MySQL 8 不支持的 `ADD COLUMN/CREATE INDEX IF NOT EXISTS`）。
+- 新增 `core.run`：`RunStatus` 8 状态机（`isTerminal={succeeded,failed,cancelled,resumed}`、封闭合法迁移表）、`RunStore`/`MysqlRunStore`/`MemoryRunStore`、`RunService`（create/claim/finish/cancel/resume/steer 的 CAS、I1 线程独占、`user_run_guards` 行锁用户配额门、fencing 与 THREAD_BUSY 防御性映射）、`RunDispatch`（`enqueue(txConn, runId, delay)`：`dispatch_seq+1` + `md5("run.execute:"+run_id+":"+dispatch_seq)` `INSERT IGNORE` outbox）、`ThreadDeletionService`（墓碑 + 取消 occupying run + 删状态/索引；`ThreadDataPurger` 已委托）。
+- `CoreStore` 新增 `insertOutboxEventIgnore`，`insertOutboxEvent` 统一为 `INSERT IGNORE` 语义（重复 `event_id` 不再抛 1062）；`RunLocks` 标记 `@Deprecated`（新 Run 引擎不再使用，W4 旧路由委托后退役）。
+- `Settings` 新增 `RunSettings`（`RUN_MAX_ATTEMPTS=3` / `RUN_LEASE_SECONDS=60` / `RUN_BUSY_MAX_RETRIES=10` / `RUN_BUSY_RETRY_SECONDS=3` / `RUN_MAX_ACTIVE_PER_USER=3`），同步 `.env.example`、`contracts/env.contract.json`、`EnvKeyCatalog`（env 键 194 → 199）。
+- 新增 W1 测试：`RunStatusTest` / `RunDomainTest` / `RunServiceMemoryTest` / `RunStoresTest` / `SettingsRunTest` / `SchemaMigrationsTest` 条件 DDL 用例，以及真 MySQL 8 集成测试 `MysqlSchemaIntegrationTest`（迁移全列/索引、条件 DDL 修复、双连接 `GET_LOCK` 并发迁移、`insertOutboxEventIgnore`）与 `MysqlRunStoreIntegrationTest`（CAS 并发、事件序号并发、配额 5 创 3、I1 线程独占、resumed 写 `ended_at/outcome`、`uk_runs_resume_of`、THREAD_BUSY 退避、steer 队列、线程删除单事务）。
 
 ### Changed
 
 - 差异登记簿改名：`git mv` 迁移为 `docs/reference-differences.md`（保留历史）；全仓引用同步更新；文件头补三行性质说明，§二改称「规范面（原 Java 侧扩展）」，§三「待修」保留（清零目标 W6）。
 - `README.md` 顶部增加规范源声明（本仓库为 canonical implementation；Python 仓冻结为对照实现）；`CONTRIBUTING.md` 契约源口径更新为本仓库 `contracts/`（同 PR 更新并过 `contracts` job）。
 - 仅测试范围新增依赖：`com.networknt:json-schema-validator:1.5.6`、`org.yaml:snakeyaml`（版本随 Spring Boot BOM）；无生产运行期新依赖、无表/迁移/路由/事件类型改动、`Settings` 解析逻辑未改。
+- W1：`CoreStore.insertOutboxEvent` 改为 `INSERT IGNORE`（幂等）；`MysqlCoreStore` 自举入口抽出 `MysqlSchema.ensure` 与 `MysqlMigrationExecutor` 供 RunStore 共用；`AgentRuntime` 增加 `runStore()`（随 checkpointer 后端装配 memory/mysql，未知后端为 null）。
 
 ### Docs
 
 - 0.6.0 主干一期 W0 基线实测：`mvn -B verify` 1336 tests（1090 + 246）、0 skipped、JaCoCo 行覆盖 0.8354 / 0.8222；44 端点 / 194 env 键 / 8 SSE 事件 / 迁移 0011–0012（详见 `docs/plans/2026-12-29-mainline-phase1/baseline.md`）。
+- W1 后实测：`mvn -B verify` 1393 tests（1146 + 247）、0 skipped、JaCoCo 行覆盖 0.8470 / 0.8227；199 env 键 / 迁移 0011–0014；真 MySQL 8 集成测试 15 用例通过（详见 `baseline.md` 的「W1 后」节）。
 - `docs/releasing.md` v0 骨架：版本唯一来源、tag 规范、staging 消费者 Gate 设计与回滚说明（W6 补全）。
 
 ## [0.5.0] - 2026-12-29

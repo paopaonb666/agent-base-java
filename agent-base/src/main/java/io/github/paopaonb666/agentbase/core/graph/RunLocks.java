@@ -21,7 +21,13 @@ import io.github.paopaonb666.agentbase.extensions.redissvc.RedisService;
  * + token + Lua 安全释放 + 后台续租），多 worker 下同样互斥；Redis 缺席或
  * 故障时回退进程内 {@link ReentrantLock}（单进程语义不变）。调用方只依赖
  * {@link Handle#release()}，断连/异常路径由 finally 覆盖。
+ *
+ * @deprecated 0.6.0 W1 起新 Run 引擎（inline 与 queue）不再获取 RunLocks：
+ *     线程独占由 {@code core.run.RunService} 的 I1（thread_index 行锁 +
+ *     occupying 查询）保证，执行期互斥由 DB 租约（lease_owner/lease_epoch）
+ *     保证；本类只留在旧子图/旧调用路径（v3 §5.3），W4 旧路由委托完成后退役。
  */
+@Deprecated
 public final class RunLocks {
 
     private static final Logger LOG = LoggerFactory.getLogger(RunLocks.class);

@@ -9,7 +9,7 @@
 |---|---|---|
 | `openapi.yaml` | HTTP 路径/方法/参数名/响应码/流式标注（`x-produces`）；字段级 schema 于 W4 补齐 | `ContractsOpenApiCoverageTest`（agent-base，Spring `RequestMappingHandlerMapping` 反射双向覆盖）+ `agent-base-memory` 的全量覆盖测试（含 `/v1/memory*`） |
 | `events.schema.json` | SSE 封闭事件集（W0：8 类型）严格 JSON Schema（draft 2020-12） | `EventsSchemaTest`（逐类型/枚举校验 `Events.dataJson` 真实序列化结果） |
-| `env.contract.json` | 从 `.env.example` 提取的 194 个有效键（分节 + default + note） | `EnvContractTest`（`.env.example` ↔ 本文件 ↔ `EnvKeyCatalog` 三向相等） |
+| `env.contract.json` | 从 `.env.example` 提取的 199 个有效键（W1 新增 5 个 RUN_* 键）（分节 + default + note） | `EnvContractTest`（`.env.example` ↔ 本文件 ↔ `EnvKeyCatalog` 三向相等） |
 
 `events.md` 说明 SSE 帧格式与事件清单；`EnvKeyCatalog` 位于
 `agent-base/src/main/java/io/github/paopaonb666/agentbase/core/config/EnvKeyCatalog.java`（W5 将改为由它驱动 `Settings` 装载）。
