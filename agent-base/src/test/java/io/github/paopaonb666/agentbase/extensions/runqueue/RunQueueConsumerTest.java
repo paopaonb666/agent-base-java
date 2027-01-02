@@ -3,6 +3,9 @@ package io.github.paopaonb666.agentbase.extensions.runqueue;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.ShutdownListener;
+import com.rabbitmq.client.ShutdownSignalException;
+import org.mockito.ArgumentCaptor;
 import io.github.paopaonb666.agentbase.core.config.Secret;
 import io.github.paopaonb666.agentbase.core.config.Settings;
 import org.junit.jupiter.api.AfterEach;
@@ -112,4 +115,41 @@ class RunQueueConsumerTest {
         Mockito.verify(channel).close();
     }
 
+
+    @Test
+    void reconnectsAfterConnectionShutdown() throws Exception {
+        Settings.RunSettings s = settings();
+        ConnectionFactory factory = Mockito.mock(ConnectionFactory.class);
+        Connection conn1 = Mockito.mock(Connection.class);
+        Connection conn2 = Mockito.mock(Connection.class);
+        Channel ch1 = Mockito.mock(Channel.class);
+        Channel ch2 = Mockito.mock(Channel.class);
+        Mockito.when(factory.newConnection("agent-base-run-worker")).thenReturn(conn1, conn2);
+        Mockito.when(conn1.createChannel()).thenReturn(ch1);
+        Mockito.when(conn2.createChannel()).thenReturn(ch2);
+        Mockito.when(ch1.basicConsume(Mockito.eq(s.queueName), Mockito.eq(false), Mockito.any()))
+                .thenReturn("ctag1");
+        Mockito.when(ch2.basicConsume(Mockito.eq(s.queueName), Mockito.eq(false), Mockito.any()))
+                .thenReturn("ctag2");
+        Mockito.when(ch1.isOpen()).thenReturn(true);
+        Mockito.when(ch2.isOpen()).thenReturn(true);
+        ArgumentCaptor<ShutdownListener> listener = ArgumentCaptor.forClass(ShutdownListener.class);
+        RunQueueConsumer consumer = new RunQueueConsumer(s, runId -> { }, factory);
+        consumer.start();
+        Mockito.verify(conn1).addShutdownListener(listener.capture());
+        listener.getValue().shutdownCompleted(Mockito.mock(ShutdownSignalException.class));
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                Mockito.verify(factory, Mockito.times(2)).newConnection("agent-base-run-worker");
+                break;
+            } catch (AssertionError notYet) {
+                Thread.sleep(50);
+            }
+        }
+        assertTrue(consumer.isRunning());
+        Mockito.verify(factory, Mockito.times(2)).newConnection("agent-base-run-worker");
+        consumer.close();
+        Mockito.verify(ch2).close();
+    }
 }

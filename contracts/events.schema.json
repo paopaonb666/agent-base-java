@@ -30,6 +30,12 @@
     },
     {
       "$ref": "#/$defs/error"
+    },
+    {
+      "$ref": "#/$defs/agent_handoff"
+    },
+    {
+      "$ref": "#/$defs/plan_replan"
     }
   ],
   "$defs": {
@@ -230,7 +236,11 @@
             "llm_unavailable",
             "recursion_limit",
             "internal_error",
-            "run_conflict"
+            "run_conflict",
+            "forbidden",
+            "budget_exceeded",
+            "policy_denied",
+            "sandbox_unavailable"
           ]
         },
         "run_id": {
@@ -367,6 +377,34 @@
             "null"
           ]
         }
+      }
+    },
+    "agent_handoff": {
+      "title": "agent_handoff",
+      "description": "多 Agent handoff 起止事件（W10）。",
+      "type": "object",
+      "required": ["type", "status", "from", "to", "detail"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "agent_handoff" },
+        "status": { "enum": ["start", "end", "error"] },
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "detail": { "type": ["string", "null"] }
+      }
+    },
+    "plan_replan": {
+      "title": "plan_replan",
+      "description": "planner 重规划事件（W10）。",
+      "type": "object",
+      "required": ["type", "attempt", "failed_tasks", "task_count", "detail"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "plan_replan" },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "failed_tasks": { "type": "integer", "minimum": 0 },
+        "task_count": { "type": "integer", "minimum": 0 },
+        "detail": { "type": ["string", "null"] }
       }
     }
   }

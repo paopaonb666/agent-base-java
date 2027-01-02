@@ -238,6 +238,43 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         this.vectorIndex = vectorIndex;
         this.redis = redis;
         this.pipeline = llm == null ? null : new MemoryPipeline(llm, fastLlm, settings, new Ops());
+        recoverPendingJobs();
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper JOB_JSON =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
+    /** 启动恢复：把持久化的 pending 任务重新放回内存重试队列。 */
+    private void recoverPendingJobs() {
+        try {
+            for (Models.MemoryJob job : store.listPendingJobs(CAPTURE_RETRY_QUEUE_CAPACITY)) {
+                if (!"capture".equals(job.op())) {
+                    continue;
+                }
+                com.fasterxml.jackson.databind.JsonNode node = JOB_JSON.readTree(job.payloadJson());
+                String transcript = node.path("transcript").asText("");
+                int humanCount = node.path("humanCount").asInt(0);
+                boolean force = node.path("force").asBoolean(false);
+                captureRetries.offer(new CaptureTask(job.userId(), job.agentId(), job.threadId(),
+                        transcript, humanCount, force, job.attempts(), null));
+            }
+            if (!captureRetries.isEmpty()) {
+                ensureCaptureRetryWorker();
+            }
+        } catch (Exception e) {
+            LOG.warn("memory: 恢复持久化任务失败（忽略，继续启动）：{}", e.toString());
+        }
+    }
+
+    private void ensureCaptureRetryWorker() {
+        synchronized (captureRetryStartLock) {
+            if (captureRetryWorker == null && !stopped) {
+                Thread worker = new Thread(this::drainCaptureRetries, "memory-capture-retry");
+                worker.setDaemon(true);
+                worker.start();
+                captureRetryWorker = worker;
+            }
+        }
     }
 
     /**
@@ -280,6 +317,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         if (store == null) {
             return null;
         }
+        store = new io.github.paopaonb666.agentbase.memory.store.TenantScopedMemoryStore(store);
         return new MemoryService(store, Embeddings.build(settings, redis), settings, llm, fastLlm,
                 settings.memory.vectorPushdown ? VectorIndexPort.bruteForce() : null, redis);
     }
@@ -837,6 +875,41 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
     }
 
     @Override
+    public Map<String, Object> exportUserData(String userId) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("user_id", userId);
+        List<Map<String, Object>> memories = new ArrayList<>();
+        for (MemoryRecord record : store.listMemories(userId, null, true, null, null, 100000, false)) {
+            memories.add(record.meta());
+        }
+        List<Map<String, Object>> blocks = new ArrayList<>();
+        for (MemoryBlock block : store.listAllBlocks(userId)) {
+            Map<String, Object> item = new LinkedHashMap<>(block.toDict());
+            item.put("user_id", block.userId());
+            blocks.add(item);
+        }
+        List<Map<String, Object>> ops = new ArrayList<>();
+        for (MemoryOp op : store.listOps(userId, 1000)) {
+            ops.add(op.toDict());
+        }
+        out.put("memories", memories);
+        out.put("blocks", blocks);
+        out.put("ops", ops);
+        out.put("counts", Map.of("memories", memories.size(), "blocks", blocks.size(), "ops", ops.size()));
+        return out;
+    }
+
+    @Override
+    public Map<String, Object> eraseUserData(String userId) {
+        int removed = store.deleteAllForUser(userId);
+        invalidateSearchCache();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("user_id", userId);
+        out.put("deleted", removed);
+        return out;
+    }
+
+    @Override
     public String healthProbe() {
         try {
             store.listOps(null, 1);
@@ -1224,6 +1297,22 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
             return; // 已关闭：不再接收（close 之后的 captureTurn 不属于正常流程）
         }
         List<ChatMessage> snapshot = messages == null ? null : new ArrayList<>(messages);
+        String tenant = io.github.paopaonb666.agentbase.core.security.TenantContext.currentTenantId();
+        String turnKey = sha256Hex(threadId + "|" + transcript);
+        try {
+            var existing = store.findJobByKey(tenant, userId, threadId, turnKey, "capture");
+            if (existing.isPresent() && "pending".equals(existing.get().status())) {
+                return; // 幂等：同一 (tenant,user,thread,turn,op) 已在队列中
+            }
+            String payload = JOB_JSON.writeValueAsString(Map.of(
+                    "transcript", transcript == null ? "" : transcript,
+                    "humanCount", humanCount, "force", force));
+            store.saveJob(new Models.MemoryJob(Models.newMemoryId(), tenant, userId, agentId,
+                    threadId, turnKey, "capture", payload, "pending", attempt, "",
+                    Models.now(), Models.now()));
+        } catch (Exception e) {
+            LOG.warn("memory: 持久化 capture 任务失败（继续内存重试）：{}", e.toString());
+        }
         if (!captureRetries.offer(new CaptureTask(userId, agentId, threadId,
                 transcript, humanCount, force, attempt, snapshot))) {
             LOG.warn("memory: capture 重试队列已满（{}），丢弃本轮失败转写（user='{}'）",
@@ -1233,13 +1322,30 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         synchronized (captureRetrySignal) {
             captureRetrySignal.notifyAll();
         }
-        synchronized (captureRetryStartLock) {
-            if (captureRetryWorker == null) {
-                Thread worker = new Thread(this::drainCaptureRetries, "memory-capture-retry");
-                worker.setDaemon(true);
-                worker.start();
-                captureRetryWorker = worker;
-            }
+        ensureCaptureRetryWorker();
+    }
+
+    private static String sha256Hex(String text) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            return java.util.HexFormat.of().formatHex(md.digest((text == null ? "" : text)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return String.valueOf(text == null ? "" : text.hashCode());
+        }
+    }
+
+    private void finishJob(CaptureTask task, int attempts, String status, String error) {
+        try {
+            String tenant = io.github.paopaonb666.agentbase.core.security.TenantContext.currentTenantId();
+            String turnKey = sha256Hex(task.threadId() + "|" + task.transcript());
+            store.findJobByKey(tenant, task.userId(), task.threadId(), turnKey, "capture").ifPresent(job -> {
+                store.updateJob(new Models.MemoryJob(job.jobId(), job.tenantId(), job.userId(),
+                        job.agentId(), job.threadId(), job.turnKey(), job.op(), job.payloadJson(),
+                        status, attempts, error, job.createdAt(), Models.now()));
+            });
+        } catch (Exception e) {
+            LOG.warn("memory: 更新持久化任务失败（忽略）：{}", e.toString());
         }
     }
 
@@ -1315,8 +1421,10 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
                         attempts, task.userId(), task.threadId(), e.toString());
                 recordOp("capture_retry", task.userId(), task.agentId(), task.threadId(),
                         Map.of("attempts", attempts), "error", errorText, durationMs);
+                finishJob(task, attempts, "failed", errorText);
                 Metrics.memory().observe("capture_retry", "error", durationMs / 1000.0);
             } else {
+                finishJob(task, attempts, "pending", errorText);
                 requeueCapture(task.withAttempt(attempts));
             }
             return;
@@ -1324,6 +1432,7 @@ public final class MemoryService implements AgentModule.MemoryServicePort {
         long durationMs = (System.nanoTime() - started) / 1_000_000;
         recordOp("capture_retry", task.userId(), task.agentId(), task.threadId(),
                 Map.of("attempts", task.attempt()), "ok", "", durationMs);
+        finishJob(task, task.attempt(), "done", "");
         Metrics.memory().observe("capture_retry", "ok", durationMs / 1000.0);
     }
 

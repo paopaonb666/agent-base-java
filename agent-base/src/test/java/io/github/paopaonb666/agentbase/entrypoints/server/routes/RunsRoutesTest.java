@@ -456,7 +456,9 @@ class RunsRoutesTest {
         assertEquals(2, ((List<?>) runUsage.get("items")).size());
         assertEquals(404, expectHttp(404, () -> routes.runUsage(runId, "u2", null, null, null)).status());
 
-        Map<String, Object> usage = routes.usage("2026-12-29T00:00:00Z", "2026-12-31T00:00:00Z",
+        Instant now = Instant.now();
+        Map<String, Object> usage = routes.usage(now.minusSeconds(86_400).toString(),
+                now.plusSeconds(86_400).toString(),
                 "day", "+08:00", "u1", null, null, null);
         assertEquals("u1", usage.get("user_id"));
         assertEquals("day", usage.get("group_by"));

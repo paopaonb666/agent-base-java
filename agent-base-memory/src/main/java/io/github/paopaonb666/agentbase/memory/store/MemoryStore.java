@@ -94,6 +94,16 @@ public interface MemoryStore extends AutoCloseable {
 
     boolean deleteBlock(String userId, String agentId, String label);
 
+    /** 列出某用户的全部记忆块（跨 agent），用于隐私导出/擦除。 */
+    default List<Models.MemoryBlock> listAllBlocks(String userId) {
+        return listBlocks(userId, "*");
+    }
+
+    /** 删除某用户的全部记忆相关数据，返回删除行数；默认 0 表示后端不支持。 */
+    default int deleteAllForUser(String userId) {
+        return 0;
+    }
+
     // ── SummaryRepo：线程滚动摘要（session_summaries 表） ─────────────
 
     Models.SessionSummary getSummary(String userId, String threadId);
@@ -227,6 +237,25 @@ public interface MemoryStore extends AutoCloseable {
         throw new UnsupportedOperationException(
                 "deleteMemoriesForThread 未实现：本后端不支持按线程清理跨会话记忆");
     }
+
+    // ── PipelineJobRepo：记忆管线持久化任务（memory_pipeline_jobs 表） ──
+
+    default void saveJob(Models.MemoryJob job) {}
+
+    default java.util.Optional<Models.MemoryJob> findJob(String jobId) {
+        return java.util.Optional.empty();
+    }
+
+    default java.util.Optional<Models.MemoryJob> findJobByKey(String tenantId, String userId,
+                                                             String threadId, String turnKey, String op) {
+        return java.util.Optional.empty();
+    }
+
+    default List<Models.MemoryJob> listPendingJobs(int limit) {
+        return List.of();
+    }
+
+    default void updateJob(Models.MemoryJob job) {}
 
     @Override
     default void close() {}

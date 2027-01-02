@@ -186,7 +186,7 @@ public final class SupervisorGraphs {
                         } else {
                             output = runHandoff(request, state.messages(), subgraphs, nodeCtx,
                                     handoffFileStore, handoffSpillThresholdChars,
-                                    handoffToolResultCapTokens);
+                                    handoffToolResultCapTokens, ctx.settings());
                             executed++;
                             lastTarget = request.name() == null ? lastTarget
                                     : request.name().substring(
@@ -207,6 +207,60 @@ public final class SupervisorGraphs {
                 .addEdge("handoffs", "supervisor")
                 // 压缩终态钩子（#328）随 ModuleContext 带入（#330 写回互斥）。
                 .compile(ctx.checkpointer(), MODULE_NAME, ctx.toolPool(), ctx.compactionHook(), ctx.redis());
+    }
+
+    /** W10 durable 子 run：写入子 RunRecord（parent_run_id/root_run_id/agent_id），执行内联完成后终结。 */
+    private static String createChildRun(NodeContext nodeCtx, String target) {
+        try {
+            var runCtx = nodeCtx.runContext();
+            var parent = runCtx.run();
+            String childId = io.github.paopaonb666.agentbase.core.run.RunIds.newRunId();
+            runCtx.store().inTransaction(tx -> {
+                tx.insertRun(new io.github.paopaonb666.agentbase.core.run.RunInsert(
+                        childId, parent.userId(), target, target, parent.threadId(),
+                        io.github.paopaonb666.agentbase.core.run.RunKind.SUBAGENT,
+                        parent.mode(), parent.profile(), null, null, parent.tenantId(),
+                        parent.runId(),
+                        parent.rootRunId() == null || parent.rootRunId().isBlank()
+                                ? parent.runId() : parent.rootRunId(), target));
+                var child = tx.lockRun(childId);
+                if (child != null) {
+                    tx.updateRun(io.github.paopaonb666.agentbase.core.run.RunRecord.builder(child)
+                            .status(io.github.paopaonb666.agentbase.core.run.RunStatus.RUNNING)
+                            .startedAt(java.time.Instant.now())
+                            .build());
+                }
+                return childId;
+            });
+            return childId;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void finishChildRun(NodeContext nodeCtx, String childRunId, boolean ok, String errorCode) {
+        if (childRunId == null) {
+            return;
+        }
+        try {
+            var runCtx = nodeCtx.runContext();
+            runCtx.store().inTransaction(tx -> {
+                var child = tx.lockRun(childRunId);
+                if (child == null || child.status().isTerminal()) {
+                    return null;
+                }
+                tx.updateRun(io.github.paopaonb666.agentbase.core.run.RunRecord.builder(child)
+                        .status(ok ? io.github.paopaonb666.agentbase.core.run.RunStatus.SUCCEEDED
+                                : io.github.paopaonb666.agentbase.core.run.RunStatus.FAILED)
+                        .outcome(ok ? "ok" : "error")
+                        .errorCode(ok ? null : errorCode)
+                        .endedAt(java.time.Instant.now())
+                        .finalizedAt(java.time.Instant.now())
+                        .build());
+                return childRunId;
+            });
+        } catch (Exception ignored) {
+        }
     }
 
     /**
@@ -255,7 +309,8 @@ public final class SupervisorGraphs {
     private static String runHandoff(ToolExecutionRequest request, List<ChatMessage> messages,
                                      Map<String, CompiledGraph> subgraphs, NodeContext nodeCtx,
                                      io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore fileStore,
-                                     int spillThresholdChars, int toolResultCapTokens) {
+                                     int spillThresholdChars, int toolResultCapTokens,
+                                     io.github.paopaonb666.agentbase.core.config.Settings settings) {
         String toolName = request.name() == null ? "" : request.name();
         String target = toolName.startsWith(HANDOFF_TOOL_PREFIX)
                 ? toolName.substring(HANDOFF_TOOL_PREFIX.length())
@@ -283,8 +338,22 @@ public final class SupervisorGraphs {
         // agent，无子图快照复用）；子代理的暂停已透传到父线程（见下），
         // 子图侧暂停快照不再有独立价值。
         subgraph.deleteThread(subConfig);
-        GraphState finalState = subgraph.stream(
-                new GraphState(messagesForSubgraph(messages), Map.of()), subConfig, forwardSink);
+        boolean durable = settings != null && settings.governance.supervisorDurableSubagents
+                && nodeCtx.runContext() != null;
+        String childRunId = durable ? createChildRun(nodeCtx, target) : null;
+        nodeCtx.emit(new io.github.paopaonb666.agentbase.extensions.events.Events.AgentHandoffEvent(
+                "start", "supervisor", target, "handoff to " + target));
+        GraphState finalState;
+        try {
+            finalState = subgraph.stream(
+                    new GraphState(messagesForSubgraph(messages), Map.of()), subConfig, forwardSink);
+        } catch (RuntimeException e) {
+            finishChildRun(nodeCtx, childRunId, false, e.getClass().getSimpleName());
+            throw e;
+        }
+        finishChildRun(nodeCtx, childRunId, true, null);
+        nodeCtx.emit(new io.github.paopaonb666.agentbase.extensions.events.Events.AgentHandoffEvent(
+                "end", "supervisor", target, "handoff finished"));
         // R3-D3：子代理暂停 → 透传待审批调用到父线程（继承 calls 明细；
         // 派生 threadId 的门判定经 byTool 回退延续父线程决定）。
         if (finalState.extra().get("pending_approval") instanceof Map<?, ?> pending) {

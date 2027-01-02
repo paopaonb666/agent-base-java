@@ -43,18 +43,33 @@ public class SystemRoutes {
     /** /models 拉取器（可测性分离：测试注入假应答）。 */
     interface ModelsFetcher {
         java.net.http.HttpResponse<String> fetch(String url, String apiKey) throws Exception;
+
+        /** 带超时（毫秒）的拉取；旧实现只需覆盖两参版本即可保持兼容。 */
+        default java.net.http.HttpResponse<String> fetch(String url, String apiKey, long timeoutMs)
+                throws Exception {
+            return fetch(url, apiKey);
+        }
     }
 
-    private static final ModelsFetcher DEFAULT_FETCHER = (url, apiKey) -> {
-        java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
-                .connectTimeout(java.time.Duration.ofSeconds((long) MODEL_PROBE_TIMEOUT_SECONDS))
-                .build();
-        java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
-                .uri(java.net.URI.create(url))
-                .header("Authorization", "Bearer " + apiKey)
-                .timeout(java.time.Duration.ofSeconds((long) MODEL_PROBE_TIMEOUT_SECONDS))
-                .GET().build();
-        return client.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+    private static final ModelsFetcher DEFAULT_FETCHER = new ModelsFetcher() {
+        @Override
+        public java.net.http.HttpResponse<String> fetch(String url, String apiKey) throws Exception {
+            return fetch(url, apiKey, (long) (MODEL_PROBE_TIMEOUT_SECONDS * 1000));
+        }
+
+        @Override
+        public java.net.http.HttpResponse<String> fetch(String url, String apiKey, long timeoutMs)
+                throws Exception {
+            java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofMillis(timeoutMs))
+                    .build();
+            java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create(url))
+                    .header("Authorization", "Bearer " + apiKey)
+                    .timeout(java.time.Duration.ofMillis(timeoutMs))
+                    .GET().build();
+            return client.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+        }
     };
 
     private final AgentRuntime runtime;
@@ -62,6 +77,13 @@ public class SystemRoutes {
     private final io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth;
     /** 事件触发器（ADR-007）：未启用时 holder 为 null 或 scheduler 为 null。 */
     private final io.github.paopaonb666.agentbase.extensions.scheduler.SchedulerHolder schedulerHolder;
+    /** inline 模式 fork 新 run 的进程内执行器（queue 模式 submit 为 no-op）。 */
+    private io.github.paopaonb666.agentbase.entrypoints.server.RunInlineDispatcher runDispatcher;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRunDispatcher(io.github.paopaonb666.agentbase.entrypoints.server.RunInlineDispatcher dispatcher) {
+        this.runDispatcher = dispatcher;
+    }
 
     public SystemRoutes(AgentRuntime runtime,
                         io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends.AuthBackend auth) {
@@ -98,18 +120,28 @@ public class SystemRoutes {
             }
         }
         String url = baseUrl.replaceAll("/+$", "") + "/models";
-        String status;
-        try {
-            java.net.http.HttpResponse<String> response = fetcher.fetch(url, settings.llm.apiKey.value());
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                status = "error:http:" + response.statusCode();
-            } else if (!modelsShapeValid(response.body())) {
-                status = "error:shape:not-openai-models";
-            } else {
-                status = "ok";
+        long timeoutMs = Math.max(100, settings.observability.healthProbeModelTimeoutMs);
+        int attempts = Math.max(0, settings.observability.healthProbeModelRetries) + 1;
+        String status = "error:net:Unknown";
+        for (int attempt = 1; attempt <= attempts; attempt++) {
+            try {
+                java.net.http.HttpResponse<String> response =
+                        fetcher.fetch(url, settings.llm.apiKey.value(), timeoutMs);
+                if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                    status = "error:http:" + response.statusCode();
+                } else if (!modelsShapeValid(response.body())) {
+                    status = "error:shape:not-openai-models";
+                } else {
+                    status = "ok";
+                }
+                break;
+            } catch (Exception e) {
+                status = "error:net:" + e.getClass().getSimpleName();
+                if (attempt < attempts) {
+                    LOG.debug("health: model probe attempt {} failed for {}: {}",
+                            attempt, baseUrl, status);
+                }
             }
-        } catch (Exception e) {
-            status = "error:net:" + e.getClass().getSimpleName();
         }
         if (!"ok".equals(status)) {
             LOG.warn("health: model endpoint probe failed for {}: {}", baseUrl, status);
@@ -278,6 +310,27 @@ public class SystemRoutes {
                 run.put("error", exc.getClass().getSimpleName() + ": " + exc.getMessage());
             }
             body.put("run", run);
+            try {
+                List<Map<String, Object>> workers = new ArrayList<>();
+                long staleSeconds = Math.max(1, runtime.settings().run.heartbeatSeconds) * 3L;
+                for (Map<String, Object> w : runStore.listWorkers()) {
+                    Map<String, Object> row = new LinkedHashMap<>(w);
+                    boolean stale = false;
+                    Object hb = w.get("last_heartbeat_at");
+                    if (hb != null) {
+                        try {
+                            stale = java.time.Instant.parse(String.valueOf(hb))
+                                    .isBefore(java.time.Instant.now().minusSeconds(staleSeconds));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    row.put("stale", stale);
+                    workers.add(row);
+                }
+                body.put("workers", workers);
+            } catch (Exception exc) {
+                body.put("workers_error", exc.getClass().getSimpleName() + ": " + exc.getMessage());
+            }
         }
         return body;
     }
@@ -394,14 +447,479 @@ public class SystemRoutes {
         components.put("sse", "inflight:" + (gate == null ? 0 : gate.inFlight())
                 + "/" + (gate == null ? 0 : gate.maxConcurrent()));
         components.put("threads", "active:" + io.github.paopaonb666.agentbase.core.graph.RunRegistry.activeCount());
+        var runStoreForHealth = runtime.runStore();
+        if (runStoreForHealth != null) {
+            try {
+                long staleSeconds = Math.max(1, settings.run.heartbeatSeconds) * 3L;
+                int running = 0;
+                int stale = 0;
+                for (Map<String, Object> w : runStoreForHealth.listWorkers()) {
+                    if (!"running".equals(w.get("status"))) {
+                        continue;
+                    }
+                    boolean isStale = false;
+                    Object hb = w.get("last_heartbeat_at");
+                    if (hb != null) {
+                        try {
+                            isStale = java.time.Instant.parse(String.valueOf(hb))
+                                    .isBefore(java.time.Instant.now().minusSeconds(staleSeconds));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (isStale) {
+                        stale++;
+                    } else {
+                        running++;
+                    }
+                }
+                components.put("run_workers", "running:" + running + ",stale:" + stale);
+            } catch (Exception exc) {
+                components.put("run_workers", "error");
+            }
+        }
+        boolean modelSoft = settings.observability.healthProbeModelSoft;
         boolean allOk = components.entrySet().stream()
                 .filter(e -> !"pools".equals(e.getKey()) && !"sse".equals(e.getKey())
-                        && !"threads".equals(e.getKey()))
+                        && !"threads".equals(e.getKey()) && !"run_workers".equals(e.getKey()))
+                .filter(e -> !(modelSoft && "model".equals(e.getKey())))
+                .filter(e -> !(modelSoft && "memory".equals(e.getKey())
+                        && "degraded".equals(e.getValue())))
                 .allMatch(e -> "ok".equals(e.getValue()));
         return Map.of("status", allOk ? "ok" : "degraded", "components", components);
     }
 
     // ── GET /metrics：Prometheus 文本（HTTP + tool + memory + llm + events + context） ─
+
+    // ── 治理端点（W7–W9）：审计查询/校验、预算查询/设置 ──
+
+    private io.github.paopaonb666.agentbase.core.security.Identity requirePermission(
+            String userIdHeader, String sigHeader, String tsHeader, String nonceHeader,
+            io.github.paopaonb666.agentbase.core.security.Permission permission) {
+        var identity = auth.resolve(userIdHeader, sigHeader, tsHeader, nonceHeader, runtime.settings());
+        try {
+            io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                    .authorization().require(identity, permission);
+        } catch (SecurityException e) {
+            throw new HttpError(403, ErrorCode.FORBIDDEN, e.getMessage());
+        }
+        return identity;
+    }
+
+    @GetMapping(value = "/v1/audit/events", produces = "application/json")
+    public Map<String, Object> auditEvents(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader,
+            @org.springframework.web.bind.annotation.RequestParam(value = "limit", required = false) Integer limit) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.AUDIT_READ);
+        var events = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                .audit().list(identity.tenantId(), limit == null ? 50 : Math.max(1, Math.min(limit, 500)));
+        return Map.of("events", events, "count", events.size());
+    }
+
+    @GetMapping(value = "/v1/audit/verify", produces = "application/json")
+    public Map<String, Object> auditVerify(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.AUDIT_READ);
+        boolean ok = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                .audit().verify(identity.tenantId());
+        return Map.of("valid", ok, "tenant_id", identity.tenantId());
+    }
+
+    @GetMapping(value = "/v1/privacy/export", produces = "application/json")
+    public Map<String, Object> privacyExport(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.MEMORY_READ);
+        return new io.github.paopaonb666.agentbase.core.privacy.DataRetentionService(runtime).export(identity);
+    }
+
+    @org.springframework.web.bind.annotation.PostMapping(value = "/v1/privacy/erase", produces = "application/json")
+    public Map<String, Object> privacyErase(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.MEMORY_WRITE);
+        return new io.github.paopaonb666.agentbase.core.privacy.DataRetentionService(runtime).erase(identity);
+    }
+
+    @GetMapping(value = "/v1/budgets", produces = "application/json")
+    public Map<String, Object> getBudget(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.BUDGET_ADMIN);
+        var usage = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                .budget().usage(identity);
+        return usage.<Map<String, Object>>map(u -> Map.of(
+                "tenant_id", identity.tenantId(), "user_id", identity.userId(),
+                "used_micros", u.usedMicros(), "reserved_micros", u.reservedMicros(),
+                "limit_micros", u.limitMicros())).orElse(Map.of(
+                "tenant_id", identity.tenantId(), "user_id", identity.userId(),
+                "used_micros", 0L, "reserved_micros", 0L, "limit_micros", 0L));
+    }
+
+    @GetMapping(value = "/v1/runs/{run_id}/tool-calls", produces = "application/json")
+    public Map<String, Object> runToolCalls(
+            @org.springframework.web.bind.annotation.PathVariable("run_id") String runId,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.RUN_READ);
+        var recorder = runtime.toolRecorder();
+        if (recorder != null) {
+            List<Map<String, Object>> calls = recorder.listForRun(runId, 200, 0).stream()
+                    .filter(row -> identity.tenantId().equals(String.valueOf(row.get("tenant_id"))))
+                    .toList();
+            return Map.of("run_id", runId, "tool_calls", calls, "count", calls.size());
+        }
+        var events = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                .audit().listAll(identity.tenantId()).stream()
+                .filter(e -> "tool.call".equals(e.action())
+                        && (runId.equals(e.resourceId())
+                        || e.payloadJson().contains("\"run_id\":\"" + runId + "\"")))
+                .toList();
+        return Map.of("run_id", runId, "tool_calls", events, "count", events.size());
+    }
+
+    @GetMapping(value = "/v1/tool-calls/{call_id}", produces = "application/json")
+    public Map<String, Object> toolCallByCallId(
+            @org.springframework.web.bind.annotation.PathVariable("call_id") String callId,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.RUN_READ);
+        var recorder = runtime.toolRecorder();
+        if (recorder == null) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "工具调用记录不存在：" + callId);
+        }
+        return recorder.findByCallId(callId)
+                .filter(row -> identity.tenantId().equals(String.valueOf(row.get("tenant_id"))))
+                .orElseThrow(() -> new HttpError(404, ErrorCode.NOT_FOUND, "工具调用记录不存在：" + callId));
+    }
+
+    @GetMapping(value = "/v1/audit/events/export", produces = "application/x-ndjson")
+    public ResponseEntity<String> auditExport(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.AUDIT_READ);
+        String jsonl = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                .audit().exportJsonl(identity.tenantId());
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/x-ndjson"))
+                .body(jsonl);
+    }
+
+    @GetMapping(value = "/v1/runs/{run_id}/approvals", produces = "application/json")
+    public Map<String, Object> runApprovals(
+            @org.springframework.web.bind.annotation.PathVariable("run_id") String runId,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.RUN_READ);
+        boolean privileged = identity.hasRole("admin") || identity.hasRole("operator");
+        var list = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                .approvals().listByRun(runId).stream()
+                .filter(a -> identity.tenantId().equals(a.tenantId())
+                        && (privileged || identity.userId().equals(a.userId())))
+                .toList();
+        return Map.of("run_id", runId, "approvals", list, "count", list.size());
+    }
+
+    @org.springframework.web.bind.annotation.PostMapping(value = "/v1/runs/{run_id}/approvals/{call_id}", produces = "application/json")
+    public Map<String, Object> decideApproval(
+            @org.springframework.web.bind.annotation.PathVariable("run_id") String runId,
+            @org.springframework.web.bind.annotation.PathVariable("call_id") String callId,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader,
+            @org.springframework.web.bind.annotation.RequestBody Map<String, Object> body) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.TOOL_APPROVE);
+        var service = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current().approvals();
+        var req = service.findByRunCall(runId, callId)
+                .orElseThrow(() -> new HttpError(404, ErrorCode.NOT_FOUND, "审批不存在"));
+        boolean privileged = identity.hasRole("admin") || identity.hasRole("operator");
+        if (!identity.tenantId().equals(req.tenantId())
+                || (!privileged && !identity.userId().equals(req.userId()))) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "审批不存在");
+        }
+        String decision = body == null ? "" : String.valueOf(body.getOrDefault("decision", "")).trim().toLowerCase();
+        var status = switch (decision) {
+            case "approve", "approved" -> io.github.paopaonb666.agentbase.core.approval.ApprovalStatus.APPROVED;
+            case "reject", "rejected" -> io.github.paopaonb666.agentbase.core.approval.ApprovalStatus.REJECTED;
+            default -> throw new HttpError(422, ErrorCode.VALIDATION, "decision 必须是 approve|reject");
+        };
+        io.github.paopaonb666.agentbase.core.approval.ApprovalRequest decided;
+        try {
+            decided = service.decide(req.id(), identity, status,
+                    body == null ? "" : String.valueOf(body.getOrDefault("comment", "")));
+        } catch (SecurityException e) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "审批不存在");
+        } catch (IllegalStateException e) {
+            throw new HttpError(409, ErrorCode.RUN_CONFLICT, e.getMessage());
+        }
+        io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current().audit().record(
+                identity.tenantId(), identity.userId(), "approval.decide", "approval", req.id(),
+                "{\"decision\":\"" + decided.status().name() + "\",\"run_id\":\"" + runId + "\"}");
+        if (decided.status() == io.github.paopaonb666.agentbase.core.approval.ApprovalStatus.EXPIRED) {
+            throw new HttpError(409, ErrorCode.RUN_CONFLICT, "审批已过期");
+        }
+        return Map.of("approval", decided);
+    }
+
+    private io.github.paopaonb666.agentbase.core.debug.ReplayService replayService() {
+        var audit = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current().audit();
+        var runService = runtime.runStore() == null ? null
+                : new io.github.paopaonb666.agentbase.core.run.RunService(runtime.runStore(), runtime.settings());
+        return new io.github.paopaonb666.agentbase.core.debug.ReplayService(audit,
+                new io.github.paopaonb666.agentbase.core.debug.ReplayService.DataSource() {
+                    @Override public Object run(String runId) {
+                        var store = runtime.runStore();
+                        return store == null ? null : store.findRun(runId).orElse(null);
+                    }
+                    @Override public Object input(String runId) {
+                        var store = runtime.runStore();
+                        return store == null ? null : store.findRunInput(runId).orElse(null);
+                    }
+                    @Override public List<?> events(String runId) {
+                        var store = runtime.runStore();
+                        return store == null ? List.of() : store.listEvents(runId, 0, 1000);
+                    }
+                    @Override public List<?> usage(String runId) {
+                        var store = runtime.runStore();
+                        return store == null ? List.of() : store.listUsageByRun(runId);
+                    }
+                    @Override public List<Map<String, Object>> toolCalls(String runId) {
+                        var recorder = runtime.toolRecorder();
+                        return recorder == null ? List.of() : recorder.listForRun(runId, 1000, 0);
+                    }
+                    @Override public List<?> approvals(String runId) {
+                        return io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                                .approvals().listByRun(runId);
+                    }
+                }, runService);
+    }
+
+    private io.github.paopaonb666.agentbase.core.run.RunRecord ownedRunForReplay(
+            String runId, io.github.paopaonb666.agentbase.core.security.Identity identity) {
+        var store = runtime.runStore();
+        if (store == null) {
+            throw new HttpError(503, ErrorCode.MODULE_UNAVAILABLE, "run store 未启用");
+        }
+        var run = store.findRun(runId)
+                .orElseThrow(() -> new HttpError(404, ErrorCode.NOT_FOUND, "run 不存在：" + runId));
+        if (!identity.tenantId().equals(run.tenantId())
+                || !identity.userId().equals(run.userId())) {
+            throw new HttpError(404, ErrorCode.NOT_FOUND, "run 不存在：" + runId);
+        }
+        return run;
+    }
+
+    @GetMapping(value = "/v1/runs/{run_id}/replay", produces = "application/json")
+    public Map<String, Object> replayRun(
+            @org.springframework.web.bind.annotation.PathVariable("run_id") String runId,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.RUN_READ);
+        ownedRunForReplay(runId, identity);
+        var bundle = replayService().bundle(identity.tenantId(), runId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("run_id", bundle.runId());
+        out.put("tenant_id", bundle.tenantId());
+        out.put("run", bundle.run());
+        out.put("input", bundle.input());
+        out.put("events", bundle.events());
+        out.put("usage", bundle.usage());
+        out.put("tool_calls", bundle.toolCalls());
+        out.put("approvals", bundle.approvals());
+        out.put("audit_events", bundle.auditEvents());
+        out.put("diagnostics", bundle.diagnostics());
+        out.put("recorded_fork_supported", bundle.recordedForkSupported());
+        return out;
+    }
+
+    @GetMapping(value = "/v1/runs/{run_id}/replay/events", produces = "text/event-stream")
+    public org.springframework.web.servlet.mvc.method.annotation.SseEmitter replayEvents(
+            @org.springframework.web.bind.annotation.PathVariable("run_id") String runId,
+            @org.springframework.web.bind.annotation.RequestParam(value = "after_seq", required = false) String afterSeqRaw,
+            @org.springframework.web.bind.annotation.RequestParam(value = "speed", required = false) String speedRaw,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.RUN_READ);
+        ownedRunForReplay(runId, identity);
+        long afterSeq = 0L;
+        if (afterSeqRaw != null && !afterSeqRaw.isBlank()) {
+            try {
+                afterSeq = Long.parseLong(afterSeqRaw.trim());
+            } catch (NumberFormatException e) {
+                throw new HttpError(400, ErrorCode.BAD_REQUEST, "invalid_after_seq");
+            }
+        }
+        double speed = 1.0;
+        if (speedRaw != null && !speedRaw.isBlank()) {
+            try {
+                speed = Double.parseDouble(speedRaw.trim());
+            } catch (NumberFormatException e) {
+                speed = 1.0;
+            }
+        }
+        var emitter = new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(0L);
+        var store = runtime.runStore();
+        if (store == null) {
+            emitter.completeWithError(new HttpError(503, ErrorCode.MODULE_UNAVAILABLE, "run store 未启用"));
+            return emitter;
+        }
+        try {
+            for (var event : store.listEvents(runId, afterSeq, 1000)) {
+                emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
+                        .id(String.valueOf(event.seq()))
+                        .name(event.eventType())
+                        .data(event.eventJson()));
+            }
+            emitter.complete();
+        } catch (Exception e) {
+            emitter.completeWithError(e);
+        }
+        return emitter;
+    }
+
+    @GetMapping(value = "/v1/runs/{run_id}/diagnostics", produces = "application/json")
+    public Map<String, Object> replayDiagnostics(
+            @org.springframework.web.bind.annotation.PathVariable("run_id") String runId,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.RUN_READ);
+        ownedRunForReplay(runId, identity);
+        return replayService().diagnostics(identity.tenantId(), runId);
+    }
+
+    @org.springframework.web.bind.annotation.PostMapping(value = "/v1/runs/{run_id}/fork", produces = "application/json")
+    public Map<String, Object> forkRun(
+            @org.springframework.web.bind.annotation.PathVariable("run_id") String runId,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader,
+            @org.springframework.web.bind.annotation.RequestBody(required = false) Map<String, Object> body) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.RUN_CREATE);
+        var original = ownedRunForReplay(runId, identity);
+        String mode = body == null || body.get("mode") == null
+                ? "recorded" : String.valueOf(body.get("mode")).trim().toLowerCase();
+        String newRunId = io.github.paopaonb666.agentbase.core.run.RunIds.newRunId();
+        if ("recorded".equals(mode)) {
+            Map<String, Object> recorded = replayService().forkRecorded(identity.tenantId(), runId, newRunId);
+            if (runDispatcher != null && recorded.get("run_id") instanceof String createdRunId) {
+                runDispatcher.submit(createdRunId);
+            }
+            return recorded;
+        }
+        if (!"live".equals(mode)) {
+            throw new HttpError(422, ErrorCode.VALIDATION, "mode 必须是 recorded|live");
+        }
+        var store = runtime.runStore();
+        if (store == null) {
+            throw new HttpError(503, ErrorCode.MODULE_UNAVAILABLE, "run store 未启用");
+        }
+        var originalInput = store.findRunInput(runId).orElse(null);
+        String message = body.get("message") == null
+                ? (originalInput == null ? "" : originalInput.message())
+                : String.valueOf(body.get("message"));
+        String forkThread = io.github.paopaonb666.agentbase.core.run.RunIds
+                .forkThreadId(original.module(), newRunId);
+        var request = new io.github.paopaonb666.agentbase.core.run.NewRunRequest(
+                newRunId, original.userId(), original.module(), original.graphModule(), forkThread,
+                io.github.paopaonb666.agentbase.core.run.RunKind.INVOKE, original.mode(),
+                original.profile(), null, identity.tenantId(), original.runId(), original.runId(),
+                original.agentId());
+        var input = originalInput == null
+                ? new io.github.paopaonb666.agentbase.core.run.RunInput(
+                        newRunId, message, List.of(), null, false)
+                : new io.github.paopaonb666.agentbase.core.run.RunInput(
+                        newRunId, message, originalInput.attachments(),
+                        originalInput.parentNodeId(), originalInput.regenerate());
+        var service = new io.github.paopaonb666.agentbase.core.run.RunService(store, runtime.settings());
+        var created = service.createRun(request, input);
+        if (runDispatcher != null) {
+            runDispatcher.submit(created.runId());
+        }
+        io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current().audit().record(
+                identity.tenantId(), identity.userId(), "replay.fork", "run", newRunId,
+                "{\"forked_from\":\"" + runId + "\",\"mode\":\"live\"}");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("run_id", created.runId());
+        out.put("forked_from", runId);
+        out.put("mode", "live");
+        out.put("tenant_id", identity.tenantId());
+        out.put("status", created.status().wire());
+        out.put("side_effects", "live-run-created");
+        return out;
+    }
+
+    @org.springframework.web.bind.annotation.PutMapping(value = "/v1/budgets", produces = "application/json")
+    public Map<String, Object> setBudget(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Id", required = false) String userIdHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Sig", required = false) String sigHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Timestamp", required = false) String tsHeader,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader,
+            @org.springframework.web.bind.annotation.RequestBody Map<String, Object> body) {
+        var identity = requirePermission(userIdHeader, sigHeader, tsHeader, nonceHeader,
+                io.github.paopaonb666.agentbase.core.security.Permission.BUDGET_ADMIN);
+        Object raw = body == null ? null : body.get("limit_usd");
+        if (raw == null) {
+            throw new HttpError(422, ErrorCode.VALIDATION, "limit_usd 必填");
+        }
+        double usd;
+        try {
+            usd = Double.parseDouble(String.valueOf(raw));
+        } catch (NumberFormatException e) {
+            throw new HttpError(422, ErrorCode.VALIDATION, "limit_usd 必须是数字");
+        }
+        if (usd < 0) {
+            throw new HttpError(422, ErrorCode.VALIDATION, "limit_usd 必须 >= 0");
+        }
+        long micros = Math.round(usd * 1_000_000);
+        io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                .budget().setLimit(identity, micros);
+        io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current().audit().record(
+                identity.tenantId(), identity.userId(), "budget.update", "budget",
+                identity.userId(), "{\"limit_micros\":" + micros + "}");
+        return Map.of("tenant_id", identity.tenantId(), "user_id", identity.userId(),
+                "limit_micros", micros);
+    }
 
     @GetMapping(value = "/metrics", produces = "text/plain; version=0.0.4; charset=utf-8")
     public ResponseEntity<String> metrics(
@@ -425,6 +943,7 @@ public class SystemRoutes {
                 + Metrics.tool().renderToolMetrics()
                 + Metrics.memory().renderMemoryMetrics()
                 + Metrics.llm().renderLlmMetrics()
+                + io.github.paopaonb666.agentbase.core.llm.CircuitBreakedModelRuntime.renderMetrics()
                 + Metrics.events().renderEventDropMetrics()
                 + Metrics.context().renderContextMetrics()
                 + Metrics.renderEmbeddingCooldownMetrics()

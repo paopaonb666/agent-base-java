@@ -21,6 +21,38 @@ public final class MysqlSchema {
     private MysqlSchema() {
     }
 
+    /** 只读预检：返回尚未应用的 core 迁移 id（不执行 DDL）。 */
+    public static java.util.List<String> pendingCoreMigrations(Connection conn) {
+        return SchemaMigrations.pendingIds(new MysqlMigrationExecutor(conn),
+                CoreStoreDdl.MYSQL_MIGRATIONS);
+    }
+
+    /** 已应用的 core 迁移 id 列表。 */
+    public static java.util.List<String> appliedCoreMigrations(Connection conn) throws SQLException {
+        return new MysqlMigrationExecutor(conn).appliedVersions("core_schema_versions");
+    }
+
+    /** 校验基座核心表是否齐全（verify-schema 用）；返回缺失表名列表。 */
+    public static java.util.List<String> missingCoreTables(Connection conn) throws SQLException {
+        java.util.List<String> required = java.util.List.of(
+                "thread_index", "plan_snapshots", "message_nodes", "runs", "run_inputs",
+                "run_events", "usage_records", "outbox_events", "tool_call_records",
+                "approval_requests", "audit_events", "tenant_budgets");
+        java.util.List<String> missing = new java.util.ArrayList<>();
+        for (String table : required) {
+            try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?")) {
+                ps.setString(1, table);
+                try (java.sql.ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next() || rs.getLong(1) == 0) {
+                        missing.add(table);
+                    }
+                }
+            }
+        }
+        return missing;
+    }
+
     /** 在给定连接上幂等自举基座表与迁移（连接由调用方持有）。 */
     public static void ensure(Connection conn) throws SQLException {
         try (Statement st = conn.createStatement()) {

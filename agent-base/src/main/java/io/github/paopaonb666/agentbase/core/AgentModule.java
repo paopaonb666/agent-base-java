@@ -252,6 +252,16 @@ public interface AgentModule {
 
         /** 健康探针：store 可读 + embedding 探活；返回 ok/degraded。 */
         String healthProbe();
+
+        /** 隐私导出：返回该用户的记忆/记忆块/操作审计快照。 */
+        default Map<String, Object> exportUserData(String userId) {
+            return Map.of("memories", List.of(), "blocks", List.of(), "ops", List.of());
+        }
+
+        /** 隐私擦除：删除该用户的全部记忆数据，返回各表删除计数。 */
+        default Map<String, Object> eraseUserData(String userId) {
+            return Map.of("deleted", 0);
+        }
     }
 
     /**

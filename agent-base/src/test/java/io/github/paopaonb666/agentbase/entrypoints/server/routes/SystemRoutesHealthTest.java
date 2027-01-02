@@ -14,6 +14,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -386,6 +387,130 @@ class SystemRoutesHealthTest {
         Mockito.when(recorder.enabled()).thenReturn(false);
         assertFalse(components(routes(runtime).health()).containsKey("usage"),
                 "recorder 关闭时不出现在组件表");
+    }
+
+
+    @Test
+    void modelProbeRetriesTransientTimeoutAndHonorsConfiguredTimeout() {
+        Settings s = Settings.load(Map.of(
+                "ENV", "development",
+                "LLM_API_KEY", "sk-x",
+                "LLM_BASE_URL", "http://health-retry-" + System.nanoTime(),
+                "HEALTH_PROBE_MODEL", "true",
+                "HEALTH_PROBE_MODEL_TIMEOUT_MS", "1500",
+                "HEALTH_PROBE_MODEL_RETRIES", "1"), null);
+        assertEquals(1500, s.observability.healthProbeModelTimeoutMs);
+        assertEquals(1, s.observability.healthProbeModelRetries);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicLong seenTimeout = new java.util.concurrent.atomic.AtomicLong();
+        SystemRoutes.ModelsFetcher fetcher = new SystemRoutes.ModelsFetcher() {
+            @Override
+            public java.net.http.HttpResponse<String> fetch(String url, String apiKey) {
+                throw new AssertionError("应调用带超时重载");
+            }
+
+            @Override
+            public java.net.http.HttpResponse<String> fetch(String url, String apiKey, long timeoutMs)
+                    throws Exception {
+                calls.incrementAndGet();
+                seenTimeout.set(timeoutMs);
+                if (calls.get() == 1) {
+                    throw new java.net.http.HttpConnectTimeoutException("connect timed out");
+                }
+                var r = Mockito.mock(java.net.http.HttpResponse.class);
+                Mockito.when(r.statusCode()).thenReturn(200);
+                Mockito.when(r.body()).thenReturn("{\"data\": []}");
+                return r;
+            }
+        };
+        assertEquals("ok", SystemRoutes.probeModel(s, fetcher));
+        assertEquals(2, calls.get());
+        assertEquals(1500L, seenTimeout.get());
+
+        Settings exhausted = Settings.load(Map.of(
+                "ENV", "development",
+                "LLM_API_KEY", "sk-x",
+                "LLM_BASE_URL", "http://health-exhaust-" + System.nanoTime(),
+                "HEALTH_PROBE_MODEL", "true",
+                "HEALTH_PROBE_MODEL_RETRIES", "2"), null);
+        java.util.concurrent.atomic.AtomicInteger failCalls = new java.util.concurrent.atomic.AtomicInteger();
+        SystemRoutes.ModelsFetcher failing = new SystemRoutes.ModelsFetcher() {
+            @Override
+            public java.net.http.HttpResponse<String> fetch(String url, String apiKey) {
+                throw new AssertionError("应调用带超时重载");
+            }
+
+            @Override
+            public java.net.http.HttpResponse<String> fetch(String url, String apiKey, long timeoutMs)
+                    throws Exception {
+                failCalls.incrementAndGet();
+                throw new java.net.http.HttpConnectTimeoutException("connect timed out");
+            }
+        };
+        assertEquals("error:net:HttpConnectTimeoutException",
+                SystemRoutes.probeModel(exhausted, failing));
+        assertEquals(3, failCalls.get());
+    }
+
+    @Test
+    void modelSoftFlagSeparatesExternalDependencyFromReadiness() throws Exception {
+        var healthyCp = Mockito.mock(io.github.paopaonb666.agentbase.core.graph.Checkpointer.class);
+        Mockito.when(healthyCp.healthy()).thenReturn(true);
+        Settings strict = Settings.load(Map.of(
+                "ENV", "development",
+                "LLM_API_KEY", "sk-x",
+                "LLM_BASE_URL", "not-a-url",
+                "HEALTH_PROBE_MODEL", "true",
+                "HEALTH_PROBE_MODEL_SOFT", "false"), null);
+        Map<String, Object> strictHealth = healthOf(buildRuntime(strict, healthyCp, null));
+        assertEquals("misconfigured", components(strictHealth).get("model"));
+        assertEquals("degraded", strictHealth.get("status"));
+
+        Settings soft = Settings.load(Map.of(
+                "ENV", "development",
+                "LLM_API_KEY", "sk-x",
+                "LLM_BASE_URL", "not-a-url",
+                "HEALTH_PROBE_MODEL", "true",
+                "HEALTH_PROBE_MODEL_SOFT", "true"), null);
+        Map<String, Object> softHealth = healthOf(buildRuntime(soft, healthyCp, null));
+        assertEquals("misconfigured", components(softHealth).get("model"));
+        assertEquals("ok", softHealth.get("status"),
+                "soft=true 时外部模型依赖不拖垮核心 readiness");
+
+        // memory=degraded 表示外部 embedding 端点不可达（本地存储探活正常），
+        // 属于外部依赖；soft=true 不拖垮 readiness，但本地存储 error 仍会。
+        AgentModule.MemoryServicePort degradedEmbedding =
+                Mockito.mock(AgentModule.MemoryServicePort.class);
+        Mockito.when(degradedEmbedding.healthProbe()).thenReturn("degraded");
+        Map<String, Object> strictMem = healthOf(buildRuntime(
+                settingsWith("sk-x", "http://health-mem-strict-" + System.nanoTime(), false),
+                healthyCp, degradedEmbedding));
+        assertEquals("degraded", components(strictMem).get("memory"));
+        assertEquals("degraded", strictMem.get("status"));
+        Settings softMemSettings = Settings.load(Map.of(
+                "ENV", "development",
+                "LLM_API_KEY", "sk-x",
+                "LLM_BASE_URL", "http://health-mem-soft-" + System.nanoTime(),
+                "HEALTH_PROBE_MODEL_SOFT", "true"), null);
+        Map<String, Object> softMem = healthOf(buildRuntime(softMemSettings, healthyCp, degradedEmbedding));
+        assertEquals("degraded", components(softMem).get("memory"));
+        assertEquals("ok", softMem.get("status"));
+
+        AgentModule.MemoryServicePort brokenStore =
+                Mockito.mock(AgentModule.MemoryServicePort.class);
+        Mockito.when(brokenStore.healthProbe()).thenReturn("error");
+        Map<String, Object> errorMem = healthOf(buildRuntime(softMemSettings, healthyCp, brokenStore));
+        assertEquals("error", components(errorMem).get("memory"));
+        assertEquals("degraded", errorMem.get("status"),
+                "本地存储 error 不受 soft 影响，仍拖垮 readiness");
+    }
+
+    @Test
+    void healthProbeConfigRejectsOutOfRangeValues() {
+        assertThrows(io.github.paopaonb666.agentbase.core.config.Settings.SettingsError.class,
+                () -> Settings.load(Map.of("HEALTH_PROBE_MODEL_TIMEOUT_MS", "50"), null));
+        assertThrows(io.github.paopaonb666.agentbase.core.config.Settings.SettingsError.class,
+                () -> Settings.load(Map.of("HEALTH_PROBE_MODEL_RETRIES", "9"), null));
     }
 
 }

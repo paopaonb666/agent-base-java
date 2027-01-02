@@ -36,4 +36,14 @@ public final class RunIds {
         ByteBuffer buffer = ByteBuffer.wrap(bytes);
         return new UUID(buffer.getLong(), buffer.getLong()).toString();
     }
+
+    /**
+     * fork 线程命名：取 run id 的随机尾段（UUIDv7 前 8 位是毫秒时间高位，
+     * 同一 ~65s 窗口内多个 fork 会撞名并被 occupying run 判 409）。短 id 原样保留。
+     */
+    public static String forkThreadId(String module, String runId) {
+        String safe = runId == null ? "" : runId;
+        String token = safe.length() <= 12 ? safe : safe.substring(safe.length() - 12);
+        return module + ":fork-" + token;
+    }
 }

@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -17,6 +18,9 @@ import io.github.paopaonb666.agentbase.core.graph.CompiledGraph;
 import io.github.paopaonb666.agentbase.core.graph.EventSink;
 import io.github.paopaonb666.agentbase.core.graph.GraphState;
 import io.github.paopaonb666.agentbase.core.graph.RunConfig;
+import io.github.paopaonb666.agentbase.core.llm.UsageContext;
+import io.github.paopaonb666.agentbase.core.run.LegacyRunRecorder;
+import io.github.paopaonb666.agentbase.core.run.RunEventDraft;
 import io.github.paopaonb666.agentbase.extensions.events.Events;
 
 /**
@@ -41,8 +45,12 @@ public final class SseStreams {
 
     private static final Logger LOG = LoggerFactory.getLogger(SseStreams.class);
 
-    /** 心跳周期（秒）。 */
-    public static final double HEARTBEAT_SECONDS = 15.0;
+    /**
+     * 心跳/断连探测间隔。SSE 写失败是 Tomcat 感知客户端断连的唯一时机：
+     * 15s 会让「停止生成」后的在途 LLM 迟迟不取消、同线程立即重试误报
+     * 409 thread_busy；1s 探测把取消延迟压到秒级（ping 帧极小且前端忽略）。
+     */
+    public static final double HEARTBEAT_SECONDS = 1.0;
     /** SSE 事件队列上限：背压有界，ping 允许丢弃。 */
     public static final int SSE_QUEUE_MAXSIZE = 256;
     /** SSE 镜像队列上限（每流一个）：生产者只 offer、不等待 Redis；满则丢弃并计数。 */
@@ -283,6 +291,25 @@ public final class SseStreams {
                                   java.util.Map<String, Object> extra, RunConfig config, String userThreadId,
                                   Runnable onComplete, Runnable onTerminate, SseEmitter emitter,
                                   io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus) {
+        return open(graph, messagesInput, extra, config, userThreadId, onComplete, onTerminate,
+                emitter, bus, null);
+    }
+
+    /** 带旧对话流 run 账本桥接的完整形态（recorder 为 null 时与上一形态逐字节一致）。 */
+    public static SseEmitter open(CompiledGraph graph, java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
+                                  java.util.Map<String, Object> extra, RunConfig config, String userThreadId,
+                                  Runnable onComplete, Runnable onTerminate, long timeoutMillis,
+                                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
+                                  LegacyRunRecorder recorder) {
+        return open(graph, messagesInput, extra, config, userThreadId, onComplete, onTerminate,
+                timeoutMillis > 0 ? new SseEmitter(timeoutMillis) : new SseEmitter(0L), bus, recorder);
+    }
+
+    public static SseEmitter open(CompiledGraph graph, java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
+                                  java.util.Map<String, Object> extra, RunConfig config, String userThreadId,
+                                  Runnable onComplete, Runnable onTerminate, SseEmitter emitter,
+                                  io.github.paopaonb666.agentbase.extensions.redissvc.RedisService bus,
+                                  LegacyRunRecorder recorder) {
         SseMirror mirror = bus == null ? null : new SseMirror(bus, sseChannel(userThreadId));
         if (mirror != null) {
             mirror.start();
@@ -290,7 +317,7 @@ public final class SseStreams {
         BlockingQueue<Object> queue = new ArrayBlockingQueue<>(SSE_QUEUE_MAXSIZE);
         AtomicBoolean cancelled = new AtomicBoolean(false);
         Thread producer = new Thread(() -> produce(queue, graph, messagesInput, extra, config,
-                userThreadId, onComplete, onTerminate, cancelled, mirror), "sse-producer");
+                userThreadId, onComplete, onTerminate, cancelled, mirror, recorder), "sse-producer");
         producer.setDaemon(true);
         Thread heartbeat = new Thread(() -> heartbeat(queue, cancelled), "sse-heartbeat");
         heartbeat.setDaemon(true);
@@ -322,11 +349,15 @@ public final class SseStreams {
                                 java.util.List<dev.langchain4j.data.message.ChatMessage> messagesInput,
                                 java.util.Map<String, Object> extra, RunConfig config,
                                 String userThreadId, Runnable onComplete, Runnable onTerminate,
-                                AtomicBoolean cancelled, SseMirror mirror) {
+                                AtomicBoolean cancelled, SseMirror mirror,
+                                LegacyRunRecorder recorder) {
         // 记忆作用域（M6e）：图节点与记忆工具在本线程运行，据此拿到
         // user/thread（工具线程经 MDC 转发继承）。
         MemoryScope.set(config.userId(), config.threadId());
         Set<String> running = new HashSet<>();
+        List<RunEventDraft> recordedEvents = recorder == null ? null : new ArrayList<>();
+        Events.RunTermination finalTermination = Events.RunTermination.INTERNAL_ERROR;
+        Throwable finalError = null;
         // #338：本轮来源登记簿——各工具的 sources 事件按发射序收集，最终
         // 回复的 [n] 引用据此解析（容错：解析不出就不发）。
         java.util.List<io.github.paopaonb666.agentbase.extensions.events.Events.Source>
@@ -346,7 +377,7 @@ public final class SseStreams {
                     if (event instanceof Events.SourcesEvent sources) {
                         sourceRegistry.addAll(sources.sources());
                     }
-                    putAndMirror(queue, event, cancelled, mirror);
+                    emit(queue, event, cancelled, mirror, recordedEvents);
                 }
 
                 @Override
@@ -359,15 +390,27 @@ public final class SseStreams {
             // dict 只提供 messages 时其余通道保持原值。
             // #9：终止标注的权威在图层——streamWithTermination 把失败也归一
             // 为终态（不抛出），SSE 层只负责渲染 done 的 termination 字段。
-            CompiledGraph.RunOutcome outcome = graph.streamWithTermination(
-                    new GraphState(messagesInput,
-                            extra == null ? java.util.Map.of() : extra), config, sink);
+            UsageContext.Attribution previousAttribution = recorder == null
+                    ? null : UsageContext.bind(recorder.attribution());
+            CompiledGraph.RunOutcome outcome;
+            try {
+                outcome = graph.streamWithTermination(
+                        new GraphState(messagesInput,
+                                extra == null ? java.util.Map.of() : extra), config, sink);
+            } finally {
+                if (recorder != null) {
+                    UsageContext.restore(previousAttribution);
+                }
+            }
             // 终态投递前清掉挂起的中断标志：中断的使命（打断图执行）已完成，
             // 保留它会让下面每个 put 立即抛 CancellationException——done 与
             // 哨兵全部丢失、消费者永久阻塞在 take()（全量套件实测踩中）。
             // 清除只影响「过期」标志；put 期间新到的中断仍按 cancelled 语义处理。
             Thread.interrupted();
             Events.RunTermination termination = outcome.termination();
+            finalTermination = termination;
+            finalError = outcome.error();
+            String doneRunId = recorder == null ? null : recorder.runId();
             if (outcome.error() == null) {
                 // 正常返回：DONE（或断连 break 的 CANCELLED——照常走完引用
                 // 解析与记忆钩子，连接已死则入队无害）。
@@ -376,43 +419,57 @@ public final class SseStreams {
                 List<Events.Source> cited = Citations.resolve(
                         lastReplyText(outcome.state()), Citations.dedup(sourceRegistry));
                 if (!cited.isEmpty()) {
-                    putAndMirror(queue, new Events.SourcesEvent(cited), cancelled, mirror);
+                    emit(queue, new Events.SourcesEvent(cited), cancelled, mirror, recordedEvents);
                 }
-                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, mirror);
+                emit(queue, new Events.DoneEvent(userThreadId, termination, doneRunId),
+                        cancelled, mirror, recordedEvents);
                 if (onComplete != null) {
                     // 独立任务：随后的哨兵与 finally 取消都不影响它跑完。
                     Background.spawn(onComplete, "memory-capture");
                 }
             } else if (termination == Events.RunTermination.CANCELLED) {
                 // 断连经 sink 取消传播：连接已死，仍补发标注（#9）——尽力入队。
-                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, mirror);
+                emit(queue, new Events.DoneEvent(userThreadId, termination, doneRunId),
+                        cancelled, mirror, recordedEvents);
             } else {
                 // 失败终态：ErrorEvent（既有形状不动）+ done 补 termination
                 // （#9）——前端不再从 error 文本反推结束原因。
                 LOG.error("sse: stream failed", outcome.error());
-                putAndMirror(queue, new Events.ErrorEvent(safeErrorText(outcome.error()),
-                        errorCodeOf(outcome.error())), cancelled, mirror);
-                putAndMirror(queue, new Events.DoneEvent(userThreadId, termination), cancelled, mirror);
+                emit(queue, new Events.ErrorEvent(safeErrorText(outcome.error()),
+                        errorCodeOf(outcome.error()), doneRunId), cancelled, mirror, recordedEvents);
+                emit(queue, new Events.DoneEvent(userThreadId, termination, doneRunId),
+                        cancelled, mirror, recordedEvents);
             }
         } catch (java.util.concurrent.CancellationException e) {
             // 客户端断开（入队被打断）：补发取消标注（#9），入不进队列就放弃。
             Thread.interrupted(); // 同上：终态投递前清过期中断标志
-            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.CANCELLED), cancelled, mirror);
+            finalTermination = Events.RunTermination.CANCELLED;
+            finalError = e;
+            emit(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.CANCELLED,
+                    recorder == null ? null : recorder.runId()), cancelled, mirror, recordedEvents);
         } catch (Exception exc) {
             // 图层之后的失败（引用解析/入队等）：归 INTERNAL_ERROR（#9）。
             LOG.error("sse: stream failed", exc);
             Thread.interrupted(); // 同上：终态投递前清过期中断标志
-            putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
-                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, mirror);
-            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, mirror);
+            finalTermination = Events.RunTermination.INTERNAL_ERROR;
+            finalError = exc;
+            String doneRunId = recorder == null ? null : recorder.runId();
+            emit(queue, new Events.ErrorEvent(safeErrorText(exc),
+                    ErrorCode.INTERNAL_ERROR.wire(), doneRunId), cancelled, mirror, recordedEvents);
+            emit(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR, doneRunId),
+                    cancelled, mirror, recordedEvents);
         } catch (Throwable exc) {
             // S2：工具/图抛 Error（如 sys.exit 语义）不得穿透杀死生产者线程
             // ——仍发 error + done 帧收口，消费者不会永久阻塞。
             LOG.error("sse: stream failed (fatal)", exc);
             Thread.interrupted();
-            putAndMirror(queue, new Events.ErrorEvent(safeErrorText(exc),
-                    ErrorCode.INTERNAL_ERROR.wire()), cancelled, mirror);
-            putAndMirror(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR), cancelled, mirror);
+            finalTermination = Events.RunTermination.INTERNAL_ERROR;
+            finalError = exc;
+            String doneRunId = recorder == null ? null : recorder.runId();
+            emit(queue, new Events.ErrorEvent(safeErrorText(exc),
+                    ErrorCode.INTERNAL_ERROR.wire(), doneRunId), cancelled, mirror, recordedEvents);
+            emit(queue, new Events.DoneEvent(userThreadId, Events.RunTermination.INTERNAL_ERROR, doneRunId),
+                    cancelled, mirror, recordedEvents);
         } finally {
             // 终态钩子（#79 并发闸门退出）最先执行：保证后续 put 抛异常时
             // 配对释放不丢（finally 里后续语句会被新异常跳过）。
@@ -423,10 +480,29 @@ public final class SseStreams {
                     LOG.debug("sse: terminate hook failed", e);
                 }
             }
+            if (recorder != null) {
+                try {
+                    recorder.complete(finalTermination, finalError, recordedEvents);
+                } catch (Exception e) {
+                    LOG.warn("sse: legacy run 账本收口失败：{}", e.toString());
+                }
+            }
             Thread.interrupted(); // 哨兵必须送达：同上，清过期中断标志
             putUninterruptibly(queue, SENTINEL, cancelled);
             MemoryScope.clear();
         }
+    }
+
+    private static void emit(BlockingQueue<Object> queue, Object event, AtomicBoolean cancelled,
+                             SseMirror mirror, List<RunEventDraft> recordedEvents) {
+        if (recordedEvents != null) {
+            try {
+                recordedEvents.add(new RunEventDraft(Events.typeOf(event), Events.dataJson(event)));
+            } catch (Exception e) {
+                LOG.debug("sse: record run event failed", e);
+            }
+        }
+        putAndMirror(queue, event, cancelled, mirror);
     }
 
     /** 尽力入队（取消路径专用）：入不进去就放弃——连接已死，标注无从送达。 */

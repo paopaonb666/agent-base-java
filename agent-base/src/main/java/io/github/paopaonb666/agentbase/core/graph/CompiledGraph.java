@@ -680,7 +680,7 @@ public final class CompiledGraph {
             }
         };
         io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution usageAttr = execCtx == null
-                ? null
+                ? io.github.paopaonb666.agentbase.core.llm.UsageContext.current()
                 : new io.github.paopaonb666.agentbase.core.llm.UsageContext.Attribution(
                         execCtx.runId(), execCtx.run().userId(), execCtx.run().module(),
                         execCtx.threadId(), "run", execCtx.attempt(),

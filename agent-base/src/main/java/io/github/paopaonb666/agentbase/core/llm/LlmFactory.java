@@ -129,10 +129,12 @@ public final class LlmFactory {
                     ? settings.llmFast.tokenFactor : settings.llm.tokenFactor;
             // #340 对账分面：profile 原样透传——回落主力配置的形态也是
             // "fast"（分面跟调用方声明的档位走，不跟实际生效的配置走）。
-            return buildOpenAiRuntime(baseUrl, apiKey, model, timeout,
+            String provider = settings.llm.provider == null ? "deepseek" : settings.llm.provider;
+            ProviderRequest request = new ProviderRequest(provider, baseUrl, apiKey, model, timeout,
                     toolSafeStreaming, contextWindowTokens,
                     (long) (settings.llm.streamIdleSeconds * 1000), tokenFactor, usageSink, profile,
                     observer);
+            return ProviderRegistry.resolve(provider).build(request);
         } catch (RuntimeException exc) {
             // 客户端构造失败（典型：完全没有任何 API key）转成可操作的
             // SettingsError，而不是泄漏 langchain4j 的原始异常——对应 Python
@@ -203,11 +205,14 @@ public final class LlmFactory {
             try {
                 // fallback 元素由主力配置衍生（tokenFactor 同取 settings.llm）
                 // ——#340 对账分面恒 main（fallback 链是主档的延伸，不是快档）。
-                runtimes.add(buildOpenAiRuntime(spec.baseUrl(), apiKey, spec.model(),
+                String provider = settings.llm.provider == null ? "deepseek" : settings.llm.provider;
+                ProviderRequest request = new ProviderRequest(provider, spec.baseUrl(), apiKey,
+                        spec.model(),
                         java.time.Duration.ofMillis((long) (settings.llm.mainTimeoutSeconds * 1000)),
                         false, spec.maxContextTokens(),
                         (long) (settings.llm.streamIdleSeconds * 1000),
-                        settings.llm.tokenFactor, usageSink, "main", observer));
+                        settings.llm.tokenFactor, usageSink, "main", observer);
+                runtimes.add(ProviderRegistry.resolve(provider).build(request));
             } catch (RuntimeException exc) {
                 throw new Settings.SettingsError(
                         "LLM_FALLBACKS[%d] client build failed: %s".formatted(i, exc.getMessage()));

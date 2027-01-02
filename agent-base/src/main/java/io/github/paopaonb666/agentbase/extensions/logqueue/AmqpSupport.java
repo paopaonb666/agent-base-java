@@ -54,6 +54,15 @@ public final class AmqpSupport {
         channel.exchangeDeclare(settings.exchange, BuiltinExchangeType.DIRECT, true);
         channel.queueDeclare(settings.queue, true, false, false, null);
         channel.queueBind(settings.queue, settings.exchange, ROUTING_KEY);
+        // 重试队列：消息 TTL 到期经 DLX 回到主交换机；死信队列承接永久失败批次。
+        java.util.Map<String, Object> retryArgs = new java.util.HashMap<>();
+        retryArgs.put("x-message-ttl", 30_000);
+        retryArgs.put("x-dead-letter-exchange", settings.exchange);
+        retryArgs.put("x-dead-letter-routing-key", ROUTING_KEY);
+        channel.queueDeclare(settings.queue + ".retry", true, false, false, retryArgs);
+        channel.queueBind(settings.queue + ".retry", settings.exchange, ROUTING_KEY + ".retry");
+        channel.queueDeclare(settings.queue + ".dlq", true, false, false, null);
+        channel.queueBind(settings.queue + ".dlq", settings.exchange, ROUTING_KEY + ".dlq");
     }
 
     /**

@@ -228,15 +228,26 @@ public final class LangChain4jRuntime implements ModelRuntime {
     @Override
     public AiMessage invoke(List<ChatMessage> messages) {
         long started = System.nanoTime();
+        io.github.paopaonb666.agentbase.core.budget.BudgetReservation budgetRes =
+                io.github.paopaonb666.agentbase.core.governance.BudgetHooks.reserve(
+                        messages, tokenFactor, modelName);
         ChatResponse response;
         try {
             response = chatModel.chat(messages);
         } catch (RuntimeException e) {
+            io.github.paopaonb666.agentbase.core.governance.BudgetHooks.release(budgetRes);
             // X6：失败调用同样计次（token 按 0 记）。
             usageSink.accept(modelName, null);
             notifyObserver(started, null, false, errorKind(e));
             throw e;
         }
+        int budgetInput = response.tokenUsage() == null || response.tokenUsage().inputTokenCount() == null
+                ? io.github.paopaonb666.agentbase.core.context.ContextEngine.estimateInputTokens(messages, tokenFactor)
+                : response.tokenUsage().inputTokenCount();
+        int budgetOutput = response.tokenUsage() == null || response.tokenUsage().outputTokenCount() == null
+                ? 0 : response.tokenUsage().outputTokenCount();
+        io.github.paopaonb666.agentbase.core.governance.BudgetHooks.settle(
+                budgetRes, budgetInput, budgetOutput, modelName);
         usageSink.accept(modelName, response.tokenUsage());
         notifyObserver(started, response.tokenUsage(), true, null);
         // 窗口压力观测：与 usage 记账同一时刻发射 estimated_input（attempt
@@ -262,10 +273,22 @@ public final class LangChain4jRuntime implements ModelRuntime {
     public AiMessage stream(List<ChatMessage> messages, List<ToolSpecification> tools, Consumer<String> onDelta) {
         boolean bindTools = tools != null && !tools.isEmpty();
         List<ToolSpecification> boundTools = bindTools ? List.copyOf(tools) : List.of();
-        if (streamingModel == null || (toolSafeStreaming && bindTools)) {
-            return nonStreamFallback(messages, boundTools, onDelta);
+        io.github.paopaonb666.agentbase.core.budget.BudgetReservation budgetRes =
+                io.github.paopaonb666.agentbase.core.governance.BudgetHooks.reserve(
+                        messages, tokenFactor, modelName);
+        try {
+            AiMessage result = streamingModel == null || (toolSafeStreaming && bindTools)
+                    ? nonStreamFallback(messages, boundTools, onDelta)
+                    : streamNative(messages, boundTools, onDelta);
+            int out = result == null || result.text() == null ? 0 : result.text().length() / 4;
+            io.github.paopaonb666.agentbase.core.governance.BudgetHooks.settle(
+                    budgetRes, io.github.paopaonb666.agentbase.core.context.ContextEngine
+                            .estimateInputTokens(messages, tokenFactor), out, modelName);
+            return result;
+        } catch (RuntimeException e) {
+            io.github.paopaonb666.agentbase.core.governance.BudgetHooks.release(budgetRes);
+            throw e;
         }
-        return streamNative(messages, boundTools, onDelta);
     }
 
     /**

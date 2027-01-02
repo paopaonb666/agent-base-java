@@ -1,0 +1,17 @@
+.git
+.gitignore
+.github
+.idea
+.mimosa
+.env
+.env.*
+**/target
+**/*.log
+logs
+artifacts
+README*
+CHANGELOG.md
+docs
+clients
+scripts
+*.md

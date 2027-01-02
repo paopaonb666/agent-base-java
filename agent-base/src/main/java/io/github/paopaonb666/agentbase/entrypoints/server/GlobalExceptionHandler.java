@@ -53,6 +53,15 @@ public class GlobalExceptionHandler {
         return ResponseEntity.unprocessableEntity().body(body);
     }
 
+    @ExceptionHandler(io.github.paopaonb666.agentbase.core.budget.BudgetExceededException.class)
+    public ResponseEntity<Map<String, Object>> budgetExceeded(
+            io.github.paopaonb666.agentbase.core.budget.BudgetExceededException e) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("detail", e.getMessage() == null ? "budget exceeded" : e.getMessage());
+        body.put("code", ErrorCode.BUDGET_EXCEEDED.wire());
+        return ResponseEntity.status(429).body(body);
+    }
+
     @ExceptionHandler(RunEventsExpiredException.class)
     public ResponseEntity<Map<String, Object>> eventsExpired(RunEventsExpiredException e) {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -78,6 +87,12 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(404).body(Map.of(
                 "detail", "路径不存在：" + e.getResourcePath(),
                 "code", ErrorCode.NOT_FOUND.wire()));
+    }
+
+    @ExceptionHandler(org.springframework.web.context.request.async.AsyncRequestNotUsableException.class)
+    public void clientDisconnected(
+            org.springframework.web.context.request.async.AsyncRequestNotUsableException e) {
+        LOG.debug("client disconnected during async response: {}", e.getMessage());
     }
 
     @ExceptionHandler(Exception.class)

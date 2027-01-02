@@ -39,7 +39,9 @@ public final class RunTreeTails {
             List<ChatMessage> messages = List.of();
             if (graph != null) {
                 GraphState state = graph.getState(
-                        new RunConfig(run.threadId(), run.userId(), recursionLimit));
+                        new RunConfig(run.threadId(), run.userId(), recursionLimit, null,
+                                run.tenantId(), run.parentRunId(), run.rootRunId(), run.agentId(),
+                                java.util.Set.of(), 0L));
                 if (state != null) {
                     messages = state.messages();
                 }

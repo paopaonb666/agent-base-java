@@ -203,6 +203,20 @@ public final class Events {
         public String type() { return "plan"; }
     }
 
+    /** 多 Agent handoff 事件（W10）：start/end + 来源/目标与说明。 */
+    @JsonPropertyOrder({"type", "status", "from", "to", "detail"})
+    public record AgentHandoffEvent(String status, String from, String to, String detail) {
+        @JsonProperty("type")
+        public String type() { return "agent_handoff"; }
+    }
+
+    /** planner 重规划事件（W10）：attempt/failed_tasks/task_count/detail。 */
+    @JsonPropertyOrder({"type", "attempt", "failed_tasks", "task_count", "detail"})
+    public record PlanReplanEvent(int attempt, int failedTasks, int taskCount, String detail) {
+        @JsonProperty("type")
+        public String type() { return "plan_replan"; }
+    }
+
     /** 把一个契约事件渲染为 Server-Sent Events 帧（对应 Python encode_sse）。 */
     public static String encodeSse(Object event) {
         return "event: " + typeOf(event) + "\ndata: " + dataJson(event) + "\n\n";
@@ -228,6 +242,8 @@ public final class Events {
         if (event instanceof ErrorEvent) return "error";
         if (event instanceof ToolCallEvent) return "tool_call";
         if (event instanceof PlanEvent) return "plan";
+        if (event instanceof AgentHandoffEvent) return "agent_handoff";
+        if (event instanceof PlanReplanEvent) return "plan_replan";
         throw new IllegalArgumentException("未知 SSE 事件类型: " + event.getClass().getName());
     }
 }

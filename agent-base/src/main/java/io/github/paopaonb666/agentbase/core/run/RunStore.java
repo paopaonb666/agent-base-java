@@ -28,6 +28,27 @@ public interface RunStore extends AutoCloseable {
 
     Optional<RunRecord> findRunByResumeOf(String resumeOf);
 
+    /** W10：列出某父 run 的子 run（按创建时间升序）。 */
+    default List<RunRecord> listRunsByParent(String parentRunId) {
+        return List.of();
+    }
+
+    /** W13：worker 实例心跳（HA 多副本可观测）。 */
+    default void heartbeatWorker(String instanceId, String role) {}
+
+    /** W13：worker 停机标记。 */
+    default void markWorkerStopped(String instanceId) {}
+
+    /** W13：列出已注册 worker 实例（instance_id/role/last_heartbeat_at/status）。 */
+    default List<Map<String, Object>> listWorkers() {
+        return List.of();
+    }
+
+    /** W19：把心跳超时仍标记 running 的 worker 置为 stopped，返回处理行数。 */
+    default int markStaleWorkersStopped(int staleSeconds) {
+        return 0;
+    }
+
     /** 按 seq 升序读取 seq > afterSeq 的事件，最多 limit 条（W4 回放用）。 */
     List<RunEventRecord> listEvents(String runId, long afterSeq, int limit);
 

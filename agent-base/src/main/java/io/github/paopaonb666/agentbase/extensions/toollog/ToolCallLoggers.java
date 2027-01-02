@@ -43,15 +43,52 @@ public final class ToolCallLoggers {
               error_text TEXT,
               duration_ms INT,
               created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
+              run_id VARCHAR(64) NOT NULL DEFAULT '',
+              policy_decision VARCHAR(32) NOT NULL DEFAULT '',
+              approval_id VARCHAR(64) NOT NULL DEFAULT '',
+              sandbox_id VARCHAR(64) NOT NULL DEFAULT '',
+              args_digest CHAR(64) NOT NULL DEFAULT '',
+              result_digest CHAR(64) NOT NULL DEFAULT '',
+              attempt INT NOT NULL DEFAULT 1,
+              error_code VARCHAR(48) NOT NULL DEFAULT '',
               PRIMARY KEY (id),
-              KEY idx_tcr_thread (thread_id)
+              KEY idx_tcr_thread (thread_id),
+              KEY idx_tcr_run (run_id, created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """;
 
     private static final String INSERT_SQL =
             "INSERT INTO tool_call_records (call_id, thread_id, module, request_id, tool,"
-                    + " args_json, result_text, status, error_text, duration_ms, created_at)"
-                    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + " args_json, result_text, status, error_text, duration_ms, created_at,"
+                    + " tenant_id, run_id, policy_decision, approval_id, sandbox_id,"
+                    + " args_digest, result_digest, attempt, error_code)"
+                    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+    private static final String FULL_COLUMNS =
+            "call_id, thread_id, module, request_id, tool, args_json, result_text, status,"
+                    + " error_text, duration_ms, tenant_id, run_id, policy_decision, approval_id,"
+                    + " sandbox_id, args_digest, result_digest, attempt, error_code";
+
+    private static final List<String> EXTRA_COLUMNS = List.of(
+            "ALTER TABLE tool_call_records ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT 'default'",
+            "ALTER TABLE tool_call_records ADD COLUMN run_id VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE tool_call_records ADD COLUMN policy_decision VARCHAR(32) NOT NULL DEFAULT ''",
+            "ALTER TABLE tool_call_records ADD COLUMN approval_id VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE tool_call_records ADD COLUMN sandbox_id VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE tool_call_records ADD COLUMN args_digest CHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE tool_call_records ADD COLUMN result_digest CHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE tool_call_records ADD COLUMN attempt INT NOT NULL DEFAULT 1",
+            "ALTER TABLE tool_call_records ADD COLUMN error_code VARCHAR(48) NOT NULL DEFAULT ''");
+
+    private static void ensureExtraColumns(Connection conn) {
+        for (String ddl : EXTRA_COLUMNS) {
+            try (Statement st = conn.createStatement()) {
+                st.execute(ddl);
+            } catch (SQLException ignored) {
+            }
+        }
+    }
 
     private static final String SELECT_SQL =
             "SELECT call_id, thread_id, module, request_id, tool, args_json, result_text,"
@@ -122,6 +159,31 @@ public final class ToolCallLoggers {
                 }
             }
             return tailWindow(matched, limit, offset);
+        }
+
+        @Override
+        public List<Map<String, Object>> listForRun(String runId, int limit, int offset) {
+            List<ToolCallRecord> matched = new ArrayList<>();
+            synchronized (lock) {
+                for (ToolCallRecord r : records) {
+                    if (r.runId().equals(runId)) {
+                        matched.add(r);
+                    }
+                }
+            }
+            return tailWindow(matched, limit, offset);
+        }
+
+        @Override
+        public java.util.Optional<Map<String, Object>> findByCallId(String callId) {
+            synchronized (lock) {
+                for (ToolCallRecord r : records) {
+                    if (r.callId().equals(callId)) {
+                        return java.util.Optional.of(r.asDict());
+                    }
+                }
+            }
+            return java.util.Optional.empty();
         }
 
         @Override
@@ -203,6 +265,7 @@ public final class ToolCallLoggers {
                     try (Statement st = conn.createStatement()) {
                         st.execute(MYSQL_DDL);
                     }
+                    ensureExtraColumns(conn);
                     tableReady = true;
                 }
                 try (PreparedStatement ps = conn.prepareStatement(INSERT_SQL)) {
@@ -217,6 +280,15 @@ public final class ToolCallLoggers {
                     ps.setString(9, record.errorText());
                     ps.setLong(10, record.durationMs());
                     ps.setTimestamp(11, new java.sql.Timestamp(record.createdAtMillis()));
+                    ps.setString(12, record.tenantId());
+                    ps.setString(13, record.runId());
+                    ps.setString(14, record.policyDecision());
+                    ps.setString(15, record.approvalId());
+                    ps.setString(16, record.sandboxId());
+                    ps.setString(17, record.argsDigest());
+                    ps.setString(18, record.resultDigest());
+                    ps.setInt(19, record.attempt());
+                    ps.setString(20, record.errorCode());
                     ps.executeUpdate();
                 }
             } catch (SQLException e) {
@@ -329,6 +401,56 @@ public final class ToolCallLoggers {
                 LOG.error("toollog: mysql count failed", e);
                 return -1;
             }
+        }
+
+        @Override
+        public List<Map<String, Object>> listForRun(String runId, int limit, int offset) {
+            String sql = "SELECT " + FULL_COLUMNS + " FROM tool_call_records"
+                    + " WHERE run_id = ? ORDER BY id DESC LIMIT ? OFFSET ?";
+            List<Map<String, Object>> out = new ArrayList<>();
+            try (Connection conn = connect();
+                 PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, runId);
+                ps.setInt(2, Math.max(1, limit));
+                ps.setInt(3, Math.max(0, offset));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        out.add(ToolCallRecord.rowToDictFull(readFullRow(rs)));
+                    }
+                }
+            } catch (SQLException e) {
+                LOG.error("toollog: mysql run query failed", e);
+                return List.of();
+            }
+            java.util.Collections.reverse(out);
+            return out;
+        }
+
+        @Override
+        public java.util.Optional<Map<String, Object>> findByCallId(String callId) {
+            String sql = "SELECT " + FULL_COLUMNS + " FROM tool_call_records"
+                    + " WHERE call_id = ? ORDER BY id DESC LIMIT 1";
+            try (Connection conn = connect();
+                 PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, callId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return java.util.Optional.of(ToolCallRecord.rowToDictFull(readFullRow(rs)));
+                    }
+                }
+            } catch (SQLException e) {
+                LOG.error("toollog: mysql call query failed", e);
+            }
+            return java.util.Optional.empty();
+        }
+
+        private static Object[] readFullRow(ResultSet rs) throws SQLException {
+            return new Object[]{
+                    rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                    rs.getString(5), rs.getString(6), rs.getString(7), rs.getString(8),
+                    rs.getString(9), rs.getObject(10), rs.getString(11), rs.getString(12),
+                    rs.getString(13), rs.getString(14), rs.getString(15), rs.getString(16),
+                    rs.getString(17), rs.getObject(18), rs.getString(19)};
         }
 
         @Override

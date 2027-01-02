@@ -152,5 +152,27 @@ public final class MemoryDdl {
               KEY idx_versions_seq (seq),
               KEY idx_versions_memory (memory_id, seq)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS memory_pipeline_jobs (
+              job_id VARCHAR(40) PRIMARY KEY,
+              tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
+              user_id VARCHAR(64) NOT NULL DEFAULT '',
+              agent_id VARCHAR(64) NOT NULL DEFAULT '',
+              thread_id VARCHAR(190) NOT NULL DEFAULT '',
+              turn_key VARCHAR(190) NOT NULL DEFAULT '',
+              op VARCHAR(32) NOT NULL,
+              payload_json LONGTEXT NOT NULL,
+              status VARCHAR(16) NOT NULL DEFAULT 'pending',
+              attempts INT NOT NULL DEFAULT 0,
+              last_error LONGTEXT,
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              KEY idx_jobs_pending (status, created_at),
+              KEY idx_jobs_idem (tenant_id, user_id, thread_id, turn_key, op)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """);
+
+    /** 迁移标识（对齐 Python alembic 0017）：memory_pipeline_jobs 持久化任务表。 */
+    public static final String MIGRATION_PIPELINE_JOBS = "memory_0017_pipeline_jobs";
 }

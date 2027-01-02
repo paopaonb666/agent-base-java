@@ -1,0 +1,32 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: webhook
+  group_by: ["alertname", "service", "instance"]
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: webhook
+      continue: true
+    - matchers:
+        - slo="api_error_rate"
+      receiver: webhook
+      continue: true
+
+inhibit_rules:
+  - source_matchers:
+      - alertname="AgentBaseTargetDown"
+    target_matchers:
+      - severity=~"warning|critical"
+    equal: ["instance"]
+
+receivers:
+  - name: webhook
+    webhook_configs:
+      - url: "http://webhook-receiver:9095/alerts"
+        send_resolved: true
+        max_alerts: 0

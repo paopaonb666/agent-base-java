@@ -45,7 +45,11 @@ public record RunRecord(
         Instant queuedAt,
         long eventsPrunedBeforeSeq,
         String finalizerClaimToken,
-        Instant finalizerClaimedAt
+        Instant finalizerClaimedAt,
+        String tenantId,
+        String parentRunId,
+        String rootRunId,
+        String agentId
 ) {
 
     public RunRecord {
@@ -64,6 +68,12 @@ public record RunRecord(
         if (profile == null || profile.isEmpty()) {
             profile = "main";
         }
+        if (tenantId == null || tenantId.isBlank()) {
+            tenantId = "default";
+        }
+        if (parentRunId == null) parentRunId = "";
+        if (rootRunId == null) rootRunId = "";
+        if (agentId == null) agentId = "";
     }
 
     public static Builder builder() {
@@ -108,6 +118,10 @@ public record RunRecord(
         b.eventsPrunedBeforeSeq = source.eventsPrunedBeforeSeq;
         b.finalizerClaimToken = source.finalizerClaimToken;
         b.finalizerClaimedAt = source.finalizerClaimedAt;
+        b.tenantId = source.tenantId;
+        b.parentRunId = source.parentRunId;
+        b.rootRunId = source.rootRunId;
+        b.agentId = source.agentId;
         return b;
     }
 
@@ -149,6 +163,10 @@ public record RunRecord(
         private long eventsPrunedBeforeSeq;
         private String finalizerClaimToken;
         private Instant finalizerClaimedAt;
+        private String tenantId = "default";
+        private String parentRunId = "";
+        private String rootRunId = "";
+        private String agentId = "";
 
         public Builder runId(String value) { this.runId = value; return this; }
         public Builder userId(String value) { this.userId = value; return this; }
@@ -186,9 +204,13 @@ public record RunRecord(
         public Builder eventsPrunedBeforeSeq(long value) { this.eventsPrunedBeforeSeq = value; return this; }
         public Builder finalizerClaimToken(String value) { this.finalizerClaimToken = value; return this; }
         public Builder finalizerClaimedAt(Instant value) { this.finalizerClaimedAt = value; return this; }
+        public Builder tenantId(String value) { this.tenantId = value; return this; }
+        public Builder parentRunId(String value) { this.parentRunId = value; return this; }
+        public Builder rootRunId(String value) { this.rootRunId = value; return this; }
+        public Builder agentId(String value) { this.agentId = value; return this; }
 
         public RunRecord build() {
-            return new RunRecord(runId, userId, module, graphModule, threadId, kind, mode, profile, status, attempt, outcome, leaseOwner, leaseEpoch, leaseExpiresAt, heartbeatAt, resumeOf, consumedByRunId, turnNodeId, cancelRequestedAt, errorCode, errorMessage, promptTokens, completionTokens, llmCalls, lastSeq, finalizedAt, createdAt, startedAt, endedAt, updatedAt, dispatchSeq, busyRetries, queuedAt, eventsPrunedBeforeSeq, finalizerClaimToken, finalizerClaimedAt);
+            return new RunRecord(runId, userId, module, graphModule, threadId, kind, mode, profile, status, attempt, outcome, leaseOwner, leaseEpoch, leaseExpiresAt, heartbeatAt, resumeOf, consumedByRunId, turnNodeId, cancelRequestedAt, errorCode, errorMessage, promptTokens, completionTokens, llmCalls, lastSeq, finalizedAt, createdAt, startedAt, endedAt, updatedAt, dispatchSeq, busyRetries, queuedAt, eventsPrunedBeforeSeq, finalizerClaimToken, finalizerClaimedAt, tenantId, parentRunId, rootRunId, agentId);
         }
     }
 }

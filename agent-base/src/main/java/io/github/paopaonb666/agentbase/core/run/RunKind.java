@@ -4,7 +4,7 @@ import java.util.Locale;
 
 /** Run 来源类型（v2 §2：invoke / continue / resume）。 */
 public enum RunKind {
-    INVOKE, CONTINUE, RESUME;
+    INVOKE, CONTINUE, RESUME, SUBAGENT;
 
     public String wire() {
         return name().toLowerCase(Locale.ROOT);

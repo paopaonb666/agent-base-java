@@ -36,10 +36,12 @@ ARG REVISION
 LABEL org.opencontainers.image.title="agent-base-java"       org.opencontainers.image.version="${REVISION}"       org.opencontainers.image.source="https://github.com/paopaonb666/agent-base-java"
 
 # Dedicated non-root identity (uid/gid 10001)，对齐 Python 镜像。
+ENV DEBIAN_FRONTEND=noninteractive
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid 10001 --no-create-home \
        --shell /usr/sbin/nologin app \
     && apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 

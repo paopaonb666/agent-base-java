@@ -439,15 +439,26 @@ public final class AgentRuntime {
     /** 根据 settings 创建运行时；配置错误时快速失败。 */
     /** #72：按配置给链元素包熔断器（阈值 0 = 禁用直通）。 */
     private static ModelRuntime breakered(ModelRuntime inner, Settings settings) {
+        return breakered(inner, settings, null, null);
+    }
+
+    private static ModelRuntime breakered(ModelRuntime inner, Settings settings,
+                                          io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
+                                          String key) {
         if (settings.llm.circuitFailureThreshold < 1) {
             return inner;
         }
         return new io.github.paopaonb666.agentbase.core.llm.CircuitBreakedModelRuntime(
-                inner, settings.llm.circuitFailureThreshold, settings.llm.circuitCooldownSeconds);
+                inner, settings.llm.circuitFailureThreshold, settings.llm.circuitCooldownSeconds,
+                System::nanoTime, redis, redis == null ? null : "llm:circuit:" + key);
     }
 
     public static AgentRuntime create(Settings resolved) {
         resolved.ensureProductionReady();
+        io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.configure(resolved);
+        io.github.paopaonb666.agentbase.core.context.ContextEngine.setTokenCounter(
+                io.github.paopaonb666.agentbase.core.text.TokenCounterFactory.fromSetting(
+                        resolved.governance.llmTokenizer));
         io.github.paopaonb666.agentbase.core.storage.MySqlPools.configure(resolved);
         // 无鉴权部署横幅（#196）：secret 空时 HMAC 整层跳过、全部请求落
         // default 用户——development 默认配置就是如此，必须醒目提示而不是
@@ -492,6 +503,11 @@ public final class AgentRuntime {
                 usageRecorder.observer();
         // usage 采集（#89）：无条件挂 LLM 用量观测 sink（只记不限，对应
         // Python build_llm 恒挂 LlmUsageMeter）。
+        // Redis 治理状态外置（ADR-012 Java 对等移植）：enabled=true 握手失败
+        // 直接抛 RedisServiceError 拒绝启动（启用即承诺，对齐 Python bootstrap
+        // 的 RedisService.create）；false 返回 null、全部治理面回退进程内。
+        io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis =
+                io.github.paopaonb666.agentbase.extensions.redissvc.RedisServices.build(resolved);
         ModelRuntime llm = LlmFactory.buildLlm(resolved, "main",
                 io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"),
                 usageObserver);
@@ -501,11 +517,15 @@ public final class AgentRuntime {
         // 获得。usage 仍由内层 runtime 的 sink 按每次真实调用记账（fallback
         // 各自带 modelName，按实际生效模型入账）。
         java.util.List<ModelRuntime> chain = new java.util.ArrayList<>();
-        chain.add(breakered(llm, resolved));
+        boolean sharedCircuit = redis != null && resolved.governance.llmCircuitStateStore != null
+                && "redis".equalsIgnoreCase(resolved.governance.llmCircuitStateStore.trim());
+        chain.add(breakered(llm, resolved, sharedCircuit ? redis : null, "main"));
+        int fallbackIndex = 0;
         for (ModelRuntime fallback : LlmFactory.buildFallbacks(resolved,
                 io.github.paopaonb666.agentbase.core.llm.UsageSinks.llmMetricsSink("main"),
                 usageObserver)) {
-            chain.add(breakered(fallback, resolved));
+            chain.add(breakered(fallback, resolved, sharedCircuit ? redis : null,
+                    "fallback-" + (fallbackIndex++)));
         }
         int effectiveMainConcurrency = Math.min(resolved.llm.mainConcurrency,
                 resolved.llm.maxConcurrency);
@@ -530,11 +550,6 @@ public final class AgentRuntime {
             }
         }
         Checkpointer checkpointer = io.github.paopaonb666.agentbase.core.graph.CheckpointerFactory.build(resolved);
-        // Redis 治理状态外置（ADR-012 Java 对等移植）：enabled=true 握手失败
-        // 直接抛 RedisServiceError 拒绝启动（启用即承诺，对齐 Python bootstrap
-        // 的 RedisService.create）；false 返回 null、全部治理面回退进程内。
-        io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis =
-                io.github.paopaonb666.agentbase.extensions.redissvc.RedisServices.build(resolved);
         UploadedFileStore fileStore = UploadedFileStores.build(resolved);
         // 基座自有存储（S1/M10）：线程索引与计划快照的数据面由基座自己拥有，
         // 不随 MEMORY_ENABLED 关闭，也不依赖记忆包是否安装。装配失败只降级。
@@ -556,6 +571,14 @@ public final class AgentRuntime {
                             + "'): thread ownership cannot be enforced without the thread "
                             + "index; refusing to start (fail-safe). Fix the storage and "
                             + "restart, or run ENV=development for local debugging.");
+        }
+        if (coreStore instanceof io.github.paopaonb666.agentbase.core.storage.MysqlCoreStore mysqlCore) {
+            try {
+                io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.configure(
+                        resolved, mysqlCore.dataSource());
+            } catch (Exception e) {
+                LOG.warn("governance: MySQL 存储装配失败，回退内存审计/审批/预算: {}", e.getMessage());
+            }
         }
         // 快档侧：非 all_main 时为形成管线装配限流回退包装
         // （抽取/画像/摘要走它，整合裁决按 profile 决定）。LLM_FAST_* 未
@@ -622,7 +645,7 @@ public final class AgentRuntime {
                         io.github.paopaonb666.agentbase.toolkit.Toolkits.toolkitTimeouts(resolved));
         timeouts.putAll(mcp.timeouts());
         ToolPool pool = ToolPool.build(moduleTools(modules), extraTools,
-                resolved.toolkit.timeoutSeconds, timeouts, recorder);
+                resolved.toolkit.timeoutSeconds, timeouts, recorder, resolved.toolkit);
         // 日志外送队列（ADR-015）：默认关闭即 null（不建连、不起线程）；
         // 启用后连不上 RabbitMQ 不阻塞启动——后台线程自动重连。
         io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder logQueue =

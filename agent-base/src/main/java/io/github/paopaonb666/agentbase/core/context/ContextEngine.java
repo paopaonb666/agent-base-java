@@ -458,7 +458,12 @@ public final class ContextEngine {
                                          io.github.paopaonb666.agentbase.core.llm.ModelRuntime llm) {
         int memoryBudget = settings.memory.contextMaxTokens;
         int window = llm == null ? 0 : llm.contextWindowTokens();
-        int windowCap = window - OUTPUT_RESERVE_TOKENS;
+        int outputReserve = settings.governance.llmOutputReserveTokens > 0
+                ? settings.governance.llmOutputReserveTokens : OUTPUT_RESERVE_TOKENS;
+        double safetyRatio = settings.governance.llmContextSafetyRatio > 0
+                && settings.governance.llmContextSafetyRatio <= 1.0
+                ? settings.governance.llmContextSafetyRatio : 1.0;
+        int windowCap = (int) Math.floor(window * safetyRatio) - outputReserve;
         // A-1 三段式裁决的实现坍缩为两支：cap>0 取 cap（cap≥floor 段与旧
         // max(floor,cap) 等价——cap 更大；0<cap<floor 段是本条收口：输出
         // 预留保住、输入饿死）；cap≤0 时输出本就装不下，floor=min(下限,

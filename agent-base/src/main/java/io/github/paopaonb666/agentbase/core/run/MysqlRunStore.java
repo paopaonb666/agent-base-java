@@ -40,7 +40,8 @@ public final class MysqlRunStore implements RunStore {
             + " cancel_requested_at, error_code, error_message, prompt_tokens, completion_tokens,"
             + " llm_calls, last_seq, finalized_at, created_at, started_at, ended_at, updated_at,"
             + " dispatch_seq, busy_retries, queued_at, events_pruned_before_seq,"
-            + " finalizer_claim_token, finalizer_claimed_at";
+            + " finalizer_claim_token, finalizer_claimed_at, tenant_id, parent_run_id,"
+            + " root_run_id, agent_id";
 
     private static final String OCCUPYING_STATUSES =
             "('queued','running','paused','interrupted')";
@@ -71,6 +72,75 @@ public final class MysqlRunStore implements RunStore {
         }
         MysqlSchema.ensure(conn);
         schemaReady = true;
+    }
+
+    @Override
+    public void heartbeatWorker(String instanceId, String role) {
+        try (Connection conn = open()) {
+            ensureSchema(conn);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO worker_instances (instance_id, role, last_heartbeat_at, status) VALUES (?, ?, NOW(6), 'running') "
+                            + "ON DUPLICATE KEY UPDATE role = VALUES(role), last_heartbeat_at = NOW(6), status = 'running'")) {
+                ps.setString(1, instanceId);
+                ps.setString(2, role == null ? "worker" : role);
+                ps.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("mysql run store: heartbeatWorker failed", e);
+        }
+    }
+
+    @Override
+    public void markWorkerStopped(String instanceId) {
+        try (Connection conn = open()) {
+            ensureSchema(conn);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE worker_instances SET status = 'stopped', last_heartbeat_at = NOW(6) WHERE instance_id = ?")) {
+                ps.setString(1, instanceId);
+                ps.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("mysql run store: markWorkerStopped failed", e);
+        }
+    }
+
+    @Override
+    public int markStaleWorkersStopped(int staleSeconds) {
+        try (Connection conn = open()) {
+            ensureSchema(conn);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE worker_instances SET status = 'stopped' "
+                            + "WHERE status = 'running' AND last_heartbeat_at < DATE_SUB(NOW(6), INTERVAL ? SECOND)")) {
+                ps.setInt(1, Math.max(0, staleSeconds));
+                return ps.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("mysql run store: markStaleWorkersStopped failed", e);
+        }
+    }
+
+    @Override
+    public List<Map<String, Object>> listWorkers() {
+        try (Connection conn = open()) {
+            ensureSchema(conn);
+            List<Map<String, Object>> out = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT instance_id, role, last_heartbeat_at, status FROM worker_instances ORDER BY instance_id");
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("instance_id", rs.getString(1));
+                    row.put("role", rs.getString(2));
+                    Timestamp ts = rs.getTimestamp(3);
+                    row.put("last_heartbeat_at", ts == null ? null : ts.toInstant().toString());
+                    row.put("status", rs.getString(4));
+                    out.add(row);
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IllegalStateException("mysql run store: listWorkers failed", e);
+        }
     }
 
     @Override
@@ -163,6 +233,26 @@ public final class MysqlRunStore implements RunStore {
     @Override
     public long countOccupyingRunsByUser(String userId) {
         return inTransaction(tx -> (long) tx.listOccupyingRunsByUser(userId).size());
+    }
+
+    @Override
+    public List<RunRecord> listRunsByParent(String parentRunId) {
+        if (parentRunId == null || parentRunId.isEmpty()) {
+            return List.of();
+        }
+        return MySqlPools.runWithRetry(false, () -> {
+            try (Connection conn = open()) {
+                ensureSchema(conn);
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT " + RUN_COLUMNS + " FROM runs WHERE parent_run_id = ?"
+                                + " ORDER BY created_at, run_id")) {
+                    ps.setString(1, parentRunId);
+                    return readRuns(ps);
+                }
+            } catch (SQLException e) {
+                throw sqlFailure("listRunsByParent", e);
+            }
+        });
     }
 
     @Override
@@ -804,7 +894,11 @@ public final class MysqlRunStore implements RunStore {
                 instant(rs, 33),
                 rs.getLong(34),
                 rs.getString(35),
-                instant(rs, 36));
+                instant(rs, 36),
+                rs.getString(37),
+                rs.getString(38),
+                rs.getString(39),
+                rs.getString(40));
     }
 
     private static List<RunRecord> readRuns(PreparedStatement ps) throws SQLException {
@@ -944,8 +1038,9 @@ public final class MysqlRunStore implements RunStore {
                     + " kind, mode, profile, status, attempt, lease_epoch, prompt_tokens,"
                     + " completion_tokens, llm_calls, last_seq, created_at, updated_at,"
                     + " dispatch_seq, busy_retries, queued_at, events_pruned_before_seq,"
-                    + " resume_of, turn_node_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0,"
-                    + " 0, 0, 0, 0, NOW(6), NOW(6), 0, 0, NOW(6), 0, ?, ?)";
+                    + " resume_of, turn_node_id, tenant_id, parent_run_id, root_run_id, agent_id)"
+                    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0,"
+                    + " 0, 0, 0, 0, NOW(6), NOW(6), 0, 0, NOW(6), 0, ?, ?, ?, ?, ?, ?)";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, run.runId());
                 ps.setString(2, run.userId());
@@ -957,6 +1052,10 @@ public final class MysqlRunStore implements RunStore {
                 ps.setString(8, run.profile());
                 setString(ps, 9, run.resumeOf());
                 setString(ps, 10, run.turnNodeId());
+                ps.setString(11, run.tenantId());
+                setString(ps, 12, run.parentRunId().isEmpty() ? null : run.parentRunId());
+                setString(ps, 13, run.rootRunId().isEmpty() ? null : run.rootRunId());
+                setString(ps, 14, run.agentId().isEmpty() ? null : run.agentId());
                 ps.executeUpdate();
             } catch (SQLException e) {
                 if (e.getErrorCode() == 1062) {
@@ -997,7 +1096,8 @@ public final class MysqlRunStore implements RunStore {
                     + " llm_calls = ?, last_seq = ?, finalized_at = ?, started_at = ?,"
                     + " ended_at = ?, updated_at = NOW(6), dispatch_seq = ?, busy_retries = ?,"
                     + " queued_at = ?, events_pruned_before_seq = ?,"
-                    + " finalizer_claim_token = ?, finalizer_claimed_at = ? WHERE run_id = ?";
+                    + " finalizer_claim_token = ?, finalizer_claimed_at = ?,"
+                    + " tenant_id = ?, parent_run_id = ?, root_run_id = ?, agent_id = ? WHERE run_id = ?";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, run.userId());
                 ps.setString(2, run.module());
@@ -1032,7 +1132,11 @@ public final class MysqlRunStore implements RunStore {
                 ps.setLong(31, run.eventsPrunedBeforeSeq());
                 setString(ps, 32, run.finalizerClaimToken());
                 setInstant(ps, 33, run.finalizerClaimedAt());
-                ps.setString(34, run.runId());
+                ps.setString(34, run.tenantId());
+                setString(ps, 35, run.parentRunId().isEmpty() ? null : run.parentRunId());
+                setString(ps, 36, run.rootRunId().isEmpty() ? null : run.rootRunId());
+                setString(ps, 37, run.agentId().isEmpty() ? null : run.agentId());
+                ps.setString(38, run.runId());
                 if (ps.executeUpdate() != 1) {
                     throw new RunNotFoundException(run.runId());
                 }

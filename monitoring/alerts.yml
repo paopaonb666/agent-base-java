@@ -1,0 +1,152 @@
+groups:
+  - name: agent-base-slo
+    rules:
+      - alert: AgentBaseTargetDown
+        expr: up{job="agent-base-api"} == 0
+        for: 10s
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "Agent-base API target down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for 10s"
+          runbook_url: "docs/runbooks/alerting.md#agentbasetargetdown"
+      - alert: AgentBaseAvailabilityBurnFast
+        expr: |
+          (1 - avg_over_time(up{job="agent-base-api"}[5m])) / 0.001 > 14.4
+          and
+          (1 - avg_over_time(up{job="agent-base-api"}[1h])) / 0.001 > 14.4
+        for: 1m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "Agent-base availability is burning the 99.9% budget fast"
+          description: "Multi-window burn rate > 14.4x over 5m and 1h (2% budget in 1h)."
+          runbook_url: "docs/runbooks/alerting.md#agentbaseavailabilityburnfast"
+      - alert: AgentBaseAvailabilityBurnSlow
+        expr: |
+          (1 - avg_over_time(up{job="agent-base-api"}[6h])) / 0.001 > 1
+          and
+          (1 - avg_over_time(up{job="agent-base-api"}[3d])) / 0.001 > 1
+        for: 10m
+        labels:
+          severity: warning
+          slo: availability
+        annotations:
+          summary: "Agent-base availability is burning the 99.9% budget slowly"
+          description: "Multi-window burn rate > 1x over 6h and 3d (100% budget in 30d)."
+          runbook_url: "docs/runbooks/alerting.md#agentbaseavailabilityburnslow"
+      - alert: AgentBaseHigh5xxRate
+        expr: |
+          sum(rate(http_requests_total{job="agent-base-api",status=~"5.."}[1m]))
+          / clamp_min(sum(rate(http_requests_total{job="agent-base-api"}[1m])), 0.001)
+          > 0.01
+        for: 20s
+        labels:
+          severity: critical
+          slo: api_error_rate
+        annotations:
+          summary: "Agent-base 5xx error rate above 1%"
+          description: "Short-window 5xx ratio is above 1% for 20s."
+          runbook_url: "docs/runbooks/alerting.md#agentbasehigh5xxrate"
+      - alert: AgentBaseErrorBudgetBurnFast
+        expr: |
+          (
+            sum(rate(http_requests_total{job="agent-base-api",status=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_requests_total{job="agent-base-api"}[5m])), 0.001)
+          ) > 14.4 * 0.001
+          and
+          (
+            sum(rate(http_requests_total{job="agent-base-api",status=~"5.."}[1h]))
+            / clamp_min(sum(rate(http_requests_total{job="agent-base-api"}[1h])), 0.001)
+          ) > 14.4 * 0.001
+        for: 2m
+        labels:
+          severity: critical
+          slo: api_error_rate
+        annotations:
+          summary: "Agent-base API error budget is burning fast (14.4x)"
+          description: "5xx ratio exceeds 14.4x the 0.1% error budget over 5m and 1h."
+          runbook_url: "docs/runbooks/alerting.md#agentbaseerrorbudgetburnfast"
+      - alert: AgentBaseErrorBudgetBurnMedium
+        expr: |
+          (
+            sum(rate(http_requests_total{job="agent-base-api",status=~"5.."}[30m]))
+            / clamp_min(sum(rate(http_requests_total{job="agent-base-api"}[30m])), 0.001)
+          ) > 6 * 0.001
+          and
+          (
+            sum(rate(http_requests_total{job="agent-base-api",status=~"5.."}[6h]))
+            / clamp_min(sum(rate(http_requests_total{job="agent-base-api"}[6h])), 0.001)
+          ) > 6 * 0.001
+        for: 5m
+        labels:
+          severity: warning
+          slo: api_error_rate
+        annotations:
+          summary: "Agent-base API error budget is burning (6x)"
+          description: "5xx ratio exceeds 6x the 0.1% error budget over 30m and 6h."
+          runbook_url: "docs/runbooks/alerting.md#agentbaseerrorbudgetburnmedium"
+      - alert: AgentBaseErrorBudgetBurnSlow
+        expr: |
+          (
+            sum(rate(http_requests_total{job="agent-base-api",status=~"5.."}[6h]))
+            / clamp_min(sum(rate(http_requests_total{job="agent-base-api"}[6h])), 0.001)
+          ) > 0.001
+          and
+          (
+            sum(rate(http_requests_total{job="agent-base-api",status=~"5.."}[3d]))
+            / clamp_min(sum(rate(http_requests_total{job="agent-base-api"}[3d])), 0.001)
+          ) > 0.001
+        for: 15m
+        labels:
+          severity: warning
+          slo: api_error_rate
+        annotations:
+          summary: "Agent-base API error budget is burning slowly (1x)"
+          description: "5xx ratio exceeds the 0.1% budget over 6h and 3d; plan remediation."
+          runbook_url: "docs/runbooks/alerting.md#agentbaseerrorbudgetburnslow"
+      - alert: AgentBaseP95LatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_seconds_bucket{job="agent-base-api",route!="/health"}[5m])) by (le)
+          ) > 5
+        for: 1m
+        labels:
+          severity: warning
+          slo: latency
+        annotations:
+          summary: "Agent-base p95 non-health latency above 5s"
+          description: "Control-plane p95 latency is above 5s over 5m."
+          runbook_url: "docs/runbooks/alerting.md#agentbasep95latencyhigh"
+      - alert: AgentBaseOutboxBacklog
+        expr: max(run_outbox_pending{job="agent-base-api"}) > 10
+        for: 20s
+        labels:
+          severity: warning
+          slo: orchestration
+        annotations:
+          summary: "Agent-base run outbox backlog above 10"
+          description: "run_outbox_pending is {{ $value }} for 20s."
+          runbook_url: "docs/runbooks/alerting.md#agentbaseoutboxbacklog"
+      - alert: AgentBaseOutboxDead
+        expr: max(run_outbox_dead_total{job="agent-base-api"}) > 0
+        for: 10s
+        labels:
+          severity: critical
+          slo: orchestration
+        annotations:
+          summary: "Agent-base run outbox has dead letters"
+          description: "run_outbox_dead_total is {{ $value }}."
+          runbook_url: "docs/runbooks/alerting.md#agentbaseoutboxdead"
+      - alert: AgentBaseCircuitOpen
+        expr: max(llm_circuit_open_current{job="agent-base-api"}) > 0
+        for: 10s
+        labels:
+          severity: critical
+          slo: llm
+        annotations:
+          summary: "Agent-base LLM circuit breaker open"
+          description: "At least one LLM circuit breaker is open."
+          runbook_url: "docs/runbooks/alerting.md#agentbasecircuitopen"

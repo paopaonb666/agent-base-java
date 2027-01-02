@@ -8,6 +8,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -84,6 +85,17 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
+    void budgetExceededMapsTo429WithCode() {
+        ResponseEntity<Map<String, Object>> response = handler.budgetExceeded(
+                new io.github.paopaonb666.agentbase.core.budget.BudgetExceededException(
+                        "budget exceeded: tenant=t user=u limit=100 used=100"));
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, response.getStatusCode());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals("budget_exceeded", body.get("code"));
+        assertTrue(String.valueOf(body.get("detail")).contains("budget exceeded"));
+    }
+
+    @Test
     void noResourceFoundMapsTo404Not500() {
         // GUI 验收三轮 R3-D4：Spring 6.1 把未映射路径包装成
         // NoResourceFoundException——此前落 Exception.class catch-all 变
@@ -98,6 +110,16 @@ class GlobalExceptionHandlerTest {
         assertEquals("not_found", body.get("code"));
         assertTrue(String.valueOf(body.get("detail")).contains("v1/costs/total"),
                 "detail 应带路径线索: " + body.get("detail"));
+    }
+
+    @Test
+    void clientDisconnectIsHandledWithoutInternalErrorBody() {
+        // 客户端在 SSE 发送期间断连（如点击停止生成）时 Spring 抛
+        // AsyncRequestNotUsableException；响应已提交为 text/event-stream，
+        // 不得落入 catch-all 写 JSON 500（会二次抛 HttpMessageNotWritableException）。
+        assertDoesNotThrow(() -> handler.clientDisconnected(
+                new org.springframework.web.context.request.async.AsyncRequestNotUsableException(
+                        "client disconnected")));
     }
 
     @Test

@@ -33,6 +33,9 @@ public final class RabbitMqPublisher implements LogQueuePublisher {
     private final ConnectionFactory injectedFactory;
     private Connection connection;
     private Channel channel;
+    private final java.util.concurrent.atomic.AtomicLong returned =
+            new java.util.concurrent.atomic.AtomicLong();
+    private volatile String lastReturnReason = "";
 
     public RabbitMqPublisher(Settings.LogQueueSettings settings) {
         this(settings, null);
@@ -54,6 +57,10 @@ public final class RabbitMqPublisher implements LogQueuePublisher {
             conn = factory.newConnection("agent-base-log-queue");
             ch = conn.createChannel();
             ch.confirmSelect();
+            ch.addReturnListener(returnMessage -> {
+                returned.incrementAndGet();
+                lastReturnReason = returnMessage.getReplyCode() + " " + returnMessage.getReplyText();
+            });
             AmqpSupport.declareTopology(ch, settings);
             this.connection = conn;
             this.channel = ch;
@@ -83,9 +90,13 @@ public final class RabbitMqPublisher implements LogQueuePublisher {
                     .headers(headers.isEmpty() ? null : headers)
                     .build();
             try {
-                channel.basicPublish(settings.exchange, AmqpSupport.ROUTING_KEY, false, props,
+                long beforeReturned = returned.get();
+                channel.basicPublish(settings.exchange, AmqpSupport.ROUTING_KEY, true, props,
                         line.getBytes(StandardCharsets.UTF_8));
                 channel.waitForConfirmsOrDie((long) (AmqpSupport.CONFIRM_TIMEOUT_SECONDS * 1000));
+                if (returned.get() > beforeReturned) {
+                    throw new LogQueueError("log-queue: message returned by broker (" + lastReturnReason + ")");
+                }
             } catch (TimeoutException e) {
                 throw new RuntimeException("log-queue: no publisher confirm within "
                         + AmqpSupport.CONFIRM_TIMEOUT_SECONDS + " seconds", e);
@@ -141,6 +152,47 @@ public final class RabbitMqPublisher implements LogQueuePublisher {
         } catch (IOException e) {
             throw new RuntimeException("log-queue: queue depth query failed", e);
         }
+    }
+
+    @Override
+    public synchronized void deadLetter(List<String> messages, String reason) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        if (channel == null || connection == null || !connection.isOpen() || !channel.isOpen()) {
+            throw new LogQueueError("log-queue: publisher is not connected");
+        }
+        for (String line : messages) {
+            Map<String, Object> headers = headersFor(line);
+            headers.put("x-dead-letter-reason", reason == null ? "" : reason);
+            AMQP.BasicProperties props = new AMQP.BasicProperties.Builder()
+                    .deliveryMode(2)
+                    .contentType("application/json")
+                    .appId("agent-base")
+                    .messageId(UUID.randomUUID().toString().replace("-", ""))
+                    .timestamp(new Date())
+                    .headers(headers)
+                    .build();
+            try {
+                channel.basicPublish(settings.exchange, AmqpSupport.ROUTING_KEY + ".dlq", false, props,
+                        line.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new RuntimeException("log-queue: dead-letter publish failed", e);
+            }
+        }
+        try {
+            channel.waitForConfirmsOrDie((long) (AmqpSupport.CONFIRM_TIMEOUT_SECONDS * 1000));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("log-queue: dead-letter publish interrupted", e);
+        } catch (Exception e) {
+            throw new RuntimeException("log-queue: dead-letter confirm failed", e);
+        }
+    }
+
+    /** broker 退回计数（mandatory 不可路由）。 */
+    public long returnedCount() {
+        return returned.get();
     }
 
     @Override

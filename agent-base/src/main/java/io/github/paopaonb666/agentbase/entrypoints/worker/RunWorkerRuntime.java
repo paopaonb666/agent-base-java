@@ -28,10 +28,13 @@ public final class RunWorkerRuntime implements AutoCloseable {
     private final RunQueueConsumer consumer;
     private final RunOutboxRelay relay;
     private final RunMaintenance maintenance;
+    private static final io.github.paopaonb666.agentbase.core.run.ClusterCoordinator COORDINATOR =
+            new io.github.paopaonb666.agentbase.core.run.ClusterCoordinator();
     private final Object lifecycle = new Object();
     private volatile boolean running;
     private Thread relayThread;
     private Thread maintenanceThread;
+    private Thread heartbeatThread;
 
     public RunWorkerRuntime(Settings settings, AgentRuntime runtime, RunWorker worker,
                             RunQueueConsumer consumer, RunOutboxRelay relay,
@@ -56,6 +59,19 @@ public final class RunWorkerRuntime implements AutoCloseable {
             RunHealth.configure(maintenanceEnabled, relayEnabled, consumerEnabled,
                     settings.run.reaperIntervalSeconds * 1000L, RELAY_INTERVAL_MS,
                     CONSUMER_INTERVAL_MS);
+            if (runtime.runStore() != null) {
+                heartbeatOnce();
+                long heartbeatMillis = Math.max(1, settings.run.heartbeatSeconds) * 1000L;
+                heartbeatThread = new Thread(() -> {
+                    while (running) {
+                        sleepQuietly(heartbeatMillis);
+                        if (!running) break;
+                        heartbeatOnce();
+                    }
+                }, "run-worker-heartbeat");
+                heartbeatThread.setDaemon(true);
+                heartbeatThread.start();
+            }
             if (relayEnabled) {
                 relayThread = new Thread(() -> {
                     while (running) {
@@ -76,7 +92,10 @@ public final class RunWorkerRuntime implements AutoCloseable {
                 maintenanceThread = new Thread(() -> {
                     while (running) {
                         try {
-                            maintenance.runOnce();
+                            if (COORDINATOR.tryAcquire("maintenance", worker.ownerId(),
+                                    Math.max(1, settings.run.heartbeatSeconds * 3))) {
+                                maintenance.runOnce();
+                            }
                         } catch (RuntimeException e) {
                             LOG.warn("run-maintenance: 本轮失败：{}", e.toString());
                         }
@@ -123,8 +142,20 @@ public final class RunWorkerRuntime implements AutoCloseable {
         if (m != null) {
             m.interrupt();
         }
+        if (heartbeatThread != null) {
+            heartbeatThread.interrupt();
+        }
         joinQuietly(r);
         joinQuietly(m);
+        joinQuietly(heartbeatThread);
+        COORDINATOR.release("maintenance", worker.ownerId());
+        if (runtime.runStore() != null) {
+            try {
+                runtime.runStore().markWorkerStopped(worker.ownerId());
+            } catch (RuntimeException e) {
+                LOG.debug("run-worker: markWorkerStopped 异常：{}", e.toString());
+            }
+        }
         try {
             runtime.close();
         } catch (RuntimeException e) {
@@ -136,6 +167,14 @@ public final class RunWorkerRuntime implements AutoCloseable {
     @Override
     public void close() {
         shutdown();
+    }
+
+    private void heartbeatOnce() {
+        try {
+            runtime.runStore().heartbeatWorker(worker.ownerId(), "worker");
+        } catch (RuntimeException e) {
+            LOG.warn("run-worker: 心跳写入失败：{}", e.toString());
+        }
     }
 
     private static void sleepQuietly(long millis) {

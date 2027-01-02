@@ -71,6 +71,11 @@ public final class McpTool implements AgentTool, AutoCloseable {
     }
 
     @Override
+    public io.github.paopaonb666.agentbase.core.policy.ToolRisk risk() {
+        return io.github.paopaonb666.agentbase.core.policy.ToolRisk.EXTERNAL;
+    }
+
+    @Override
     public String call(String argsJson, ToolContext ctx) throws Exception {
         JsonNode args;
         try {

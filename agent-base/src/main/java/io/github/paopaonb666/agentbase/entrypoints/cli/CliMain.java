@@ -48,6 +48,9 @@ public final class CliMain {
 
     /** 解析参数并运行；返回进程退出码（对应 argparse + main）。 */
     public static int runCli(String[] argv) {
+        if (argv.length > 0 && isMaintenanceCommand(argv[0])) {
+            return runMaintenance(argv);
+        }
         String module;
         String message;
         String threadId;
@@ -121,6 +124,122 @@ public final class CliMain {
             System.err.println("error: " + exc.getMessage());
             return 1;
         }
+    }
+
+    private static boolean isMaintenanceCommand(String arg) {
+        return "migrate".equals(arg) || "verify-schema".equals(arg)
+                || "backup-verify".equals(arg) || "restore-verify".equals(arg);
+    }
+
+    /** 运维子命令：migrate [--check] / verify-schema / backup-verify --file / restore-verify --file。 */
+    static int runMaintenance(String[] argv) {
+        String command = argv[0];
+        String file = null;
+        boolean check = false;
+        for (int i = 1; i < argv.length; i++) {
+            if ("--check".equals(argv[i])) {
+                check = true;
+            } else if ("--file".equals(argv[i]) && i + 1 < argv.length) {
+                file = argv[++i];
+            } else {
+                System.err.println("error: 未知参数 " + argv[i]);
+                return 2;
+            }
+        }
+        try {
+            return switch (command) {
+                case "migrate" -> maintenanceMigrate(check);
+                case "verify-schema" -> maintenanceVerifySchema();
+                case "backup-verify" -> maintenanceBackupVerify(file, false);
+                case "restore-verify" -> maintenanceBackupVerify(file, true);
+                default -> 2;
+            };
+        } catch (Settings.SettingsError e) {
+            System.err.println("configuration error: " + e.getMessage());
+            return 2;
+        } catch (Exception e) {
+            System.err.println("error: " + e.getMessage());
+            return 1;
+        }
+    }
+
+    private static java.sql.Connection openMysql(Settings settings) throws Exception {
+        if (!"mysql".equals(settings.checkpointer.backend)) {
+            throw new IllegalStateException("当前 CHECKPOINTER_BACKEND=" + settings.checkpointer.backend
+                    + "，维护命令仅支持 mysql 后端");
+        }
+        io.github.paopaonb666.agentbase.core.storage.MySqlPools.configure(settings);
+        var cp = settings.checkpointer;
+        String url = io.github.paopaonb666.agentbase.core.storage.MySqlPools.jdbcUrl(
+                cp.mysqlHost, cp.mysqlPort, cp.mysqlDatabase);
+        return io.github.paopaonb666.agentbase.core.storage.MySqlPools
+                .pool(url, cp.mysqlUser, cp.mysqlPassword.value()).getConnection();
+    }
+
+    private static int maintenanceMigrate(boolean check) throws Exception {
+        Settings settings = Settings.load(java.util.Map.of());
+        try (java.sql.Connection conn = openMysql(settings)) {
+            if (check) {
+                var pending = io.github.paopaonb666.agentbase.core.storage.MysqlSchema.pendingCoreMigrations(conn);
+                System.out.println("pending_core_migrations=" + pending);
+                return pending.isEmpty() ? 0 : 1;
+            }
+            io.github.paopaonb666.agentbase.core.storage.MysqlSchema.ensure(conn);
+            var applied = io.github.paopaonb666.agentbase.core.storage.MysqlSchema.appliedCoreMigrations(conn);
+            System.out.println("applied_core_migrations=" + applied.size() + " " + applied);
+            return 0;
+        }
+    }
+
+    private static int maintenanceVerifySchema() throws Exception {
+        Settings settings = Settings.load(java.util.Map.of());
+        try (java.sql.Connection conn = openMysql(settings)) {
+            var pending = io.github.paopaonb666.agentbase.core.storage.MysqlSchema.pendingCoreMigrations(conn);
+            var missing = io.github.paopaonb666.agentbase.core.storage.MysqlSchema.missingCoreTables(conn);
+            System.out.println("pending_core_migrations=" + pending);
+            System.out.println("missing_core_tables=" + missing);
+            return pending.isEmpty() && missing.isEmpty() ? 0 : 1;
+        }
+    }
+
+    private static int maintenanceBackupVerify(String file, boolean restoreMode) throws Exception {
+        if (file == null || file.isBlank()) {
+            System.err.println("error: " + (restoreMode ? "restore-verify" : "backup-verify") + " 需要 --file <path>");
+            return 2;
+        }
+        java.nio.file.Path path = java.nio.file.Path.of(file);
+        if (!java.nio.file.Files.isRegularFile(path)) {
+            System.err.println("error: 备份文件不存在: " + file);
+            return 1;
+        }
+        long bytes = 0;
+        boolean hasCreateTable = false;
+        boolean hasInsert = false;
+        StringBuilder sample = new StringBuilder();
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(path);
+             java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(in)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = gz.read(buf)) >= 0) {
+                bytes += n;
+                if (sample.length() < 4_000_000) {
+                    sample.append(new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        }
+        String text = sample.toString();
+        hasCreateTable = text.toUpperCase().contains("CREATE TABLE");
+        hasInsert = text.toUpperCase().contains("INSERT INTO");
+        boolean ok = bytes > 0 && hasCreateTable;
+        if (restoreMode) {
+            boolean core = text.contains("thread_index") && text.contains("runs") && text.contains("usage_records");
+            System.out.println("restore_verify file=" + file + " bytes=" + bytes
+                    + " create_table=" + hasCreateTable + " insert=" + hasInsert + " core_tables=" + core);
+            return ok && core ? 0 : 1;
+        }
+        System.out.println("backup_verify file=" + file + " bytes=" + bytes
+                + " create_table=" + hasCreateTable + " insert=" + hasInsert);
+        return ok ? 0 : 1;
     }
 
     /** 解析 --module/--message/--thread-id；返回 [module, message, threadId]。 */

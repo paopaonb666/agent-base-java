@@ -61,6 +61,13 @@ public final class RunService {
      * {@code input} 为 null 时与 {@link #createRun(NewRunRequest)} 等价。
      */
     public RunRecord createRun(NewRunRequest request, RunInput input) {
+        RunRecord created = createRunInternal(request, input);
+        audit("run.create", created.tenantId(), created.userId(), created.runId(),
+                "{\"module\":\"" + created.module() + "\",\"kind\":\"" + created.kind() + "\"}");
+        return created;
+    }
+
+    private RunRecord createRunInternal(NewRunRequest request, RunInput input) {
         Objects.requireNonNull(request, "request");
         if (input != null && !input.runId().equals(request.runId())) {
             throw new IllegalArgumentException("RunInput.runId 与请求不一致: "
@@ -86,9 +93,17 @@ public final class RunService {
                             userOccupying.size(), maxActive);
                 }
             }
+            String tenant = request.tenantId();
+            String currentTenant = io.github.paopaonb666.agentbase.core.security.TenantContext.current().tenantId();
+            if (tenant == null || tenant.isBlank()
+                    || ("default".equals(tenant) && currentTenant != null && !currentTenant.isBlank()
+                    && !"default".equals(currentTenant))) {
+                tenant = currentTenant == null || currentTenant.isBlank() ? "default" : currentTenant;
+            }
             tx.insertRun(new RunInsert(request.runId(), request.userId(), request.module(),
                     request.graphModule(), request.threadId(), request.kind(), request.mode(),
-                    request.profile(), null, request.turnNodeId()));
+                    request.profile(), null, request.turnNodeId(), tenant,
+                    request.parentRunId(), request.rootRunId(), request.agentId()));
             if (input != null) {
                 tx.insertRunInput(input);
             }
@@ -382,6 +397,25 @@ public final class RunService {
     }
 
     private RunRecord cancelInternal(String runId, String actorUserId) {
+        RunRecord cancelled = doCancel(runId, actorUserId);
+        audit("run.cancel", cancelled.tenantId(), actorUserId == null ? "system" : actorUserId,
+                cancelled.runId(), "{\"status\":\"" + cancelled.status().wire() + "\"}");
+        try {
+            for (RunRecord child : store.listRunsByParent(cancelled.runId())) {
+                if (child.status() == RunStatus.QUEUED || child.status() == RunStatus.RUNNING
+                        || child.status() == RunStatus.PAUSED || child.status() == RunStatus.INTERRUPTED) {
+                    try {
+                        cancelInternal(child.runId(), actorUserId);
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return cancelled;
+    }
+
+    private RunRecord doCancel(String runId, String actorUserId) {
         return store.inTransaction(tx -> {
             RunRecord run = tx.lockRun(runId);
             if (run == null || (actorUserId != null && !actorUserId.equals(run.userId()))) {
@@ -457,6 +491,14 @@ public final class RunService {
     }
 
     private ResumeResult resumeInternal(String runId, String actorUserId) {
+        ResumeResult result = doResume(runId, actorUserId);
+        audit("run.resume", result.run().tenantId(), actorUserId == null ? "system" : actorUserId,
+                runId, "{\"status\":\"" + result.run().status().wire()
+                        + "\",\"new_run_id\":\"" + result.run().runId() + "\"}");
+        return result;
+    }
+
+    private ResumeResult doResume(String runId, String actorUserId) {
         return store.inTransaction(tx -> {
             RunRecord pre = tx.findRun(runId);
             if (pre == null || (actorUserId != null && !actorUserId.equals(pre.userId()))) {
@@ -477,7 +519,8 @@ public final class RunService {
                 String newRunId = RunIds.newRunId();
                 tx.insertRun(new RunInsert(newRunId, run.userId(), run.module(),
                         run.graphModule(), run.threadId(), RunKind.RESUME, run.mode(),
-                        run.profile(), runId, null));
+                        run.profile(), runId, null, run.tenantId(), run.parentRunId(),
+                        run.rootRunId(), run.agentId()));
                 RunRecord updatedSource = RunRecord.builder(run)
                         .status(RunStatus.RESUMED)
                         .outcome("resumed")
@@ -514,6 +557,18 @@ public final class RunService {
             throw new RunConflictException("run_conflict",
                     "当前状态不可 resume: " + run.status().wire());
         });
+    }
+
+    private static void audit(String action, String tenantId, String actorUserId,
+                              String resourceId, String payload) {
+        try {
+            io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current()
+                    .audit().record(tenantId == null ? "default" : tenantId,
+                            actorUserId == null ? "system" : actorUserId,
+                            action, "run", resourceId, payload);
+        } catch (Exception ignored) {
+            // 审计失败不阻断主流程
+        }
     }
 
     // ── W3 维护/优雅让出 ─────────────────────────────────────────────

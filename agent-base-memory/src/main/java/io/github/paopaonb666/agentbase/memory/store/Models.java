@@ -302,6 +302,23 @@ public final class Models {
         }
     }
 
+    /** 记忆管线持久化任务（capture 重试等），幂等键 (tenant,user,thread,turn,op)。 */
+    public record MemoryJob(
+            String jobId,
+            String tenantId,
+            String userId,
+            String agentId,
+            String threadId,
+            String turnKey,
+            String op,
+            String payloadJson,
+            String status,
+            int attempts,
+            String lastError,
+            double createdAt,
+            double updatedAt) {
+    }
+
     /** 当前 epoch 秒（double）。 */
     public static double now() {
         return System.currentTimeMillis() / 1000.0;

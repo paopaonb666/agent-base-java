@@ -670,6 +670,29 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
                 userId, agentId, label) > 0;
     }
 
+    @Override
+    public List<Models.MemoryBlock> listAllBlocks(String userId) {
+        List<Object[]> rows = fetchAll("SELECT " + BLOCK_COLUMNS + " FROM memory_blocks"
+                + " WHERE user_id = ? ORDER BY agent_id ASC, label ASC", userId);
+        List<Models.MemoryBlock> out = new ArrayList<>();
+        for (Object[] row : rows) {
+            out.add(blockFromRow(row));
+        }
+        return out;
+    }
+
+    @Override
+    public int deleteAllForUser(String userId) {
+        int removed = 0;
+        removed += execute("DELETE FROM memory_versions WHERE user_id = ? OR memory_id IN (SELECT memory_id FROM memories WHERE user_id = ?)", userId, userId);
+        removed += execute("DELETE FROM memories WHERE user_id = ?", userId);
+        removed += execute("DELETE FROM memory_blocks WHERE user_id = ?", userId);
+        removed += execute("DELETE FROM session_summaries WHERE user_id = ?", userId);
+        removed += execute("DELETE FROM doc_chunks WHERE user_id = ?", userId);
+        removed += execute("DELETE FROM memory_ops WHERE user_id = ?", userId);
+        return removed;
+    }
+
     // ── session_summaries：线程滚动摘要 ──────────────────────────────
 
     @Override
@@ -799,10 +822,12 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         execute("DELETE FROM session_summaries WHERE thread_id = ?", threadId);
     }
 
-    /** #172：显式按线程清理跨会话记忆（purge_memories=true 才会走到）。 */
+    /** #172：显式按线程清理跨会话记忆（purge_memories=true 才会走到；版本史随记忆一并清理）。 */
     @Override
     public int deleteMemoriesForThread(String threadId) {
         // MySQL FULLTEXT 引擎随 DELETE 自维护，无独立索引表需要清理。
+        execute("DELETE FROM memory_versions WHERE memory_id IN "
+                + "(SELECT memory_id FROM memories WHERE source_thread_id = ?)", threadId);
         return execute("DELETE FROM memories WHERE source_thread_id = ?", threadId);
     }
 
@@ -1006,5 +1031,59 @@ abstract class AbstractSqlMemoryStore implements MemoryStore {
         List<Object[]> rows = fetchAll("SELECT " + VERSION_COLUMNS + " FROM memory_versions"
                 + " WHERE version_id = ?", versionId);
         return rows.isEmpty() ? null : versionFromRow(rows.get(0));
+    }
+
+    private static final String JOB_COLUMNS =
+            "job_id, tenant_id, user_id, agent_id, thread_id, turn_key, op, payload_json, status, attempts, last_error, created_at, updated_at";
+
+    private static Models.MemoryJob jobFromRow(Object[] row) {
+        return new Models.MemoryJob((String) row[0], (String) row[1], (String) row[2],
+                (String) row[3], (String) row[4], (String) row[5], (String) row[6],
+                (String) row[7], (String) row[8], row[9] == null ? 0 : ((Number) row[9]).intValue(),
+                (String) row[10], ((Number) row[11]).doubleValue(), ((Number) row[12]).doubleValue());
+    }
+
+    @Override
+    public void saveJob(Models.MemoryJob job) {
+        execute("INSERT INTO memory_pipeline_jobs (" + JOB_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                job.jobId(), job.tenantId(), job.userId(), job.agentId(), job.threadId(),
+                job.turnKey(), job.op(), job.payloadJson(), job.status(), job.attempts(),
+                job.lastError(), toSqlTs(job.createdAt()), toSqlTs(job.updatedAt()));
+    }
+
+    @Override
+    public java.util.Optional<Models.MemoryJob> findJob(String jobId) {
+        List<Object[]> rows = fetchAll("SELECT " + JOB_COLUMNS
+                + " FROM memory_pipeline_jobs WHERE job_id = ?", jobId);
+        return rows.isEmpty() ? java.util.Optional.empty()
+                : java.util.Optional.of(jobFromRow(rows.get(0)));
+    }
+
+    @Override
+    public java.util.Optional<Models.MemoryJob> findJobByKey(String tenantId, String userId,
+                                                             String threadId, String turnKey, String op) {
+        List<Object[]> rows = fetchAll("SELECT " + JOB_COLUMNS
+                        + " FROM memory_pipeline_jobs WHERE tenant_id = ? AND user_id = ? AND thread_id = ? AND turn_key = ? AND op = ? LIMIT 1",
+                tenantId, userId, threadId, turnKey, op);
+        return rows.isEmpty() ? java.util.Optional.empty()
+                : java.util.Optional.of(jobFromRow(rows.get(0)));
+    }
+
+    @Override
+    public List<Models.MemoryJob> listPendingJobs(int limit) {
+        List<Object[]> rows = fetchAll("SELECT " + JOB_COLUMNS
+                        + " FROM memory_pipeline_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?",
+                Math.max(1, limit));
+        List<Models.MemoryJob> out = new ArrayList<>();
+        for (Object[] row : rows) {
+            out.add(jobFromRow(row));
+        }
+        return out;
+    }
+
+    @Override
+    public void updateJob(Models.MemoryJob job) {
+        execute("UPDATE memory_pipeline_jobs SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE job_id = ?",
+                job.status(), job.attempts(), job.lastError(), toSqlTs(job.updatedAt()), job.jobId());
     }
 }

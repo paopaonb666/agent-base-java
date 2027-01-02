@@ -19,6 +19,10 @@ public interface LogQueuePublisher {
         return null;
     }
 
+    /** 永久失败批次写入死信队列；默认 no-op。 */
+    default void deadLetter(List<String> messages, String reason) throws Exception {
+    }
+
     /** 关闭连接；幂等，不抛。 */
     void close();
 }

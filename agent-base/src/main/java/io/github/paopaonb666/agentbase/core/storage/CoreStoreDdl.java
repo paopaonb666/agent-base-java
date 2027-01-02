@@ -25,6 +25,7 @@ final class CoreStoreDdl {
             CREATE TABLE IF NOT EXISTS `thread_index` (
               `thread_id` VARCHAR(190) NOT NULL,
               `user_id` VARCHAR(64) NOT NULL,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
               `module` VARCHAR(64) NOT NULL DEFAULT '',
               `title` LONGTEXT NOT NULL,
               `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -37,6 +38,7 @@ final class CoreStoreDdl {
     static final String MYSQL_PLAN_SNAPSHOTS = """
             CREATE TABLE IF NOT EXISTS `plan_snapshots` (
               `thread_id` VARCHAR(190) NOT NULL,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
               `module` VARCHAR(64) NOT NULL DEFAULT '',
               `tasks_json` LONGTEXT NOT NULL,
               `cursor` BIGINT NOT NULL DEFAULT 0,
@@ -52,6 +54,7 @@ final class CoreStoreDdl {
               `node_id` VARCHAR(32) NOT NULL,
               `seq` BIGINT NOT NULL DEFAULT 0,
               `thread_id` VARCHAR(190) NOT NULL,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
               `parent_id` VARCHAR(32) NULL,
               `msg_id` VARCHAR(64) NOT NULL DEFAULT '',
               `role` VARCHAR(16) NOT NULL,
@@ -145,6 +148,10 @@ final class CoreStoreDdl {
               `events_pruned_before_seq` BIGINT NOT NULL DEFAULT 0,
               `finalizer_claim_token` VARCHAR(64) NULL,
               `finalizer_claimed_at` TIMESTAMP(6) NULL,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
+              `parent_run_id` CHAR(36) NULL,
+              `root_run_id` CHAR(36) NULL,
+              `agent_id` VARCHAR(64) NULL,
               PRIMARY KEY (`run_id`),
               UNIQUE KEY `uk_runs_resume_of` (`resume_of`),
               KEY `idx_runs_status_lease` (`status`, `lease_expires_at`),
@@ -152,7 +159,9 @@ final class CoreStoreDdl {
               KEY `idx_runs_user_created` (`user_id`, `created_at`, `run_id`),
               KEY `idx_runs_user_status` (`user_id`, `status`),
               KEY `idx_runs_status_created` (`status`, `created_at`),
-              KEY `idx_runs_status_queued` (`status`, `queued_at`)
+              KEY `idx_runs_status_queued` (`status`, `queued_at`),
+              KEY `idx_runs_tenant_user` (`tenant_id`, `user_id`, `created_at`),
+              KEY `idx_runs_parent` (`parent_run_id`, `created_at`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
 
     /** run_events（W1，v2 §2）。 */
@@ -190,6 +199,7 @@ final class CoreStoreDdl {
               `user_id` VARCHAR(64) NULL,
               `module` VARCHAR(64) NULL,
               `thread_id` VARCHAR(190) NULL,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
               `source` VARCHAR(24) NOT NULL DEFAULT 'run',
               `profile` VARCHAR(16) NOT NULL,
               `model` VARCHAR(128) NOT NULL,
@@ -235,10 +245,39 @@ final class CoreStoreDdl {
               PRIMARY KEY (`run_id`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
 
+    /** tool_call_records（W11 工具审计；0018 迁移的扩展列依赖本表先存在）。 */
+    static final String MYSQL_TOOL_CALL_RECORDS = """
+            CREATE TABLE IF NOT EXISTS `tool_call_records` (
+              `id` BIGINT NOT NULL AUTO_INCREMENT,
+              `call_id` VARCHAR(32) NOT NULL DEFAULT '',
+              `thread_id` VARCHAR(190) NOT NULL DEFAULT '',
+              `module` VARCHAR(64) NOT NULL DEFAULT '',
+              `request_id` VARCHAR(64) NOT NULL DEFAULT '',
+              `tool` VARCHAR(128) NOT NULL,
+              `args_json` TEXT,
+              `result_text` TEXT,
+              `status` VARCHAR(16) NOT NULL,
+              `error_text` TEXT,
+              `duration_ms` INT,
+              `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
+              `run_id` VARCHAR(64) NOT NULL DEFAULT '',
+              `policy_decision` VARCHAR(32) NOT NULL DEFAULT '',
+              `approval_id` VARCHAR(64) NOT NULL DEFAULT '',
+              `sandbox_id` VARCHAR(64) NOT NULL DEFAULT '',
+              `args_digest` CHAR(64) NOT NULL DEFAULT '',
+              `result_digest` CHAR(64) NOT NULL DEFAULT '',
+              `attempt` INT NOT NULL DEFAULT 1,
+              `error_code` VARCHAR(48) NOT NULL DEFAULT '',
+              PRIMARY KEY (`id`),
+              KEY `idx_tcr_thread` (`thread_id`),
+              KEY `idx_tcr_run` (`run_id`, `created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""";
+
     /** MySQL 建表顺序（运行时惰性执行，{@code CREATE TABLE IF NOT EXISTS} 幂等）。 */
     static final List<String> MYSQL_DDLS = List.of(MYSQL_THREAD_INDEX, MYSQL_PLAN_SNAPSHOTS,
             MYSQL_MESSAGE_NODES, MYSQL_TREE_POINTERS, MYSQL_OUTBOX_EVENTS,
-            MYSQL_TASK_IDEMPOTENCY);
+            MYSQL_TASK_IDEMPOTENCY, MYSQL_TOOL_CALL_RECORDS);
 
     /**
      * 声明式迁移（对齐 Python alembic 0011 / 0012）：Java 侧没有 alembic，
@@ -246,6 +285,90 @@ final class CoreStoreDdl {
      * 按序应用并记录到 {@code core_schema_versions}。语句幂等，全新库与
      * 存量库都能安全执行。
      */
+    static final String MYSQL_APPROVAL_REQUESTS = """
+            CREATE TABLE IF NOT EXISTS `approval_requests` (
+              `id` VARCHAR(64) NOT NULL,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
+              `user_id` VARCHAR(64) NOT NULL,
+              `thread_id` VARCHAR(190) NOT NULL,
+              `run_id` VARCHAR(64) NOT NULL,
+              `call_id` VARCHAR(128) NOT NULL,
+              `tool_name` VARCHAR(128) NOT NULL,
+              `args_hash` CHAR(64) NOT NULL,
+              `args_preview` TEXT NULL,
+              `status` VARCHAR(16) NOT NULL,
+              `expires_at` TIMESTAMP(6) NULL,
+              `decided_by` VARCHAR(64) NULL,
+              `decided_at` TIMESTAMP(6) NULL,
+              `created_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+              PRIMARY KEY (`id`),
+              UNIQUE KEY `uk_approval_run_call` (`run_id`, `call_id`),
+              KEY `idx_approval_tenant` (`tenant_id`, `status`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """;
+
+    static final String MYSQL_AUDIT_EVENTS = """
+            CREATE TABLE IF NOT EXISTS `audit_events` (
+              `id` VARCHAR(64) NOT NULL,
+              `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
+              `seq` BIGINT NOT NULL,
+              `actor_user_id` VARCHAR(64) NOT NULL,
+              `action` VARCHAR(64) NOT NULL,
+              `resource_type` VARCHAR(64) NOT NULL,
+              `resource_id` VARCHAR(128) NOT NULL,
+              `payload_json` JSON NOT NULL,
+              `prev_hash` CHAR(64) NOT NULL,
+              `hash` CHAR(64) NOT NULL,
+              `created_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+              PRIMARY KEY (`id`),
+              UNIQUE KEY `uk_audit_tenant_seq` (`tenant_id`, `seq`),
+              KEY `idx_audit_tenant_time` (`tenant_id`, `created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """;
+
+    static final String MYSQL_TENANT_BUDGETS = """
+            CREATE TABLE IF NOT EXISTS `tenant_budgets` (
+              `id` VARCHAR(64) NOT NULL,
+              `tenant_id` VARCHAR(64) NOT NULL,
+              `user_id` VARCHAR(64) NULL,
+              `period` VARCHAR(16) NOT NULL,
+              `limit_micros` BIGINT NOT NULL,
+              `used_micros` BIGINT NOT NULL DEFAULT 0,
+              `reserved_micros` BIGINT NOT NULL DEFAULT 0,
+              `currency` VARCHAR(8) NOT NULL DEFAULT 'USD',
+              `reset_at` TIMESTAMP(6) NOT NULL,
+              `updated_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+              PRIMARY KEY (`id`),
+              KEY `idx_budget_tenant_user` (`tenant_id`, `user_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """;
+
+    static final String MYSQL_BUDGET_RESERVATIONS = """
+            CREATE TABLE IF NOT EXISTS `budget_reservations` (
+              `id` VARCHAR(64) NOT NULL,
+              `budget_id` VARCHAR(64) NOT NULL,
+              `run_id` VARCHAR(64) NOT NULL,
+              `call_id` VARCHAR(128) NOT NULL,
+              `estimated_micros` BIGINT NOT NULL,
+              `actual_micros` BIGINT NULL,
+              `status` VARCHAR(16) NOT NULL,
+              `expires_at` TIMESTAMP(6) NOT NULL,
+              `created_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+              PRIMARY KEY (`id`),
+              KEY `idx_budget_res_exp` (`status`, `expires_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """;
+
+    static final String MYSQL_WORKER_INSTANCES = """
+            CREATE TABLE IF NOT EXISTS `worker_instances` (
+              `instance_id` VARCHAR(96) NOT NULL,
+              `role` VARCHAR(32) NOT NULL,
+              `last_heartbeat_at` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+              `status` VARCHAR(16) NOT NULL DEFAULT 'running',
+              PRIMARY KEY (`instance_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """;
+
     static final List<SchemaMigrations.Migration> MYSQL_MIGRATIONS = List.of(
             new SchemaMigrations.Migration(
                     "0011_drop_cost_usage",
@@ -280,5 +403,57 @@ final class CoreStoreDdl {
             SchemaMigrations.Migration.ofSteps(
                     "0015_run_inputs",
                     "新增 run_inputs（W4：创建 run 的输入快照）",
-                    new SchemaMigrations.SqlStep(MYSQL_RUN_INPUTS)));
+                    new SchemaMigrations.SqlStep(MYSQL_RUN_INPUTS)),
+            SchemaMigrations.Migration.ofSteps(
+                    "0016_governance_tables",
+                    "新增审批/审计/预算/worker 实例表（W7–W13）",
+                    new SchemaMigrations.SqlStep(MYSQL_APPROVAL_REQUESTS),
+                    new SchemaMigrations.SqlStep(MYSQL_AUDIT_EVENTS),
+                    new SchemaMigrations.SqlStep(MYSQL_TENANT_BUDGETS),
+                    new SchemaMigrations.SqlStep(MYSQL_BUDGET_RESERVATIONS),
+                    new SchemaMigrations.SqlStep(MYSQL_WORKER_INSTANCES)),
+            SchemaMigrations.Migration.ofSteps(
+                    "0017_tenant_agent_runs",
+                    "租户列回填与子 Agent run 字段（W7/W10）",
+                    new SchemaMigrations.EnsureColumn("runs", "tenant_id",
+                            "ALTER TABLE `runs` ADD COLUMN `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default'"),
+                    new SchemaMigrations.EnsureColumn("runs", "parent_run_id",
+                            "ALTER TABLE `runs` ADD COLUMN `parent_run_id` CHAR(36) NULL"),
+                    new SchemaMigrations.EnsureColumn("runs", "root_run_id",
+                            "ALTER TABLE `runs` ADD COLUMN `root_run_id` CHAR(36) NULL"),
+                    new SchemaMigrations.EnsureColumn("runs", "agent_id",
+                            "ALTER TABLE `runs` ADD COLUMN `agent_id` VARCHAR(64) NULL"),
+                    new SchemaMigrations.EnsureColumn("thread_index", "tenant_id",
+                            "ALTER TABLE `thread_index` ADD COLUMN `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default'"),
+                    new SchemaMigrations.EnsureColumn("plan_snapshots", "tenant_id",
+                            "ALTER TABLE `plan_snapshots` ADD COLUMN `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default'"),
+                    new SchemaMigrations.EnsureColumn("message_nodes", "tenant_id",
+                            "ALTER TABLE `message_nodes` ADD COLUMN `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default'"),
+                    new SchemaMigrations.EnsureColumn("usage_records", "tenant_id",
+                            "ALTER TABLE `usage_records` ADD COLUMN `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default'"),
+                    new SchemaMigrations.EnsureIndex("runs", "idx_runs_tenant_user",
+                            "ALTER TABLE `runs` ADD KEY `idx_runs_tenant_user` (`tenant_id`, `user_id`, `created_at`)"),
+                    new SchemaMigrations.EnsureIndex("runs", "idx_runs_parent",
+                            "ALTER TABLE `runs` ADD KEY `idx_runs_parent` (`parent_run_id`, `created_at`)")),
+            SchemaMigrations.Migration.ofSteps(
+                    "0018_tool_audit",
+                    "工具调用审计扩展列（W11）",
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "tenant_id",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default'"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "run_id",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `run_id` VARCHAR(64) NOT NULL DEFAULT ''"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "policy_decision",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `policy_decision` VARCHAR(32) NOT NULL DEFAULT ''"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "approval_id",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `approval_id` VARCHAR(64) NOT NULL DEFAULT ''"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "sandbox_id",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `sandbox_id` VARCHAR(64) NOT NULL DEFAULT ''"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "args_digest",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `args_digest` CHAR(64) NOT NULL DEFAULT ''"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "result_digest",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `result_digest` CHAR(64) NOT NULL DEFAULT ''"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "attempt",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `attempt` INT NOT NULL DEFAULT 1"),
+                    new SchemaMigrations.EnsureColumn("tool_call_records", "error_code",
+                            "ALTER TABLE `tool_call_records` ADD COLUMN `error_code` VARCHAR(48) NOT NULL DEFAULT ''")));
 }

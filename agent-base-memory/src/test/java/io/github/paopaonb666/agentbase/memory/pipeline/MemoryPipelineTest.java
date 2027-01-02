@@ -699,7 +699,8 @@ class MemoryPipelineTest {
     @Test
     void captureTurnExtractFailureDoesNotBlockSummary() {
         ScriptedFast fast = new ScriptedFast();
-        fast.responses.add("不是 JSON");          // 抽取失败
+        fast.responses.add("不是 JSON");          // 抽取失败（第 1 次）
+        fast.responses.add("仍不是 JSON");        // 抽取失败（重试）
         fast.responses.add("摘要内容");          // 摘要仍执行
         RecordingOps ops = new RecordingOps();
         MemoryPipeline pipeline = pipelineWith(new ScriptedMain(), fast, ops);

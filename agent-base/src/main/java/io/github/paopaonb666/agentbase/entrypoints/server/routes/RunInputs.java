@@ -85,7 +85,9 @@ public final class RunInputs {
     public static GraphState build(AgentRuntime runtime, RunRecord run, RunInput input) {
         Settings settings = runtime.settings();
         int recursionLimit = settings == null ? 32 : settings.agentRecursionLimit;
-        RunConfig config = new RunConfig(run.threadId(), run.userId(), recursionLimit);
+        RunConfig config = new RunConfig(run.threadId(), run.userId(), recursionLimit, null,
+                run.tenantId(), run.parentRunId(), run.rootRunId(), run.agentId(),
+                java.util.Set.of(), 0L);
         CompiledGraph graph = runtime.graph(run.graphModule());
         if (graph == null) {
             graph = runtime.graph(run.module());

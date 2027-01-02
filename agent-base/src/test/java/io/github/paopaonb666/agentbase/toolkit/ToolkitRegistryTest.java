@@ -51,14 +51,18 @@ class ToolkitRegistryTest {
     }
 
     @Test
-    void pythonReplIsContractError() {
-        // 第一期契约：python_repl 未迁移，启用即在装配时报 ToolkitError——
-        // "启用即承诺"不允许静默缺席。
+    void pythonReplRequiresNonNoopSandbox() {
+        // W8：python_repl 仅经沙箱执行；默认 noop 下启用即快速失败，
+        // 显式配置 process 后才装配，绝无宿主直接执行路径。
         Settings s = settingsWith(List.of("current_time", "python_repl"));
         ToolkitException e = assertThrows(ToolkitException.class,
                 () -> Toolkits.buildToolkitTools(s));
-        assertTrue(e.getMessage().contains("python_repl 第一期未迁移"), "实际：" + e.getMessage());
-        assertTrue(e.getMessage().contains("启用即承诺"));
+        assertTrue(e.getMessage().contains("SANDBOX_PROVIDER=process|docker"),
+                "实际：" + e.getMessage());
+        Settings process = settingsWith(List.of("current_time", "python_repl"));
+        process.governance.sandboxProvider = "process";
+        List<AgentTool> tools = Toolkits.buildToolkitTools(process);
+        assertTrue(tools.stream().anyMatch(t -> t.name().equals("python_repl")));
     }
 
     @Test

@@ -18,7 +18,8 @@ public final class RunMaintenance {
     private static final Logger LOG = LoggerFactory.getLogger(RunMaintenance.class);
 
     public record Result(int expiredLeases, int staleQueuedRequeued, int interruptedExpired,
-                         int purgedRuns, int purgedEvents, int purgedSteers, int finalized) {
+                         int purgedRuns, int purgedEvents, int purgedSteers, int finalized,
+                         int staleWorkersStopped) {
     }
 
     private final RunStore store;
@@ -102,9 +103,16 @@ public final class RunMaintenance {
                 }
             }
         }
+        int staleWorkersStopped = 0;
+        try {
+            staleWorkersStopped = store.markStaleWorkersStopped(
+                    Math.max(1, run.heartbeatSeconds) * 3);
+        } catch (RuntimeException e) {
+            LOG.warn("run-maintenance: 陈旧 worker 清理失败：{}", e.toString());
+        }
         RunHealth.recordMaintenance(expired);
         return new Result(expired, requeued, interruptedExpired,
-                purgedRuns, purgedEvents, purgedSteers, finalized);
+                purgedRuns, purgedEvents, purgedSteers, finalized, staleWorkersStopped);
     }
 
     private static List<String> safe(List<String> ids) {
