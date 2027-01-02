@@ -34,7 +34,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 /**
  * P0-4 SearXNG 真实联调：需要本地 SearXNG 实例（{@code SEARXNG_BASE_URL}，
  * 由 {@code scripts/drills/searxng_live.py} 启动容器后注入）；未设置时按假设
- * 跳过，{@code REQUIRE_SEARXNG_IT=true} 或 CI 下失败。
+ * 跳过，{@code REQUIRE_SEARXNG_IT=true} 时失败（普通 CI 无 SearXNG 服务）。
  *
  * <p>覆盖：真实实例 JSON 搜索（解析/结果数量/WebSearchTool 路径）、
  * 本地 HTTP stub 上的 500 错误映射、请求超时、坏 JSON、以及主引擎失败后
@@ -67,8 +67,7 @@ class SearxngLiveIntegrationTest {
         String baseUrl = System.getenv("SEARXNG_BASE_URL");
         if (baseUrl == null || baseUrl.isBlank()) {
             String message = "SEARXNG_BASE_URL 未设置；需要本地 SearXNG 实例（scripts/drills/searxng_live.py）";
-            if ("true".equalsIgnoreCase(System.getenv("REQUIRE_SEARXNG_IT"))
-                    || "true".equalsIgnoreCase(System.getenv("CI"))) {
+            if ("true".equalsIgnoreCase(System.getenv("REQUIRE_SEARXNG_IT"))) {
                 fail(message);
             }
             Assumptions.assumeTrue(false, message);

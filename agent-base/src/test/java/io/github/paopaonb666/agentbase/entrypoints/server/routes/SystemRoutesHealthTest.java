@@ -3,8 +3,11 @@ package io.github.paopaonb666.agentbase.entrypoints.server.routes;
 import io.github.paopaonb666.agentbase.core.AgentModule;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.config.Settings;
+import io.github.paopaonb666.agentbase.core.run.RunHealth;
 import io.github.paopaonb666.agentbase.core.tools.AgentTool;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -24,6 +27,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * TTL 缓存——health() 命中缓存后不打真实网络。
  */
 class SystemRoutesHealthTest {
+
+    @BeforeEach
+    void resetRunHealthBefore() {
+        RunHealth.reset();
+    }
+
+    @AfterEach
+    void resetRunHealthAfter() {
+        RunHealth.reset();
+    }
 
     // ── 桩基建 ────────────────────────────────────────────────────────────
 

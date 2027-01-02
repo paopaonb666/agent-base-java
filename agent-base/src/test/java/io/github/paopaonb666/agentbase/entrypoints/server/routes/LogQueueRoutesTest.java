@@ -3,9 +3,12 @@ package io.github.paopaonb666.agentbase.entrypoints.server.routes;
 import io.github.paopaonb666.agentbase.core.AgentModule;
 import io.github.paopaonb666.agentbase.core.AgentRuntime;
 import io.github.paopaonb666.agentbase.core.config.Settings;
+import io.github.paopaonb666.agentbase.core.run.RunHealth;
 import io.github.paopaonb666.agentbase.entrypoints.server.AuthBackends;
 import io.github.paopaonb666.agentbase.extensions.logqueue.LogQueueForwarder;
 import io.github.paopaonb666.agentbase.extensions.logqueue.LogQueuePublisher;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.http.ResponseEntity;
@@ -19,6 +22,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** /health log_queue 组件与 /metrics log_queue_* 指标接入。 */
 class LogQueueRoutesTest {
+
+    @BeforeEach
+    void resetRunHealthBefore() {
+        RunHealth.reset();
+    }
+
+    @AfterEach
+    void resetRunHealthAfter() {
+        RunHealth.reset();
+    }
 
     private static final class FakePublisher implements LogQueuePublisher {
         int connectFailures;

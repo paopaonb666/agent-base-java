@@ -149,6 +149,7 @@ public final class RunWorkerRuntime implements AutoCloseable {
         joinQuietly(m);
         joinQuietly(heartbeatThread);
         COORDINATOR.release("maintenance", worker.ownerId());
+        RunHealth.reset();
         if (runtime.runStore() != null) {
             try {
                 runtime.runStore().markWorkerStopped(worker.ownerId());
