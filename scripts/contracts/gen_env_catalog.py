@@ -85,6 +85,10 @@ SAMPLE_OVERRIDES = {
     "USAGE_BATCH_SIZE": "77",
     "USAGE_QUEUE_CAPACITY": "77",
     "USAGE_WINDOW_SECONDS": "7",
+    "AUTH_API_KEYS": '{"probe":{"tenant_id":"t","user_id":"u","roles":["user"]}}',
+    "AUTH_ROLE_PERMISSIONS_JSON": '{"reader":["RUN_READ"]}',
+    "TOOL_POLICY_RULES_JSON": '[{"id":"probe","tool":"*","action":"ALLOW"}]',
+    "LLM_PRICING_JSON": '{"*":{"input":1,"output":2}}',
 }
 
 # 已知仅 Python 侧消费/Java 侧显式忽略的键（不参与 Settings 快照变化断言）。

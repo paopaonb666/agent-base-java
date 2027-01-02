@@ -57,8 +57,45 @@ public final class Engines {
                                                   double timeoutSeconds) {
         List<SearchEngine> engines = new ArrayList<>();
         for (String name : usableEngines(priority, tavilyApiKey)) {
-            // usableEngines 只返回有实例实现的引擎名。
             engines.add(new TavilyHttpClient(tavilyApiKey, timeoutSeconds));
+        }
+        return engines;
+    }
+
+    /** 新版引擎装配：支持 tavily / searxng / duckduckgo 优先级降级。 */
+    public static List<String> usableEngines(List<String> priority, String tavilyApiKey,
+                                             String searxngBaseUrl) {
+        boolean hasTavily = tavilyApiKey != null && !tavilyApiKey.isEmpty();
+        boolean hasSearxng = searxngBaseUrl != null && !searxngBaseUrl.isBlank();
+        List<String> out = new ArrayList<>();
+        for (String name : priority) {
+            switch (name) {
+                case "tavily" -> {
+                    if (hasTavily) out.add(name);
+                    else LOG.warn("TAVILY_API_KEY is empty; tavily engine skipped");
+                }
+                case "searxng" -> {
+                    if (hasSearxng) out.add(name);
+                    else LOG.warn("SEARXNG_BASE_URL is empty; searxng engine skipped");
+                }
+                case "duckduckgo" -> out.add(name);
+                default -> LOG.warn("unknown search engine '{}' skipped", name);
+            }
+        }
+        return out;
+    }
+
+    public static List<SearchEngine> buildEngines(List<String> priority, String tavilyApiKey,
+                                                  String searxngBaseUrl, String searxngApiKey,
+                                                  double timeoutSeconds) {
+        List<SearchEngine> engines = new ArrayList<>();
+        for (String name : usableEngines(priority, tavilyApiKey, searxngBaseUrl)) {
+            switch (name) {
+                case "tavily" -> engines.add(new TavilyHttpClient(tavilyApiKey, timeoutSeconds));
+                case "searxng" -> engines.add(new SearxngEngine(searxngBaseUrl, searxngApiKey, timeoutSeconds));
+                case "duckduckgo" -> engines.add(new DuckDuckGoHtmlEngine(timeoutSeconds));
+                default -> { }
+            }
         }
         return engines;
     }

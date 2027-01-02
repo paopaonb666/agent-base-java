@@ -1,0 +1,85 @@
+# 监控栈：Prometheus + Alertmanager + webhook receiver。
+# 先启动 HA 栈（docker-compose.ha.yml，网络 agent-base-ha_default），再启动：
+#   docker compose -f monitoring/docker-compose.monitoring.yml up -d
+# 如要转发到真实 IM/Webhook：
+#   ALERT_FORWARD_WEBHOOK_URL=https://... ALERT_FORWARD_FORMAT=slack \
+#     docker compose -f monitoring/docker-compose.monitoring.yml up -d
+name: agent-base-monitoring
+
+services:
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.external-url=http://localhost:${ALERTMANAGER_PORT:-19093}
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "${ALERTMANAGER_PORT:-19093}:9093"
+    healthcheck:
+      test: ["CMD", "/bin/amtool", "--alertmanager.url=http://127.0.0.1:9093", "alert", "query"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  webhook-receiver:
+    image: python:3.12-alpine
+    command: ["python", "/app/webhook_receiver.py", "--port", "9095", "--out", "/data/alerts.jsonl"]
+    environment:
+      ALERT_FORWARD_WEBHOOK_URL: ${ALERT_FORWARD_WEBHOOK_URL:-}
+      ALERT_FORWARD_FORMAT: ${ALERT_FORWARD_FORMAT:-raw}
+    volumes:
+      - ./webhook_receiver.py:/app/webhook_receiver.py:ro
+      - alert_data:/data
+    ports:
+      - "${ALERT_WEBHOOK_PORT:-19095}:9095"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9095/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-19090}:9090"
+    depends_on:
+      alertmanager:
+        condition: service_healthy
+      webhook-receiver:
+        condition: service_healthy
+    networks:
+      - default
+      - ha
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy | grep -q Prometheus"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+networks:
+  ha:
+    external: true
+    name: agent-base-ha_default
+
+volumes:
+  prometheus_data:
+  alertmanager_data:
+  alert_data:

@@ -2,7 +2,7 @@ package io.github.paopaonb666.agentbase.core.run;
 
 /**
  * 创建 run 的请求（W1；W4 {@code POST /v1/runs} 映射到本记录）。
- * {@code runId} 为空时生成 UUIDv7；{@code kind/mode/profile} 为空时取默认值。
+ * W7/W10 扩展 tenantId/parentRunId/rootRunId/agentId。
  */
 public record NewRunRequest(
         String runId,
@@ -13,7 +13,18 @@ public record NewRunRequest(
         RunKind kind,
         String mode,
         String profile,
-        String turnNodeId) {
+        String turnNodeId,
+        String tenantId,
+        String parentRunId,
+        String rootRunId,
+        String agentId) {
+
+    public NewRunRequest(String runId, String userId, String module, String graphModule,
+                         String threadId, RunKind kind, String mode, String profile,
+                         String turnNodeId) {
+        this(runId, userId, module, graphModule, threadId, kind, mode, profile, turnNodeId,
+                "default", "", "", "");
+    }
 
     public NewRunRequest {
         if (runId == null || runId.isEmpty()) {
@@ -43,9 +54,14 @@ public record NewRunRequest(
         if (profile == null || profile.isEmpty()) {
             profile = "main";
         }
+        if (tenantId == null || tenantId.isBlank()) {
+            tenantId = "default";
+        }
+        if (parentRunId == null) parentRunId = "";
+        if (rootRunId == null) rootRunId = "";
+        if (agentId == null) agentId = "";
     }
 
-    /** 常用构造：自动生成 runId、kind=INVOKE、mode=chat、profile=main。 */
     public static NewRunRequest of(String userId, String module, String graphModule,
                                    String threadId) {
         return new NewRunRequest(null, userId, module, graphModule, threadId,

@@ -54,6 +54,9 @@ public final class LogQueueForwarder implements AutoCloseable {
     private final AtomicLong published = new AtomicLong();
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicLong failures = new AtomicLong();
+    private final AtomicLong returned = new AtomicLong();
+    private final AtomicLong deadLettered = new AtomicLong();
+    private int publishAttempts = 0;
     private final Object warnLock = new Object();
     private long lastWarnNanos = Long.MIN_VALUE;
     private final Object stopLock = new Object();
@@ -110,7 +113,7 @@ public final class LogQueueForwarder implements AutoCloseable {
 
     public LogQueueStats stats() {
         return new LogQueueStats(published.get(), dropped.get(), failures.get(),
-                queue.size() + retry.size());
+                queue.size() + retry.size(), returned.get(), deadLettered.get());
     }
 
     /** {@code ok} / {@code error}：最近一次连接或发布是否成功。 */
@@ -154,6 +157,12 @@ public final class LogQueueForwarder implements AutoCloseable {
         body.append("log_queue_dropped_total ").append(stats.dropped()).append('\n');
         body.append("log_queue_publish_failures_total ").append(stats.failures()).append('\n');
         body.append("log_queue_pending ").append(stats.pending()).append('\n');
+        if (stats.returned() > 0) {
+            body.append("log_queue_returned_total ").append(stats.returned()).append('\n');
+        }
+        if (stats.deadLettered() > 0) {
+            body.append("log_queue_dead_lettered_total ").append(stats.deadLettered()).append('\n');
+        }
         if (includeDepth) {
             if (publisher != null && "ok".equals(health())) {
                 try {
@@ -280,10 +289,30 @@ public final class LogQueueForwarder implements AutoCloseable {
         List<String> batch = retry;
         try {
             publisher.publish(batch);
+            publishAttempts = 0;
         } catch (Exception e) {
             failures.incrementAndGet();
             healthy = false;
             connected = false;
+            String reason = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
+            if (reason.toLowerCase(java.util.Locale.ROOT).contains("returned")) {
+                returned.addAndGet(batch.size());
+            }
+            publishAttempts++;
+            if (publishAttempts >= 5) {
+                try {
+                    publisher.deadLetter(batch, reason);
+                    deadLettered.addAndGet(batch.size());
+                    retry = List.of();
+                    publishAttempts = 0;
+                    warn("log-queue: publish failed {} times; moved {} message(s) to DLQ",
+                            5, batch.size());
+                    return true;
+                } catch (Exception deadError) {
+                    warn("log-queue: dead-letter publish failed ({}); keeping {} message(s) for retry",
+                            deadError.getClass().getSimpleName(), batch.size());
+                }
+            }
             warn("log-queue: publish failed ({}); keeping {} message(s) for retry",
                     e.getClass().getSimpleName(), batch.size());
             sleepBackoff(deadlineNanos == Long.MAX_VALUE ? null : deadlineNanos);

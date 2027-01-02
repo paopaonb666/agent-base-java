@@ -55,19 +55,84 @@ public final class CircuitBreakedModelRuntime implements ModelRuntime {
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
     private final AtomicLong openedAt = new AtomicLong();
     private final AtomicLong openCount = new AtomicLong();
+    private final io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis;
+    private final String sharedKey;
+    private static final java.util.List<CircuitBreakedModelRuntime> INSTANCES =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
 
     public CircuitBreakedModelRuntime(ModelRuntime delegate, int failureThreshold,
                                       long cooldownSeconds) {
-        this(delegate, failureThreshold, cooldownSeconds, System::nanoTime);
+        this(delegate, failureThreshold, cooldownSeconds, System::nanoTime, null, null);
     }
 
     /** 全参构造（测试注入时钟用）。threshold < 1 = 禁用（直通）。 */
     public CircuitBreakedModelRuntime(ModelRuntime delegate, int failureThreshold,
                                       long cooldownSeconds, LongSupplier nanoClock) {
+        this(delegate, failureThreshold, cooldownSeconds, nanoClock, null, null);
+    }
+
+    /** 带 Redis 共享状态构造（llmCircuitStateStore=redis）：多 worker 共享熔断状态。 */
+    public CircuitBreakedModelRuntime(ModelRuntime delegate, int failureThreshold,
+                                      long cooldownSeconds, LongSupplier nanoClock,
+                                      io.github.paopaonb666.agentbase.extensions.redissvc.RedisService redis,
+                                      String sharedKey) {
         this.delegate = delegate;
         this.failureThreshold = failureThreshold;
         this.cooldownNanos = cooldownSeconds * 1_000_000_000L;
         this.nanoClock = nanoClock;
+        this.redis = redis;
+        this.sharedKey = sharedKey;
+        INSTANCES.add(this);
+    }
+
+    private long nowNanos() {
+        return redis != null ? System.currentTimeMillis() * 1_000_000L : nanoClock.getAsLong();
+    }
+
+    private void syncFromRedis() {
+        if (redis == null || sharedKey == null) {
+            return;
+        }
+        try {
+            String raw = redis.get(sharedKey);
+            if (raw == null || raw.isBlank()) {
+                return;
+            }
+            String[] parts = raw.split(",");
+            if (parts.length >= 3) {
+                state.set(Integer.parseInt(parts[0]));
+                consecutiveFailures.set(Integer.parseInt(parts[1]));
+                openedAt.set(Long.parseLong(parts[2]) * 1_000_000L);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveShared() {
+        if (redis == null || sharedKey == null) {
+            return;
+        }
+        try {
+            long ttl = Math.max(60L, cooldownNanos / 1_000_000_000L * 2 + 60);
+            redis.setEx(sharedKey, state.get() + "," + consecutiveFailures.get() + ","
+                    + (openedAt.get() / 1_000_000L), ttl);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 熔断指标（/metrics 渲染）：实例聚合。 */
+    public static String renderMetrics() {
+        long opens = 0;
+        int openNow = 0;
+        int halfOpen = 0;
+        for (CircuitBreakedModelRuntime r : INSTANCES) {
+            opens += r.openCount.get();
+            if (r.state.get() == OPEN) openNow++;
+            if (r.state.get() == HALF_OPEN) halfOpen++;
+        }
+        return "llm_circuit_open_total " + opens + "\n"
+                + "llm_circuit_open_current " + openNow + "\n"
+                + "llm_circuit_half_open_current " + halfOpen + "\n";
     }
 
     /** 熔断器开启累计次数（可观测面）。 */
@@ -77,9 +142,10 @@ public final class CircuitBreakedModelRuntime implements ModelRuntime {
 
     /** 当前状态描述（closed/open/half-open，/health 素材）。 */
     public String stateDescription() {
+        syncFromRedis();
         int s = state.get();
         if (s == OPEN) {
-            long remaining = cooldownRemainingNanos(nanoClock.getAsLong()) / 1_000_000_000L;
+            long remaining = cooldownRemainingNanos(nowNanos()) / 1_000_000_000L;
             return "open(" + Math.max(0, remaining) + "s)";
         }
         return s == HALF_OPEN ? "half-open" : "closed";
@@ -149,7 +215,8 @@ public final class CircuitBreakedModelRuntime implements ModelRuntime {
         if (failureThreshold < 1) {
             return; // 禁用
         }
-        long now = nanoClock.getAsLong();
+        syncFromRedis();
+        long now = nowNanos();
         for (;;) {
             int s = state.get();
             if (s == CLOSED) {
@@ -182,6 +249,7 @@ public final class CircuitBreakedModelRuntime implements ModelRuntime {
         if (state.get() != CLOSED && state.compareAndSet(HALF_OPEN, CLOSED)) {
             LOG.info("llm: 熔断探测成功，恢复 closed");
         }
+        saveShared();
     }
 
     private void onFailure() {
@@ -202,11 +270,13 @@ public final class CircuitBreakedModelRuntime implements ModelRuntime {
         if (failures >= failureThreshold && state.compareAndSet(CLOSED, OPEN)) {
             openCircuit(false);
         }
+        saveShared();
     }
 
     private void openCircuit(boolean probeFailureReopen) {
-        openedAt.set(nanoClock.getAsLong());
+        openedAt.set(nowNanos());
         openCount.incrementAndGet();
+        saveShared();
         if (probeFailureReopen) {
             LOG.warn("llm: 熔断探测失败重开，{}s 后再次半开探测", cooldownNanos / 1_000_000_000L);
         } else {

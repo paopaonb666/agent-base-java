@@ -1,0 +1,24 @@
+use_default_settings: true
+
+general:
+  instance_name: "agent-base-drill"
+  contact_url: "https://agent-base.invalid/contact"
+
+server:
+  # 演练专用占位密钥（不是生产凭据；SearXNG 仅要求非空字符串）
+  secret_key: "agent-base-drill-only-not-a-production-secret"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+
+engines:
+  - name: bing
+    disabled: false
+  - name: wikipedia
+    disabled: false

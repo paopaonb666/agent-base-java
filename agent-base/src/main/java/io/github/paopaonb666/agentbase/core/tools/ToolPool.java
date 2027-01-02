@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import io.github.paopaonb666.agentbase.core.ThreadId;
+import io.github.paopaonb666.agentbase.core.config.Settings;
 import io.github.paopaonb666.agentbase.core.graph.NodeContext;
 import io.github.paopaonb666.agentbase.core.graph.RunConfig;
 import io.github.paopaonb666.agentbase.extensions.Metrics;
@@ -112,6 +113,7 @@ public final class ToolPool {
 
     private final Map<String, Entry> tools;
     private final ToolCallRecorder recorder;
+    private final ToolResilience resilience;
     // 条目 6 / 汇总 5 顺修：MCP 工具名的装配期名单——MCP 工具实际命名是
     // "{server}_{tool}"（非 mcp_ 前缀），不可信标记/外置判据需要显式归属
     // 而非前缀猜测。判据消费在 ContextEngine.isExternalDataTool(name, isMcpTool)。
@@ -120,10 +122,11 @@ public final class ToolPool {
     private record Entry(AgentTool inner, ToolSpecification spec, double timeout) {}
 
     private ToolPool(Map<String, Entry> tools, ToolCallRecorder recorder,
-                     java.util.Set<String> mcpToolNames) {
+                     java.util.Set<String> mcpToolNames, ToolResilience resilience) {
         this.tools = tools;
         this.recorder = recorder;
         this.mcpToolNames = mcpToolNames;
+        this.resilience = resilience;
     }
 
     /**
@@ -134,6 +137,19 @@ public final class ToolPool {
     public static ToolPool build(List<AgentTool> moduleTools, List<AgentTool> extraTools,
                                  double defaultTimeout, Map<String, Double> timeouts,
                                  ToolCallRecorder recorder) {
+        return build(moduleTools, extraTools, defaultTimeout, timeouts, recorder, null);
+    }
+
+    /** 带工具韧性配置（重试/黑名单/全局失败预算）的生产装配入口。 */
+    public static ToolPool build(List<AgentTool> moduleTools, List<AgentTool> extraTools,
+                                 double defaultTimeout, Map<String, Double> timeouts,
+                                 ToolCallRecorder recorder, Settings.ToolkitSettings toolkit) {
+        ToolResilience resilience = toolkit == null ? null : new ToolResilience(
+                toolkit.retryEnabled, toolkit.retryMaxAttempts,
+                toolkit.retryBackoffBaseSeconds, toolkit.retryBackoffCapSeconds,
+                toolkit.retryOnTimeout, toolkit.blacklistThreshold,
+                toolkit.blacklistCooldownSeconds, toolkit.blacklistMaxCooldownSeconds,
+                toolkit.globalFailureBudget, toolkit.globalFailureWindowSeconds);
         Map<String, Entry> pool = new LinkedHashMap<>();
         java.util.Set<String> mcpNames = new java.util.LinkedHashSet<>();
         for (AgentTool tool : moduleTools) {
@@ -152,7 +168,7 @@ public final class ToolPool {
         }
         // #33：装配期把工具名闭集显式交给指标层（基数防漂移；未注册名照常计数并 WARN 一次）。
         Metrics.tool().registerNames(pool.keySet());
-        return new ToolPool(Map.copyOf(pool), recorder, java.util.Set.copyOf(mcpNames));
+        return new ToolPool(Map.copyOf(pool), recorder, java.util.Set.copyOf(mcpNames), resilience);
     }
 
     private static void put(Map<String, Entry> pool, AgentTool tool, String sourceKind,
@@ -223,16 +239,78 @@ public final class ToolPool {
         String resultText = "";
         String errorText = "";
         Future<String> future = null;
+        io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime gov =
+                io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current();
+        io.github.paopaonb666.agentbase.core.security.Identity identity =
+                io.github.paopaonb666.agentbase.core.security.TenantContext.current();
+        if (config != null && config.userId() != null && !config.userId().isBlank()
+                && "default".equals(identity.userId())) {
+            identity = new io.github.paopaonb666.agentbase.core.security.Identity(
+                    identity.tenantId(), config.userId(), identity.roles(), identity.scopes(), identity.authMode());
+        }
+        String runId = ctx != null && ctx.runContext() != null ? ctx.runContext().runId()
+                        : (io.github.paopaonb666.agentbase.core.llm.UsageContext.current() == null ? ""
+                        : io.github.paopaonb666.agentbase.core.llm.UsageContext.current().runId());
         try {
+            if (!io.github.paopaonb666.agentbase.core.collab.SubAgentContext.toolAllowed(name)) {
+                outcome = "subagent_denied";
+                errorText = "tool '" + name + "' not allowed in sub-agent scope";
+                return errorText;
+            }
+            io.github.paopaonb666.agentbase.core.policy.PolicyDecision policyDecision =
+                    gov.policy().evaluate(identity, name, argsJson, entry.inner().risk());
+            if (policyDecision.action() == io.github.paopaonb666.agentbase.core.policy.PolicyDecision.Action.DENY) {
+                outcome = "policy_denied";
+                errorText = "tool '" + name + "' denied by policy: " + policyDecision.reason();
+                return errorText;
+            }
+            if (policyDecision.action() == io.github.paopaonb666.agentbase.core.policy.PolicyDecision.Action.REQUIRE_APPROVAL
+                    && gov.approvals().findApprovedByTool(runId, name).isEmpty()) {
+                outcome = "approval_required";
+                errorText = "tool '" + name + "' requires approval: " + policyDecision.reason();
+                return errorText;
+            }
+            if (entry.inner().requiresSandbox() && !gov.sandbox().isolating()) {
+                outcome = "sandbox_unavailable";
+                errorText = "sandbox unavailable: tool '" + name
+                        + "' 需要 SANDBOX_PROVIDER=process|docker";
+                return errorText;
+            }
+            if (!gov.abuseGuard().allow(runId, name)) {
+                outcome = "abuse_blocked";
+                errorText = "tool '" + name + "' blocked: 调用次数超过 TOOL_MAX_CALLS_* 限制";
+                return errorText;
+            }
             // #334/#335：执行前对声明的参数面做轻校验，失败短路（不进工具
             // 线程），回喂结构化错误让模型一轮自愈。契约见
             // ToolArgsValidator.contractText，由 ToolPoolValidationTest 锁定。
-            java.util.List<String> validationErrors = validateArgs(entry.spec(), argsJson);
+            String effectiveArgs = argsJson;
+            java.util.List<String> validationErrors = validateArgs(entry.spec(), effectiveArgs);
+            if (!validationErrors.isEmpty()) {
+                java.util.Optional<String> repaired = ArgRepairer.repair(effectiveArgs);
+                if (repaired.isPresent() && validateArgs(entry.spec(), repaired.get()).isEmpty()) {
+                    effectiveArgs = repaired.get();
+                    validationErrors = java.util.List.of();
+                }
+            }
             if (!validationErrors.isEmpty()) {
                 outcome = "invalid";
                 errorText = io.github.paopaonb666.agentbase.toolkit.ToolArgsValidator
                         .contractText(validationErrors);
                 return errorText;
+            }
+            final String callArgs = effectiveArgs;
+            if (resilience != null) {
+                if (resilience.blacklisted(name)) {
+                    outcome = "blacklisted";
+                    errorText = "tool '" + name + "' temporarily blacklisted after repeated failures";
+                    return errorText;
+                }
+                if (resilience.globalBudgetExceeded()) {
+                    outcome = "global_failure_budget";
+                    errorText = "tool '" + name + "' blocked: global failure budget exhausted";
+                    return errorText;
+                }
             }
             // #162：MDC（request id + MemoryScope 的 user/thread）随任务
             // 进工具线程——工具体内的日志与作用域读取和调用方一致（此前
@@ -252,7 +330,7 @@ public final class ToolPool {
                         if (guard != null) {
                             guard.assertHeld();
                         }
-                        return entry.inner().call(argsJson, new AgentTool.ToolContext(config, ctx));
+                        return invokeWithResilience(entry, callArgs, new AgentTool.ToolContext(config, ctx));
                     } finally {
                         io.github.paopaonb666.agentbase.core.llm.UsageContext.restore(prevUsage);
                         if (cancelledByTimeout.get()) {
@@ -294,6 +372,7 @@ public final class ToolPool {
                 errorText = handleToolError(asException(cause));
                 return errorText; // 归一文本直接作为工具结果反馈给模型
             }
+            resultText = gov.abuseGuard().capResult(resultText);
             return resultText;
         } catch (ToolTimeoutError e) {
             return handleToolError(e); // 超时异常同样经 ToolNode 归一语义反馈给模型
@@ -310,6 +389,36 @@ public final class ToolPool {
         } finally {
             long durationMs = (System.nanoTime() - started) / 1_000_000;
             track(ctx, callId, name, safeArgs, started, outcome, resultText, errorText, durationMs);
+        }
+    }
+
+    /** 经工具韧性层执行（null = 直通，保留测试/兜底池的旧行为）。 */
+    private String invokeWithResilience(Entry entry, String callArgs, AgentTool.ToolContext toolCtx)
+            throws Exception {
+        if (resilience == null) {
+            return entry.inner().call(callArgs, toolCtx);
+        }
+        try {
+            return resilience.execute(entry.inner().name(), entry.inner().idempotent(), () -> {
+                try {
+                    return entry.inner().call(callArgs, toolCtx);
+                } catch (RuntimeException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new ToolCallFailure(e);
+                }
+            });
+        } catch (ToolCallFailure e) {
+            if (e.getCause() instanceof Exception cause) {
+                throw cause;
+            }
+            throw e;
+        }
+    }
+
+    private static final class ToolCallFailure extends RuntimeException {
+        ToolCallFailure(Throwable cause) {
+            super(cause);
         }
     }
 
@@ -449,22 +558,51 @@ public final class ToolPool {
         if (recorder != null) {
             try {
                 ThreadId parsed = ThreadId.tryParse(ctx != null ? ctx.config().threadId() : "");
+                var gov = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current();
+                var identity = io.github.paopaonb666.agentbase.core.security.TenantContext.current();
+                String runId = ctx != null && ctx.runContext() != null ? ctx.runContext().runId()
+                        : (io.github.paopaonb666.agentbase.core.llm.UsageContext.current() == null ? ""
+                        : io.github.paopaonb666.agentbase.core.llm.UsageContext.current().runId());
+                String policyDecision = "policy_denied".equals(outcome) ? "DENY"
+                        : "approval_required".equals(outcome) ? "REQUIRE_APPROVAL" : "ALLOW";
+                String approvalId = "approval_required".equals(outcome) ? ""
+                        : gov.approvals().findApprovedByTool(runId, name).map(r -> r.id()).orElse("");
+                String sandboxId = "sandbox_unavailable".equals(outcome) ? "" : gov.sandbox().id();
+                String argsDump = gov.pii().redactJson(jsonDump(safeArgs));
+                String redactedResult = gov.pii().redact(resultText);
+                String redactedError = gov.pii().redact(errorText);
                 recorder.record(new ToolCallRecord(
                         callId,
                         name,
                         outcome,
-                        trunc(jsonDump(safeArgs), ToolCallRecord.ARGS_MAX_CHARS),
-                        trunc(resultText, ToolCallRecord.RESULT_MAX_CHARS),
-                        trunc(errorText, ToolCallRecord.ERROR_MAX_CHARS),
+                        trunc(argsDump, ToolCallRecord.ARGS_MAX_CHARS),
+                        trunc(redactedResult, ToolCallRecord.RESULT_MAX_CHARS),
+                        trunc(redactedError, ToolCallRecord.ERROR_MAX_CHARS),
                         durationMs,
                         parsed == null ? "" : ctx.config().threadId(),
                         parsed == null ? "" : parsed.module(),
-                        Observability.requestId()));
+                        Observability.requestId(),
+                        System.currentTimeMillis(),
+                        identity.tenantId(), runId, policyDecision, approvalId, sandboxId,
+                        sha256Hex(argsDump), sha256Hex(redactedResult),
+                        resilience == null ? 1 : resilience.lastAttempts(), outcome));
             } catch (Exception e) {
                 LOG.error("tool {}: recorder.record failed", name, e);
             }
         }
         Metrics.tool().observeTool(name, outcome, durationMs / 1000.0);
+        try {
+            var gov = io.github.paopaonb666.agentbase.core.governance.GovernanceRuntime.current();
+            var identity = io.github.paopaonb666.agentbase.core.security.TenantContext.current();
+            String runId = ctx != null && ctx.runContext() != null ? ctx.runContext().runId()
+                        : (io.github.paopaonb666.agentbase.core.llm.UsageContext.current() == null ? ""
+                        : io.github.paopaonb666.agentbase.core.llm.UsageContext.current().runId());
+            String payload = "{\"run_id\":\"" + runId + "\",\"tool\":\"" + name
+                    + "\",\"outcome\":\"" + outcome + "\",\"duration_ms\":" + durationMs + "}";
+            gov.audit().record(identity.tenantId(), identity.userId(), "tool.call",
+                    "tool", name, payload);
+        } catch (Exception ignored) {
+        }
     }
 
     private static void emitToolCall(NodeContext ctx, String callId, String name, String phase,
@@ -506,6 +644,16 @@ public final class ToolPool {
             return MAPPER.writeValueAsString(value);
         } catch (JsonProcessingException e) {
             return "{\"_raw\": \"unserializable\"}";
+        }
+    }
+
+    private static String sha256Hex(String text) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            return java.util.HexFormat.of().formatHex(
+                    md.digest((text == null ? "" : text).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return "";
         }
     }
 

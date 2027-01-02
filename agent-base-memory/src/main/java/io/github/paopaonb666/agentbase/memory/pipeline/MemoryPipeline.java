@@ -400,6 +400,13 @@ public final class MemoryPipeline {
 
     // ── 抽取 ─────────────────────────────────────────────────────────────
 
+    /** W12：capture 管线走结构化抽取（校验/重试/降级），不改变 extractCandidates 既有异常契约。 */
+    public List<Candidate> extractCandidatesStructured(String transcript) {
+        return StructuredExtractor.extract(transcript,
+                () -> complete(EXTRACTION_PROMPT.replace("{transcript}", transcript), bulkFast()),
+                settings.memory.extractMaxAttempts, settings.memory.extractFallback);
+    }
+
     public List<Candidate> extractCandidates(String transcript) {
         String raw = complete(EXTRACTION_PROMPT.replace("{transcript}", transcript), bulkFast());
         Object parsed = parseJsonBlock(raw);
@@ -1068,7 +1075,7 @@ public final class MemoryPipeline {
         if (force || settings.memory.captureEnabled) {
             @SuppressWarnings("unchecked")
             List<Candidate> extracted = (List<Candidate>) step.run("extract",
-                    () -> extractCandidates(transcript));
+                    () -> extractCandidatesStructured(transcript));
             if (extracted != null && !extracted.isEmpty()) {
                 detail.put("candidates", extracted.size());
                 // A-43 抽取自检（默认关）：extract 与 consolidate 之间的

@@ -25,6 +25,7 @@ public final class InMemoryMemoryStore implements MemoryStore {
     // (op, 插入序号) 二元组：同秒并列时按插入顺序稳定排序。
     private final List<OpEntry> ops = new ArrayList<>();
     private final List<VersionEntry> versions = new ArrayList<>();
+    private final Map<String, Models.MemoryJob> jobs = new LinkedHashMap<>();
     private int opCounter = 0;
 
     /** memory_blocks 的三元组主键（对应 Python 的 (user_id, agent_id, label) 元组键）。 */
@@ -266,6 +267,45 @@ public final class InMemoryMemoryStore implements MemoryStore {
     }
 
     @Override
+    public List<Models.MemoryBlock> listAllBlocks(String userId) {
+        synchronized (lock) {
+            List<Models.MemoryBlock> out = new ArrayList<>();
+            for (Map.Entry<BlockKey, Models.MemoryBlock> e : blocks.entrySet()) {
+                if (e.getKey().userId().equals(userId)) {
+                    out.add(e.getValue());
+                }
+            }
+            out.sort(Comparator.comparing(Models.MemoryBlock::agentId).thenComparing(Models.MemoryBlock::label));
+            return out;
+        }
+    }
+
+    @Override
+    public int deleteAllForUser(String userId) {
+        synchronized (lock) {
+            int removed = 0;
+            List<String> memoryIds = new ArrayList<>();
+            for (Map.Entry<String, Models.MemoryRecord> e : memories.entrySet()) {
+                if (userId.equals(e.getValue().userId())) {
+                    memoryIds.add(e.getKey());
+                }
+            }
+            for (String id : memoryIds) {
+                if (memories.remove(id) != null) {
+                    removed++;
+                }
+            }
+            removed += versions.removeIf(e -> userId.equals(e.version().userId())
+                    || memoryIds.contains(e.version().memoryId())) ? 1 : 0;
+            removed += blocks.entrySet().removeIf(e -> e.getKey().userId().equals(userId)) ? 1 : 0;
+            removed += summaries.entrySet().removeIf(e -> e.getKey().userId().equals(userId)) ? 1 : 0;
+            removed += chunks.entrySet().removeIf(e -> e.getValue().userId().equals(userId)) ? 1 : 0;
+            removed += ops.removeIf(entry -> entry.op().userId().equals(userId)) ? 1 : 0;
+            return removed;
+        }
+    }
+
+    @Override
     public Models.SessionSummary getSummary(String userId, String threadId) {
         synchronized (lock) {
             return summaries.get(new SummaryKey(userId, threadId));
@@ -363,20 +403,23 @@ public final class InMemoryMemoryStore implements MemoryStore {
         }
     }
 
-    /** #172：显式按线程清理跨会话记忆（与 SQL 后端同语义）。 */
+    /** #172：显式按线程清理跨会话记忆（与 SQL 后端同语义；版本史随记忆一并清理）。 */
     @Override
     public int deleteMemoriesForThread(String threadId) {
         synchronized (lock) {
-            int[] removed = {0};
+            List<String> removedIds = new ArrayList<>();
             memories.values().removeIf(record -> {
                 boolean hit = record.sourceThreadId() != null
                         && record.sourceThreadId().equals(threadId);
                 if (hit) {
-                    removed[0]++;
+                    removedIds.add(record.memoryId());
                 }
                 return hit;
             });
-            return removed[0];
+            if (!removedIds.isEmpty()) {
+                versions.removeIf(entry -> removedIds.contains(entry.version().memoryId()));
+            }
+            return removedIds.size();
         }
     }
 
@@ -568,6 +611,58 @@ public final class InMemoryMemoryStore implements MemoryStore {
             }
             matched.sort(Comparator.comparingDouble(Models.DocChunk::createdAt).reversed());
             return new ArrayList<>(matched.subList(0, Math.min(matched.size(), Math.max(1, limit))));
+        }
+    }
+
+    @Override
+    public void saveJob(Models.MemoryJob job) {
+        synchronized (lock) {
+            jobs.put(job.jobId(), job);
+        }
+    }
+
+    @Override
+    public java.util.Optional<Models.MemoryJob> findJob(String jobId) {
+        synchronized (lock) {
+            return java.util.Optional.ofNullable(jobs.get(jobId));
+        }
+    }
+
+    @Override
+    public java.util.Optional<Models.MemoryJob> findJobByKey(String tenantId, String userId,
+                                                            String threadId, String turnKey, String op) {
+        synchronized (lock) {
+            for (Models.MemoryJob job : jobs.values()) {
+                if (java.util.Objects.equals(job.tenantId(), tenantId)
+                        && java.util.Objects.equals(job.userId(), userId)
+                        && java.util.Objects.equals(job.threadId(), threadId)
+                        && java.util.Objects.equals(job.turnKey(), turnKey)
+                        && java.util.Objects.equals(job.op(), op)) {
+                    return java.util.Optional.of(job);
+                }
+            }
+            return java.util.Optional.empty();
+        }
+    }
+
+    @Override
+    public List<Models.MemoryJob> listPendingJobs(int limit) {
+        synchronized (lock) {
+            List<Models.MemoryJob> out = new ArrayList<>();
+            for (Models.MemoryJob job : jobs.values()) {
+                if ("pending".equals(job.status())) {
+                    out.add(job);
+                }
+            }
+            out.sort(Comparator.comparingDouble(Models.MemoryJob::createdAt));
+            return out.subList(0, Math.min(out.size(), Math.max(1, limit)));
+        }
+    }
+
+    @Override
+    public void updateJob(Models.MemoryJob job) {
+        synchronized (lock) {
+            jobs.put(job.jobId(), job);
         }
     }
 

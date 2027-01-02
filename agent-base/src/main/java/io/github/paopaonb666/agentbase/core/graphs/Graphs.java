@@ -80,6 +80,11 @@ public final class Graphs {
         io.github.paopaonb666.agentbase.extensions.filestore.UploadedFileStore fileStore = ctx.fileStore();
         int spillThresholdChars = ctx.settings() == null
                 ? 0 : ctx.settings().toolkit.toolResultSpillThreshold;
+        io.github.paopaonb666.agentbase.core.tools.FewShotProvider fewShot =
+                ctx.settings() != null && ctx.settings().toolkit.fewshotEnabled
+                        ? io.github.paopaonb666.agentbase.core.tools.FewShotProvider
+                                .fromFile(ctx.settings().toolkit.fewshotPath)
+                        : null;
 
         GraphBuilder builder = GraphBuilder.begin();
         builder.addNode("agent", (GraphState state, NodeContext nodeCtx) -> {
@@ -89,9 +94,33 @@ public final class Graphs {
             // 模块提示词临时拼装在最前：不落库，也不属于"注入型系统消息"。
             // 条目 13：拼装收口 PromptComposer.assemble——null 提示直通（chat/
             // hello 形态不变）；层 id/版本/token 只进日志（逐字节不变）。
+            String personaText = systemPrompt;
+            if (fewShot != null) {
+                var examples = fewShot.select(lastUserText(state.messages()), null,
+                        ctx.settings().toolkit.fewshotTopN,
+                        ctx.settings().toolkit.fewshotMinScore);
+                if (!examples.isEmpty()) {
+                    StringBuilder sb = new StringBuilder(personaText == null ? "" : personaText);
+                    if (sb.length() > 0) {
+                        sb.append("\n\n");
+                    }
+                    sb.append("工具调用示例（参考参数格式，不要照抄内容）：");
+                    for (var e : examples) {
+                        sb.append("\n- ").append(e.tool()).append(": ")
+                                .append(e.query()).append(" -> ").append(e.args());
+                    }
+                    personaText = sb.toString();
+                }
+            }
             modelInput = PromptComposer.assemble(
-                    PromptComposer.Layer.modulePersona(systemPrompt), name, modelInput);
-            AiMessage finalMessage = ctx.llm().stream(modelInput, specs(pool),
+                    PromptComposer.Layer.modulePersona(personaText), name, modelInput);
+            List<dev.langchain4j.agent.tool.ToolSpecification> toolSpecs = specs(pool);
+            if (ctx.settings() != null && ctx.settings().toolkit.routingEnabled) {
+                toolSpecs = io.github.paopaonb666.agentbase.core.tools.ToolRouter.route(
+                        lastUserText(state.messages()), toolSpecs,
+                        ctx.settings().toolkit.routingTopK, ctx.settings().toolkit.routingRecentRounds);
+            }
+            AiMessage finalMessage = ctx.llm().stream(modelInput, toolSpecs,
                     nodeCtx::emitDelta);
             if (finalMessage == null) {
                 return Map.of();
@@ -264,6 +293,15 @@ public final class Graphs {
         return pool.stream().map(AgentTool::specification).toList();
     }
 
+    private static String lastUserText(List<ChatMessage> messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof dev.langchain4j.data.message.UserMessage user) {
+                return user.singleText();
+            }
+        }
+        return "";
+    }
+
     private static AiMessage lastAi(GraphState state) {
         List<ChatMessage> messages = state.messages();
         for (int i = messages.size() - 1; i >= 0; i--) {
@@ -305,7 +343,12 @@ public final class Graphs {
                 threadId, userId, spillThresholdChars);
         boolean mcpTool = nodeCtx.tools() != null && nodeCtx.tools().isMcpTool(toolName);
         if (untrustedMarker) {
-            decorated = ContextEngine.wrapUntrusted(toolName, decorated, mcpTool);
+            if (ContextEngine.isExternalDataTool(toolName, mcpTool)) {
+                decorated = io.github.paopaonb666.agentbase.core.security.PromptInjectionGuard
+                        .guard(toolName, decorated, true, mcpTool);
+            } else {
+                decorated = ContextEngine.wrapUntrusted(toolName, decorated, mcpTool);
+            }
         }
         ContextEngine.warnIfToolResultOverCap(toolName, decorated, toolResultCapTokens);
         return decorated;

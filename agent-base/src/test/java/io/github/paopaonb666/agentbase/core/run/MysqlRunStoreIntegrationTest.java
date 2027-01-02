@@ -680,6 +680,24 @@ class MysqlRunStoreIntegrationTest {
     }
 
     @Test
+    void staleWorkersAreMarkedStopped() throws Exception {
+        exec("DELETE FROM worker_instances");
+        store.heartbeatWorker("w-live", "worker");
+        store.heartbeatWorker("w-stale", "worker");
+        exec("UPDATE worker_instances SET last_heartbeat_at = DATE_SUB(NOW(6), INTERVAL 10 MINUTE) "
+                + "WHERE instance_id = ?", "w-stale");
+
+        assertEquals(1, store.markStaleWorkersStopped(60));
+        java.util.Map<String, String> statuses = new java.util.HashMap<>();
+        for (java.util.Map<String, Object> w : store.listWorkers()) {
+            statuses.put(String.valueOf(w.get("instance_id")), String.valueOf(w.get("status")));
+        }
+        assertEquals("running", statuses.get("w-live"));
+        assertEquals("stopped", statuses.get("w-stale"));
+        assertEquals(0, store.markStaleWorkersStopped(60));
+    }
+
+    @Test
     void listReadsAndMissingRunBranches() throws Exception {
         RunRecord r1 = seedAndCreate("u1", "chat:t1");
         RunRecord r2 = seedAndCreate("u1", "chat:t2");

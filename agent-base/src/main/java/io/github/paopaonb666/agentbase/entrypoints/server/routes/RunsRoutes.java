@@ -129,7 +129,9 @@ public class RunsRoutes {
 
     private RunRecord ownedRun(String runId, String userId) {
         RunRecord run = store().findRun(runId).orElse(null);
-        if (run == null || !run.userId().equals(userId)) {
+        String tenant = io.github.paopaonb666.agentbase.core.security.TenantContext.current().tenantId();
+        if (run == null || !run.userId().equals(userId)
+                || (tenant != null && !tenant.isBlank() && !tenant.equals(run.tenantId()))) {
             throw new HttpError(404, ErrorCode.NOT_FOUND, "run 不存在：" + runId);
         }
         return run;
@@ -745,8 +747,9 @@ public class RunsRoutes {
         if (since != null && until != null && until.isBefore(since)) {
             throw new HttpError(422, ErrorCode.VALIDATION, "until 必须不早于 since");
         }
-        if (groupBy != null && !groupBy.isBlank() && !"day".equals(groupBy)) {
-            throw new HttpError(422, ErrorCode.VALIDATION, "group_by 仅支持 day");
+        if (groupBy != null && !groupBy.isBlank()
+                && !"day".equals(groupBy) && !"model".equals(groupBy) && !"provider".equals(groupBy)) {
+            throw new HttpError(422, ErrorCode.VALIDATION, "group_by 仅支持 day|model|provider");
         }
         String tz = tzRaw == null || tzRaw.isBlank() ? "UTC" : tzRaw.trim();
         if (!TZ_PATTERN.matcher(tz).matches()) {
@@ -755,6 +758,9 @@ public class RunsRoutes {
         ZoneOffset offset = "UTC".equals(tz) ? ZoneOffset.UTC : ZoneOffset.of(tz);
         List<Map<String, Object>> items = new ArrayList<>();
         Map<String, long[]> buckets = new TreeMap<>();
+        Map<String, long[]> groupBuckets = new TreeMap<>();
+        String configuredProvider = runtime == null || runtime.settings() == null
+                ? "" : String.valueOf(runtime.settings().llm.provider);
         for (UsageRecord record : store().listUsageByUser(userId, 10_000)) {
             if (!userId.equals(record.userId())) {
                 continue;
@@ -766,6 +772,15 @@ public class RunsRoutes {
                 continue;
             }
             items.add(usageView(record));
+            if ("model".equals(groupBy) || "provider".equals(groupBy)) {
+                String key = "model".equals(groupBy) ? record.model() : providerOf(record.model(), configuredProvider);
+                long[] agg = groupBuckets.computeIfAbsent(key == null || key.isBlank() ? "unknown" : key,
+                        k -> new long[4]);
+                agg[0] += record.promptTokens();
+                agg[1] += record.completionTokens();
+                agg[2] += record.totalTokens();
+                agg[3] += 1;
+            }
             if ("day".equals(groupBy)) {
                 String day = record.createdAt() == null ? "unknown"
                         : record.createdAt().atOffset(offset).toLocalDate().toString();
@@ -796,7 +811,27 @@ public class RunsRoutes {
             }
         }
         out.put("daily", daily);
+        List<Map<String, Object>> groups = new ArrayList<>();
+        for (Map.Entry<String, long[]> e : groupBuckets.entrySet()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("model".equals(groupBy) ? "model" : "provider", e.getKey());
+            row.put("prompt_tokens", e.getValue()[0]);
+            row.put("completion_tokens", e.getValue()[1]);
+            row.put("total_tokens", e.getValue()[2]);
+            row.put("llm_calls", e.getValue()[3]);
+            groups.add(row);
+        }
+        out.put("groups", groups);
         return out;
+    }
+
+    private static String providerOf(String model, String configured) {
+        if (model == null || model.isBlank()) {
+            return configured == null || configured.isBlank() ? "unknown" : configured;
+        }
+        int idx = model.indexOf('/');
+        if (idx < 0) idx = model.indexOf(':');
+        return idx > 0 ? model.substring(0, idx) : (configured == null || configured.isBlank() ? model : configured);
     }
 
     private static Instant parseInstant(String name, String raw) {

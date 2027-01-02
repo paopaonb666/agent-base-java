@@ -1,16 +1,16 @@
 package io.github.paopaonb666.agentbase.core.graph;
 
+import java.util.Set;
+
 /**
  * 图执行配置（对应 Python 侧 RunnableConfig.configurable 的受控子集）。
  *
- * <p>threadId 是带模块前缀的命名空间形态（{@code module:raw}），与
- * checkpointer 键、thread_index、记忆 agent_id 的约定共用 ThreadId 协议。
- *
- * @param entryOverride 入口覆盖（A-#26/#8）：审批暂停续跑时指向快照
- *                      pending_approval.resume_node（如 tools 节点）——
- *                      非空时运行从该节点开始而非图入口；null = 既有口径。
+ * <p>W7/W10 扩展 tenantId/parentRunId/rootRunId/agentId/allowedTools/budgetMicros；
+ * 旧构造器保持兼容。
  */
-public record RunConfig(String threadId, String userId, int recursionLimit, String entryOverride) {
+public record RunConfig(String threadId, String userId, int recursionLimit, String entryOverride,
+                        String tenantId, String parentRunId, String rootRunId, String agentId,
+                        Set<String> allowedTools, long budgetMicros) {
 
     public RunConfig {
         if (threadId == null || threadId.isEmpty()) {
@@ -19,15 +19,31 @@ public record RunConfig(String threadId, String userId, int recursionLimit, Stri
         if (recursionLimit < 1) {
             throw new IllegalArgumentException("RunConfig.recursionLimit 必须 >= 1");
         }
+        if (tenantId == null || tenantId.isBlank()) {
+            String current = io.github.paopaonb666.agentbase.core.security.TenantContext.current().tenantId();
+            tenantId = current == null || current.isBlank() ? "default" : current;
+        }
+        if (parentRunId == null) parentRunId = "";
+        if (rootRunId == null) rootRunId = "";
+        if (agentId == null) agentId = "";
+        allowedTools = allowedTools == null ? Set.of() : Set.copyOf(allowedTools);
     }
 
-    /** 三参便捷构造（entryOverride=null——既有调用方/测试的旧口径）。 */
+    public RunConfig(String threadId, String userId, int recursionLimit, String entryOverride) {
+        this(threadId, userId, recursionLimit, entryOverride, null, "", "", "", Set.of(), 0L);
+    }
+
     public RunConfig(String threadId, String userId, int recursionLimit) {
         this(threadId, userId, recursionLimit, null);
     }
 
-    /** 默认 recursion_limit 由调用方传入；本工厂用于测试快捷构造。 */
     public static RunConfig of(String threadId, String userId) {
         return new RunConfig(threadId, userId, 25);
+    }
+
+    public RunConfig withSubAgent(String parentRunId, String agentId, Set<String> allowedTools,
+                                  long budgetMicros) {
+        return new RunConfig(threadId, userId, recursionLimit, entryOverride, tenantId,
+                parentRunId, parentRunId, agentId, allowedTools, budgetMicros);
     }
 }

@@ -25,21 +25,53 @@ public final class MysqlMigrationExecutor implements SchemaMigrations.Executor {
     public void ensureVersionsTable(String table) throws SQLException {
         String safeTable = requireIdentifier(table);
         try (Statement st = conn.createStatement()) {
+            // nosemgrep: java.lang.security.audit.formatted-sql-string.formatted-sql-string -- safeTable 已由 requireIdentifier 白名单校验
             st.execute("CREATE TABLE IF NOT EXISTS `" + safeTable + "` ("
                     + "`id` VARCHAR(128) NOT NULL, "
+                    + "`checksum` VARCHAR(64) NULL, "
                     + "`applied_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                     + "PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        }
+        if (!columnExists(safeTable, "checksum")) {
+            try (Statement st = conn.createStatement()) {
+                // nosemgrep: java.lang.security.audit.formatted-sql-string.formatted-sql-string -- safeTable 已由 requireIdentifier 白名单校验
+                st.execute("ALTER TABLE `" + safeTable + "` ADD COLUMN `checksum` VARCHAR(64) NULL");
+            }
         }
     }
 
     @Override
     public void recordVersion(String table, String id) throws SQLException {
+        recordVersion(table, id, null);
+    }
+
+    @Override
+    public void recordVersion(String table, String id, String checksum) throws SQLException {
         String safeTable = requireIdentifier(table);
+        // nosemgrep: java.lang.security.audit.formatted-sql-string.formatted-sql-string -- safeTable 已由 requireIdentifier 白名单校验
         try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT IGNORE INTO `" + safeTable + "` (`id`) VALUES (?)")) {
+                "INSERT IGNORE INTO `" + safeTable + "` (`id`, `checksum`) VALUES (?, ?)")) {
             ps.setString(1, id);
+            ps.setString(2, checksum);
+            // nosemgrep: java.lang.security.audit.formatted-sql-string.formatted-sql-string -- safeTable 已由 requireIdentifier 白名单校验
             ps.executeUpdate();
         }
+    }
+
+    @Override
+    public java.util.Map<String, String> appliedChecksums(String table) throws SQLException {
+        String safeTable = requireIdentifier(table);
+        java.util.Map<String, String> out = new java.util.LinkedHashMap<>();
+        try (Statement st = conn.createStatement();
+             // nosemgrep: java.lang.security.audit.formatted-sql-string.formatted-sql-string -- safeTable 已由 requireIdentifier 白名单校验
+             ResultSet rs = st.executeQuery("SELECT `id`, `checksum` FROM `" + safeTable + "`")) {
+            while (rs.next()) {
+                out.put(rs.getString(1), rs.getString(2));
+            }
+        } catch (SQLException e) {
+            return out;
+        }
+        return out;
     }
 
     @Override
@@ -47,10 +79,13 @@ public final class MysqlMigrationExecutor implements SchemaMigrations.Executor {
         String safeTable = requireIdentifier(table);
         List<String> ids = new ArrayList<>();
         try (Statement st = conn.createStatement();
+             // nosemgrep: java.lang.security.audit.formatted-sql-string.formatted-sql-string -- safeTable 已由 requireIdentifier 白名单校验
              ResultSet rs = st.executeQuery("SELECT `id` FROM `" + safeTable + "`")) {
             while (rs.next()) {
                 ids.add(rs.getString(1));
             }
+        } catch (SQLException e) {
+            return ids;
         }
         return ids;
     }

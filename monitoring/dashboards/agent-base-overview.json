@@ -1,0 +1,359 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus datasource",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "10.0.0"
+    }
+  ],
+  "title": "Agent-base Overview",
+  "uid": "agent-base-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "tags": [
+    "agent-base",
+    "slo"
+  ],
+  "templating": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "API targets up",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(up{job=\"agent-base-api\"})",
+          "legendFormat": "up"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 2
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Availability burn rate (5m / 1h, 99.9% SLO)",
+      "gridPos": {
+        "x": 6,
+        "y": 0,
+        "w": 9,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(1 - avg_over_time(up{job=\"agent-base-api\"}[5m])) / 0.001",
+          "legendFormat": "burn 5m"
+        },
+        {
+          "refId": "B",
+          "expr": "(1 - avg_over_time(up{job=\"agent-base-api\"}[1h])) / 0.001",
+          "legendFormat": "burn 1h"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "API 5xx ratio (5m / 1h) and error budget",
+      "gridPos": {
+        "x": 15,
+        "y": 0,
+        "w": 9,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_requests_total{job=\"agent-base-api\",status=~\"5..\"}[5m])) / clamp_min(sum(rate(http_requests_total{job=\"agent-base-api\"}[5m])), 0.001)",
+          "legendFormat": "5xx ratio 5m"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(http_requests_total{job=\"agent-base-api\",status=~\"5..\"}[1h])) / clamp_min(sum(rate(http_requests_total{job=\"agent-base-api\"}[1h])), 0.001)",
+          "legendFormat": "5xx ratio 1h"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "HTTP request rate by status",
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_requests_total{job=\"agent-base-api\"}[1m])) by (status)",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Non-health p95 latency",
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{job=\"agent-base-api\",route!=\"/health\"}[5m])) by (le))",
+          "legendFormat": "p95"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Run outbox pending / oldest pending seconds",
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(run_outbox_pending{job=\"agent-base-api\"})",
+          "legendFormat": "pending"
+        },
+        {
+          "refId": "B",
+          "expr": "max(run_outbox_oldest_pending_seconds{job=\"agent-base-api\"})",
+          "legendFormat": "oldest pending s"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Outbox dead / publish failures / relay failures",
+      "gridPos": {
+        "x": 12,
+        "y": 13,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(run_outbox_dead_total{job=\"agent-base-api\"})",
+          "legendFormat": "dead"
+        },
+        {
+          "refId": "B",
+          "expr": "max(run_outbox_publish_failures_total{job=\"agent-base-api\"})",
+          "legendFormat": "publish failures"
+        },
+        {
+          "refId": "C",
+          "expr": "max(run_relay_failures_total{job=\"agent-base-api\"})",
+          "legendFormat": "relay failures"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Consumer deliveries / failures / lease expired",
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(run_consumer_deliveries_total{job=\"agent-base-api\"})",
+          "legendFormat": "deliveries"
+        },
+        {
+          "refId": "B",
+          "expr": "max(run_consumer_failures_total{job=\"agent-base-api\"})",
+          "legendFormat": "consumer failures"
+        },
+        {
+          "refId": "C",
+          "expr": "max(run_lease_expired_gauge{job=\"agent-base-api\"})",
+          "legendFormat": "expired leases"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "LLM circuit open current",
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(llm_circuit_open_current{job=\"agent-base-api\"})",
+          "legendFormat": "open"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "MySQL pool active / idle / waiting / max",
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(mysql_pool_active{job=\"agent-base-api\"})",
+          "legendFormat": "active"
+        },
+        {
+          "refId": "B",
+          "expr": "max(mysql_pool_idle{job=\"agent-base-api\"})",
+          "legendFormat": "idle"
+        },
+        {
+          "refId": "C",
+          "expr": "max(mysql_pool_waiting{job=\"agent-base-api\"})",
+          "legendFormat": "waiting"
+        },
+        {
+          "refId": "D",
+          "expr": "max(mysql_pool_max{job=\"agent-base-api\"})",
+          "legendFormat": "max"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Memory operations by op/outcome",
+      "gridPos": {
+        "x": 12,
+        "y": 27,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(memory_operations_total{job=\"agent-base-api\"}[5m])) by (op,outcome)",
+          "legendFormat": "{{op}}/{{outcome}}"
+        }
+      ]
+    }
+  ]
+}

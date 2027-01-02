@@ -120,6 +120,12 @@ public final class CheckNodes {
             return;
         }
         if ("failed".equals(verdict)) {
+            if (!ctx.settings().planner.replanOnVerdictFail) {
+                Map<String, Object> accepted = PlannerState.copyTask(task);
+                accepted.put(PlannerState.SUMMARY, summary + "（判分 failed，按配置不触发 replan）");
+                tasks.set(cur, accepted);
+                return;
+            }
             Map<String, Object> failed = PlannerState.copyTask(task);
             failed.put(PlannerState.STATUS, PlannerState.FAILED);
             failed.put(PlannerState.SUMMARY, "判分 failed：" + summary);
@@ -216,6 +222,8 @@ public final class CheckNodes {
                         .warn("planner: 重规划容量截断，{} 个未执行目标未入列：{}",
                                 droppedGoals.size(), droppedGoals);
             }
+            nodeCtx.emit(new io.github.paopaonb666.agentbase.extensions.events.Events.PlanReplanEvent(
+                    PlannerState.replans(state) + 1, failed.size(), merged.size(), detail));
             PlanStreaming.emitPlan(nodeCtx, merged, "replanned", detail);
             PlanPersist.persistPlan(ctx, nodeCtx, merged, done.size(), PlannerState.replans(state) + 1);
             Map<String, Object> update = new java.util.LinkedHashMap<>();

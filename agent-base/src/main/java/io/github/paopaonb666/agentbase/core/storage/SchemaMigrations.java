@@ -69,6 +69,29 @@ public final class SchemaMigrations {
         public static Migration ofSteps(String id, String description, List<Step> steps) {
             return new Migration(id, description, List.of(), steps);
         }
+
+        /** 迁移内容校验和：已应用迁移的定义漂移检测。 */
+        public String checksum() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(id).append('|').append(description).append('|');
+            for (String sql : statements) sb.append(sql).append(';');
+            for (Step step : steps) {
+                switch (step) {
+                    case SqlStep s -> sb.append("sql:").append(s.sql()).append(';');
+                    case EnsureColumn c -> sb.append("col:").append(c.table()).append('.')
+                            .append(c.column()).append('=').append(c.ddl()).append(';');
+                    case EnsureIndex i -> sb.append("idx:").append(i.table()).append('.')
+                            .append(i.index()).append('=').append(i.ddl()).append(';');
+                }
+            }
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                return java.util.HexFormat.of().formatHex(md.digest(
+                        sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
     }
 
     /** 目标库的执行通道（方言差异由调用方适配）。 */
@@ -80,8 +103,18 @@ public final class SchemaMigrations {
         /** 记录一条已应用的迁移 id（与业务语句同一事务语义由方言自决）。 */
         void recordVersion(String table, String id) throws Exception;
 
+        /** 记录迁移 id + 内容校验和；默认忽略校验和（旧通道兼容）。 */
+        default void recordVersion(String table, String id, String checksum) throws Exception {
+            recordVersion(table, id);
+        }
+
         /** 已应用的迁移 id 集合（表为空时返回空集）。 */
         List<String> appliedVersions(String table) throws Exception;
+
+        /** 已应用迁移的校验和（id -> checksum）；不支持的通道返回空表。 */
+        default java.util.Map<String, String> appliedChecksums(String table) throws Exception {
+            return java.util.Map.of();
+        }
 
         /** 执行一条迁移语句。 */
         void execute(String sql) throws Exception;
@@ -140,8 +173,16 @@ public final class SchemaMigrations {
             }
             executor.ensureVersionsTable(table);
             Set<String> applied = new HashSet<>(executor.appliedVersions(table));
+            java.util.Map<String, String> checksums = executor.appliedChecksums(table);
             for (Migration migration : migrations) {
                 if (applied.contains(migration.id())) {
+                    String recorded = checksums.get(migration.id());
+                    if (recorded != null && !recorded.isBlank()
+                            && !recorded.equals(migration.checksum())) {
+                        throw new IllegalStateException("schema migration checksum mismatch: "
+                                + migration.id() + "（定义已变更，已应用库记录=" + recorded
+                                + "，当前=" + migration.checksum() + "）");
+                    }
                     continue;
                 }
                 try {
@@ -151,7 +192,7 @@ public final class SchemaMigrations {
                     for (Step step : migration.steps()) {
                         applyStep(executor, step);
                     }
-                    executor.recordVersion(table, migration.id());
+                    executor.recordVersion(table, migration.id(), migration.checksum());
                     log.info("schema migration applied: {} ({})", migration.id(),
                             migration.description());
                 } catch (Exception migrationError) {
@@ -178,6 +219,23 @@ public final class SchemaMigrations {
                             releaseError.getMessage());
                 }
             }
+        }
+    }
+
+    /** 只读预检：返回尚未应用的迁移 id（不执行任何 DDL）。 */
+    public static List<String> pendingIds(Executor executor, List<Migration> migrations) {
+        try {
+            String table = "core_schema_versions";
+            Set<String> applied = new HashSet<>(executor.appliedVersions(table));
+            List<String> pending = new java.util.ArrayList<>();
+            for (Migration migration : migrations) {
+                if (!applied.contains(migration.id())) {
+                    pending.add(migration.id());
+                }
+            }
+            return pending;
+        } catch (Exception e) {
+            throw new IllegalStateException("schema migration 预检失败：" + e.getMessage(), e);
         }
     }
 

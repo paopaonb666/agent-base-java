@@ -30,4 +30,22 @@ final class LlmErrors {
         }
         return true;
     }
+
+    /**
+     * 取消/中断不是 provider 故障：SSE 客户端断连后生产者线程被中断，
+     * LangChain4jRuntime 的等待循环把 InterruptedException 包成
+     * IllegalStateException；它不得触发重试/fallback（会额外发真实 LLM
+     * 调用并延迟线程释放）。
+     */
+    static boolean isCancellation(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof InterruptedException
+                    || current instanceof java.util.concurrent.CancellationException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
 }

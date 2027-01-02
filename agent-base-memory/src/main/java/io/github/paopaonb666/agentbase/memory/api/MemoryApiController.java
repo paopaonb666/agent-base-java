@@ -337,7 +337,9 @@ public class MemoryApiController {
             @RequestHeader(value = "X-User-Nonce", required = false) String nonceHeader) {
         MemoryService memory = service();
         String userId = user(userIdHeader, sigHeader, tsHeader, nonceHeader);
-        return Map.of("profile", memory.getProfile(userId));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("profile", memory.getProfile(userId));
+        return out;
     }
 
     // ── GET /v1/memory/audit：记忆操作审计 ──────────────────────────────

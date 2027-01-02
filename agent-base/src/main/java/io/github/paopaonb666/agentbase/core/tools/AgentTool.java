@@ -3,6 +3,7 @@ package io.github.paopaonb666.agentbase.core.tools;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import io.github.paopaonb666.agentbase.core.graph.NodeContext;
 import io.github.paopaonb666.agentbase.core.graph.RunConfig;
+import io.github.paopaonb666.agentbase.core.policy.ToolRisk;
 
 /**
  * 一个可被模型调用的工具（对应 Python 侧 langchain 的 BaseTool 在本项目
@@ -59,6 +60,21 @@ public interface AgentTool {
      */
     default boolean readOnly() {
         return true;
+    }
+
+    /** 风险等级：SAFE/EXTERNAL/WRITE/EXEC，供策略、审批与沙箱决策。 */
+    default ToolRisk risk() {
+        return readOnly() ? ToolRisk.SAFE : ToolRisk.EXTERNAL;
+    }
+
+    /** 是否幂等：仅幂等工具允许自动重试。 */
+    default boolean idempotent() {
+        return readOnly();
+    }
+
+    /** 是否必须在非 noop 沙箱中执行。 */
+    default boolean requiresSandbox() {
+        return risk() == ToolRisk.EXEC;
     }
 
     /**

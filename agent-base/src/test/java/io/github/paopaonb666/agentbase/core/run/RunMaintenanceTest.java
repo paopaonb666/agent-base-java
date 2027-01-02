@@ -166,6 +166,33 @@ class RunMaintenanceTest {
         assertNotNull(failed.endedAt());
     }
 
+    private static void backdateWorker(MemoryRunStore store, String instanceId, Instant at) throws Exception {
+        Field workersField = MemoryRunStore.class.getDeclaredField("workers");
+        workersField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, Map<String, Object>> workers =
+                (Map<String, Map<String, Object>>) workersField.get(store);
+        workers.get(instanceId).put("last_heartbeat_at", at.toString());
+    }
+
+    @Test
+    void staleWorkersAreMarkedStoppedAndCounted() throws Exception {
+        store.heartbeatWorker("w-live", "worker");
+        store.heartbeatWorker("w-stale", "worker");
+        backdateWorker(store, "w-stale", Instant.now().minusSeconds(120));
+
+        RunMaintenance maintenance = new RunMaintenance(store, service, null, settings, true);
+        RunMaintenance.Result result = maintenance.runOnce();
+        assertEquals(1, result.staleWorkersStopped());
+        Map<String, String> statuses = new java.util.HashMap<>();
+        for (Map<String, Object> w : store.listWorkers()) {
+            statuses.put(String.valueOf(w.get("instance_id")), String.valueOf(w.get("status")));
+        }
+        assertEquals("running", statuses.get("w-live"));
+        assertEquals("stopped", statuses.get("w-stale"));
+        assertEquals(0, maintenance.runOnce().staleWorkersStopped(), "已 stopped 不重复计数");
+    }
+
     @Test
     void retentionPurgesExpiredRunsAndFinalizerCatchesUp() {
         settings.retention.enabled = true;

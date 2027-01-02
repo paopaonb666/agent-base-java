@@ -47,6 +47,11 @@ public final class MysqlCoreStore extends AbstractSqlCoreStore {
         // （Python 语义——首个操作自愈，装配永远成功）。
     }
 
+    /** 共享连接池（供治理存储等同库组件复用）。 */
+    public javax.sql.DataSource dataSource() {
+        return MySqlPools.pool(url, user, password);
+    }
+
     private Connection open() throws SQLException {
         // #161：短连接换共享 HikariCP 池（与 checkpointer/记忆 store/工具
         // 日志同批合并）。

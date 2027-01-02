@@ -155,18 +155,57 @@ jobs:
         with:
           path: ~/.dependency-check
           key: dependency-check-nvd-${{ runner.os }}
-      - name: OWASP dependency-check
+      - name: Detect dependency scan mode
+        id: mode
         env:
-          # 可选 secret：dependency-check 13.0.0 在无 key 时会把空串当非法
-          # API Key 直接失败（上游 issue #8715）；未配置 secret 时本 job 以
-          # notice 跳过，配置 NVD_API_KEY 后自动启用真实审计门。
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
         run: |
           if [ -z "$NVD_API_KEY" ]; then
-            echo "::notice::NVD_API_KEY secret 未配置，跳过 OWASP dependency-check（dependency-check 13.0.0 无 key 会失败）"
-            exit 0
+            echo "has_nvd=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::NVD_API_KEY secret 未配置：改用 OSV-Scanner 依赖门（不再静默跳过）"
+          else
+            echo "has_nvd=true" >> "$GITHUB_OUTPUT"
           fi
-          mvn -B -Powasp org.owasp:dependency-check-maven:check -DnvdApiKey="$NVD_API_KEY"
+      - uses: actions/setup-go@v5
+        if: steps.mode.outputs.has_nvd != 'true'
+        with:
+          go-version: "stable"
+      - uses: actions/setup-python@v5
+        if: steps.mode.outputs.has_nvd != 'true'
+        with:
+          python-version: "3.12"
+      - name: OWASP dependency-check (NVD key configured)
+        if: steps.mode.outputs.has_nvd == 'true'
+        env:
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: mvn -B -Powasp org.owasp:dependency-check-maven:check -DnvdApiKey="$NVD_API_KEY"
+      - name: OSV dependency gate fallback (no NVD key)
+        if: steps.mode.outputs.has_nvd != 'true'
+        run: |
+          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          mvn -B -DskipTests package
+          python3 scripts/release/osv_gate.py
+
+  secret-scan:
+    # P0-7 secret 扫描覆盖：gitleaks 扫工作树与 git 历史（默认规则 + .gitleaks.toml
+    # 排除未入库 .env 与构建产物）；合成假密钥验证见 scripts/drills/secret_scan_drill.py。
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Gitleaks worktree scan
+        run: |
+          docker run --rm --entrypoint gitleaks \
+            -v "$PWD:/repo:ro" zricethezav/gitleaks:latest \
+            dir /repo --config /repo/.gitleaks.toml --redact --exit-code 1
+      - name: Gitleaks git history scan
+        run: |
+          docker run --rm --entrypoint gitleaks \
+            -v "$PWD:/repo:ro" zricethezav/gitleaks:latest \
+            git /repo --config /repo/.gitleaks.toml --redact --exit-code 1
 
   release-dry-run:
     # W6 发布前置 gate（不触网发布）：release profile 安装到临时本地仓库 →
@@ -298,3 +337,29 @@ jobs:
           echo "image version label: $LABEL"
       - name: T20 compose docker stop long-tool drain
         run: bash scripts/e2e/run_docker_compose_stop_e2e.sh
+
+  security-scan:
+    # P0-5 安全门禁：镜像 OS CVE（Trivy HIGH/CRITICAL）→ 仓库 secret/misconfig →
+    # Java SAST（Semgrep p/java ERROR）。与 docker job 分开跑，保证每次 push/PR
+    # 都有独立的失败信号。
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image for scanning
+        run: docker build -t agent-base-java:security-scan .
+      - name: Cache Trivy DB
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ runner.os }}-v1
+      - name: Trivy image OS CVE gate (HIGH/CRITICAL)
+        run: |
+          mkdir -p "$HOME/.cache/trivy"
+          docker run --rm             -v /var/run/docker.sock:/var/run/docker.sock             -v "$HOME/.cache/trivy:/root/.cache/trivy"             -e TRIVY_DB_REPOSITORY=ghcr.io/aquasecurity/trivy-db:2             aquasec/trivy:0.77.0 image               --scanners vuln --pkg-types os --skip-java-db-update               --timeout 10m --severity HIGH,CRITICAL --exit-code 1               agent-base-java:security-scan
+      - name: Trivy filesystem secret/misconfig gate
+        run: |
+          docker run --rm             -v "$PWD:/src:ro"             aquasec/trivy:0.77.0 fs               --scanners secret,misconfig --offline-scan               --severity HIGH,CRITICAL --exit-code 1               --skip-dirs .git --skip-dirs target --skip-dirs backups               --skip-files .env --skip-files '**/target/**'               /src
+      - name: Semgrep Java SAST gate (ERROR severity)
+        run: |
+          docker run --rm --entrypoint semgrep             -v "$PWD:/src" -w /src             semgrep/semgrep:1.189.0 scan               --config p/java --severity ERROR               --exclude target --exclude .git --error               agent-base/src/main/java

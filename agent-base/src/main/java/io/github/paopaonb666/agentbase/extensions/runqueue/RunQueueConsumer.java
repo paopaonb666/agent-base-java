@@ -45,6 +45,8 @@ public final class RunQueueConsumer implements AutoCloseable {
     private Channel channel;
     private String consumerTag;
     private volatile boolean running;
+    private boolean reconnecting;
+    private Thread reconnectThread;
 
     public RunQueueConsumer(Settings.RunSettings settings, Handler handler) {
         this(settings, handler, null);
@@ -71,6 +73,22 @@ public final class RunQueueConsumer implements AutoCloseable {
         if (running) {
             return;
         }
+        running = true;
+        try {
+            open();
+            RunHealth.recordConsumerActivity();
+            LOG.info("run-consumer: 已启动，队列={}，并发={}", settings.queueName,
+                    settings.workerConcurrency);
+        } catch (Exception e) {
+            running = false;
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException("run-consumer: start failed", e);
+        }
+    }
+
+    private void open() throws Exception {
         Connection conn = null;
         Channel ch = null;
         try {
@@ -81,26 +99,87 @@ public final class RunQueueConsumer implements AutoCloseable {
             ch.basicQos(Math.max(1, settings.workerConcurrency));
             RunQueuePublisher.declareTopology(ch, settings.queueName);
             Channel consumeChannel = ch;
-            consumerTag = ch.basicConsume(settings.queueName, false, new DefaultConsumer(ch) {
+            String tag = ch.basicConsume(settings.queueName, false, new DefaultConsumer(ch) {
                 @Override
                 public void handleDelivery(String tag, Envelope envelope,
                                            AMQP.BasicProperties properties, byte[] body) {
                     submit(consumeChannel, envelope, body);
                 }
             });
+            Connection watched = conn;
             this.connection = conn;
             this.channel = ch;
-            this.running = true;
-            RunHealth.recordConsumerActivity();
-            LOG.info("run-consumer: 已启动，队列={}，并发={}", settings.queueName,
-                    settings.workerConcurrency);
+            this.consumerTag = tag;
+            watched.addShutdownListener(cause -> onConnectionShutdown(watched));
         } catch (Exception e) {
             AmqpSupport.closeQuietly(ch);
             AmqpSupport.closeQuietly(conn);
-            if (e instanceof RuntimeException re) {
-                throw re;
+            throw e;
+        }
+    }
+
+    private void onConnectionShutdown(Connection closed) {
+        synchronized (this) {
+            if (!running || connection != closed || reconnecting) {
+                return;
             }
-            throw new IllegalStateException("run-consumer: start failed", e);
+            reconnecting = true;
+            reconnectThread = new Thread(this::reconnectLoop, "run-consumer-reconnect");
+            reconnectThread.setDaemon(true);
+            reconnectThread.start();
+        }
+    }
+
+    private void reconnectLoop() {
+        long delay = 1000L;
+        try {
+            while (true) {
+                synchronized (this) {
+                    if (!running) {
+                        return;
+                    }
+                }
+                sleepQuietly(delay);
+                synchronized (this) {
+                    if (!running) {
+                        return;
+                    }
+                    try {
+                        closeLocked();
+                        open();
+                        RunHealth.recordConsumerActivity();
+                        LOG.info("run-consumer: 已重连，队列={}", settings.queueName);
+                        return;
+                    } catch (Exception e) {
+                        LOG.warn("run-consumer: 重连失败，{}ms 后重试：{}", delay, e.toString());
+                        closeLocked();
+                    }
+                }
+                delay = Math.min(delay * 2, 15_000L);
+            }
+        } finally {
+            synchronized (this) {
+                reconnecting = false;
+                reconnectThread = null;
+            }
+        }
+    }
+
+    private void closeLocked() {
+        Channel ch = channel;
+        Connection conn = connection;
+        channel = null;
+        connection = null;
+        consumerTag = null;
+        AmqpSupport.closeQuietly(ch);
+        AmqpSupport.closeQuietly(conn);
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -149,6 +228,10 @@ public final class RunQueueConsumer implements AutoCloseable {
     /** 停止接收新投递（SIGTERM drain 第一步）：保留在途 handler，不再把新消息 ack 掉。 */
     public synchronized void stopConsuming() {
         running = false;
+        Thread rt = reconnectThread;
+        if (rt != null) {
+            rt.interrupt();
+        }
         try {
             if (channel != null && channel.isOpen() && consumerTag != null) {
                 channel.basicCancel(consumerTag);
@@ -170,12 +253,14 @@ public final class RunQueueConsumer implements AutoCloseable {
             Thread.currentThread().interrupt();
             executor.shutdownNow();
         }
-        Channel ch = channel;
-        Connection conn = connection;
-        channel = null;
-        connection = null;
-        consumerTag = null;
-        AmqpSupport.closeQuietly(ch);
-        AmqpSupport.closeQuietly(conn);
+        Thread rt = reconnectThread;
+        if (rt != null && rt != Thread.currentThread()) {
+            try {
+                rt.join(1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        closeLocked();
     }
 }

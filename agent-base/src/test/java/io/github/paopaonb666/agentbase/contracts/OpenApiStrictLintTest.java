@@ -29,7 +29,10 @@ class OpenApiStrictLintTest {
     private static final Set<String> CORE_SCHEMAS = new LinkedHashSet<>(List.of(
             "RunCreateRequest", "RunCreateResponse", "Run", "RunList", "RunEvent",
             "RunCancelResponse", "SteerRequest", "RunSteerResponse", "RunResumeResponse",
-            "Usage", "RunUsage", "UsageDaily", "UsageList"));
+            "Usage", "RunUsage", "UsageDaily", "UsageList",
+            "AuditEvent", "ApprovalRequest", "RunToolCalls", "RunApprovals",
+            "ApprovalDecisionRequest", "ApprovalDecisionResponse", "RunReplay",
+            "RunDiagnostics", "ReplayForkRequest", "ReplayForkResponse"));
 
     @Test
     void coreSchemasAreStrictAtAnyDepthAndNoCombinators() throws Exception {

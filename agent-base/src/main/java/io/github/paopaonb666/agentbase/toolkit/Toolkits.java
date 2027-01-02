@@ -92,11 +92,16 @@ public final class Toolkits {
                     }
                     tools.add(WebSearchTool.build(settings, embedBatch, queryRewriter));
                 }
-                case "python_repl" -> throw new ToolkitException(
-                        "python_repl 第一期未迁移：启用即承诺子进程隔离执行的 exec 级语义"
-                                + "（-I 隔离、超时强制 kill、资源限额、输出封顶），"
-                                + "Java 重构第一期不提供该承诺；请从 TOOLKIT_ENABLED 移除"
-                                + "该条目，或等待后续迁移。");
+                case PythonReplTool.NAME -> {
+                    String provider = settings.governance.sandboxProvider;
+                    if (provider == null || provider.isBlank()
+                            || "noop".equalsIgnoreCase(provider.trim())) {
+                        throw new ToolkitException(
+                                "python_repl 需要隔离沙箱：请设置 SANDBOX_PROVIDER=process|docker 后重启；"
+                                        + "SANDBOX_PROVIDER=noop 会拒绝 EXEC 工具");
+                    }
+                    tools.add(new PythonReplTool(settings));
+                }
                 default -> throw new ToolkitException(
                         "unknown TOOLKIT_ENABLED entry '" + name + "'; known toolkit tools: "
                                 + KNOWN_TOOLKIT_NAMES);

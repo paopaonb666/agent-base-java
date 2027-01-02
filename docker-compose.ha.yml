@@ -1,0 +1,217 @@
+# HA / soak deployment: 2 API + 2 run-worker + shared MySQL / Redis / RabbitMQ.
+#
+#   docker compose -f docker-compose.ha.yml up -d --build
+#   docker compose -f docker-compose.ha.yml ps
+#   docker compose -f docker-compose.ha.yml down
+#
+# The project name is pinned to agent-base-ha so this stack can run next to the
+# single-host docker-compose.yml stack without sharing containers or volumes.
+# App secrets and LLM/embedding credentials still come from .env (ignored by
+# git); container-to-container coordinates and HA-specific switches are
+# overridden below. Ports are configurable through HA_* variables and default
+# to non-colliding values.
+name: agent-base-ha
+
+x-app-env: &app-env
+  ENV: ${HA_ENV:-production}
+  CHECKPOINTER_BACKEND: mysql
+  CHECKPOINTER_MYSQL_HOST: mysql
+  CHECKPOINTER_MYSQL_PORT: "3306"
+  CHECKPOINTER_MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_base}
+  CHECKPOINTER_MYSQL_USER: ${MYSQL_USER:-agent}
+  CHECKPOINTER_MYSQL_PASSWORD: ${MYSQL_PASSWORD:-agent}
+  REDIS_ENABLED: "true"
+  REDIS_URL: redis://redis:6379/0
+  RUN_EXECUTION_MODE: queue
+  RUN_QUEUE_URL: amqp://${HA_RABBITMQ_USER:-agentbase}:${HA_RABBITMQ_PASSWORD:-agentbase}@rabbitmq:5672/%2F
+  LOG_QUEUE_URL: amqp://${HA_RABBITMQ_USER:-agentbase}:${HA_RABBITMQ_PASSWORD:-agentbase}@rabbitmq:5672/%2F
+  RUN_HEARTBEAT_SECONDS: ${HA_RUN_HEARTBEAT_SECONDS:-15}
+  RUN_LEASE_SECONDS: ${HA_RUN_LEASE_SECONDS:-60}
+  RUN_REAPER_INTERVAL_SECONDS: ${HA_RUN_REAPER_INTERVAL_SECONDS:-15}
+  RUN_WORKER_CONCURRENCY: ${HA_RUN_WORKER_CONCURRENCY:-2}
+  RATE_LIMIT_ENABLED: ${HA_RATE_LIMIT_ENABLED:-true}
+  RATE_LIMIT_PER_MINUTE: ${HA_RATE_LIMIT_PER_MINUTE:-600}
+  IDEMPOTENCY_ENABLED: ${HA_IDEMPOTENCY_ENABLED:-true}
+  TOOL_APPROVAL_MODE: ${HA_TOOL_APPROVAL_MODE:-off}
+  LOG_JSON: ${HA_LOG_JSON:-true}
+
+x-worker-entrypoint: &worker-entrypoint
+  - java
+  - -Dloader.main=io.github.paopaonb666.agentbase.entrypoints.worker.RunWorkerMain
+  - -cp
+  - /app/agent-base-memory-exec.jar
+  - org.springframework.boot.loader.launch.PropertiesLauncher
+
+x-api-healthcheck: &api-healthcheck
+  test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health | grep -q '\"status\":\"ok\"'"]
+  interval: 15s
+  timeout: 5s
+  retries: 5
+  start_period: 90s
+
+x-infra-depends: &infra-depends
+  mysql:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+
+services:
+  mysql:
+    image: mysql:8.0
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --slow_query_log=1
+      - --long_query_time=0.2
+      - --slow_query_log_file=/var/lib/mysql/slow.log
+      - --server-id=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_base}
+      MYSQL_USER: ${MYSQL_USER:-agent}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-agent}
+    ports:
+      - "${HA_MYSQL_PORT:-13307}:3306"
+    volumes:
+      - ha_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "${HA_REDIS_PORT:-16380}:6379"
+    volumes:
+      - ha_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${HA_RABBITMQ_USER:-agentbase}
+      RABBITMQ_DEFAULT_PASS: ${HA_RABBITMQ_PASSWORD:-agentbase}
+    ports:
+      - "${HA_RABBITMQ_PORT:-5673}:5672"
+      - "${HA_RABBITMQ_MANAGEMENT_PORT:-15673}:15672"
+    volumes:
+      - ha_rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  api1:
+    build: .
+    image: ${HA_IMAGE:-agent-base-java:ha-local}
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+      RUN_INSTANCE_ID: api-1
+    ports:
+      - "${HA_API1_PORT:-18001}:8000"
+    volumes:
+      - ha_app_data:/app/data
+    healthcheck: *api-healthcheck
+    depends_on: *infra-depends
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  api2:
+    build: .
+    image: ${HA_IMAGE:-agent-base-java:ha-local}
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+      RUN_INSTANCE_ID: api-2
+    ports:
+      - "${HA_API2_PORT:-18002}:8000"
+    volumes:
+      - ha_app_data:/app/data
+    healthcheck: *api-healthcheck
+    depends_on: *infra-depends
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  worker1:
+    build: .
+    image: ${HA_IMAGE:-agent-base-java:ha-local}
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+      RUN_INSTANCE_ID: worker-1
+      RUN_WORKER_RELAY_ENABLED: "true"
+      RUN_WORKER_MAINTENANCE_ENABLED: "true"
+      RUN_DRAIN_TIMEOUT_SECONDS: "25"
+    volumes:
+      - ha_app_data:/app/data
+    entrypoint: *worker-entrypoint
+    stop_grace_period: 45s
+    healthcheck:
+      disable: true
+    depends_on: *infra-depends
+    restart: unless-stopped
+
+  worker2:
+    build: .
+    image: ${HA_IMAGE:-agent-base-java:ha-local}
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+      RUN_INSTANCE_ID: worker-2
+      RUN_WORKER_RELAY_ENABLED: "true"
+      RUN_WORKER_MAINTENANCE_ENABLED: "true"
+      RUN_DRAIN_TIMEOUT_SECONDS: "25"
+    volumes:
+      - ha_app_data:/app/data
+    entrypoint: *worker-entrypoint
+    stop_grace_period: 45s
+    healthcheck:
+      disable: true
+    depends_on: *infra-depends
+    restart: unless-stopped
+
+  ui:
+    # 前端可选部署（P0-6）：默认指向 api1 的宿主映射端口；用 HA_UI_API_URL 覆盖。
+    profiles: ["ui"]
+    build:
+      context: ${AGENT_BASE_UI_DIR:-../agent-base-ui}
+      args:
+        NEXT_PUBLIC_API_URL: ${HA_UI_API_URL:-http://localhost:18001}
+        NEXT_PUBLIC_AGENT_MODULE: ${NEXT_PUBLIC_AGENT_MODULE:-chat}
+    image: agent-base-ui:local
+    ports:
+      - "${HA_UI_PORT:-13000}:3000"
+    depends_on:
+      api1:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  ha_mysql_data:
+  ha_redis_data:
+  ha_rabbitmq_data:
+  ha_app_data:

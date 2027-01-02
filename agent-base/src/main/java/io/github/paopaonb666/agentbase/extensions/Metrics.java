@@ -49,7 +49,9 @@ public final class Metrics {
     /** 工具执行结果的封闭枚举（label 不接纳任意字符串，防基数爆炸）。
      * invalid = 参数校验失败短路（#334/#335，工具未执行）。 */
     public static final List<String> TOOL_OUTCOMES =
-            List.of("ok", "timeout", "error", "invalid");
+            List.of("ok", "timeout", "error", "invalid", "policy_denied",
+                    "approval_required", "sandbox_unavailable", "abuse_blocked",
+                    "subagent_denied", "blacklisted", "global_failure_budget");
 
     /** 记忆系统操作的封闭枚举（M6 / WP1 条目 34）。 */
     public static final List<String> MEMORY_OPS = List.of(

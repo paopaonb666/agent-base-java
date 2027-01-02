@@ -1,0 +1,18 @@
+# Gitleaks 配置：默认规则集 + 构建产物/本地密钥文件允许列表。
+# 说明：`.env` 是本地未入库的运行时密钥文件（不入 git），扫描工作树时排除，
+# 避免把真实凭据写入任何报告；源码、脚本、文档与 `.env.example` 均在扫描范围。
+[extend]
+useDefault = true
+
+[allowlist]
+paths = [
+  '''(^|/)target/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)backups/''',
+  '''(^|/)\.git/''',
+  '''(^|/)\.next/''',
+  '''(^|/)playwright-report/''',
+  '''(^|/)__pycache__/''',
+  '''^\.env$''',
+  '''(^|/)\.env$''',
+]

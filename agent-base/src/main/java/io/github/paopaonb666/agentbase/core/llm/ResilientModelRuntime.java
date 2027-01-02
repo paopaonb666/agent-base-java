@@ -184,6 +184,9 @@ public final class ResilientModelRuntime implements ModelRuntime {
                 return message;
             } catch (RuntimeException exc) {
                 lastError = exc;
+                if (LlmErrors.isCancellation(exc) || Thread.currentThread().isInterrupted()) {
+                    throw exc;
+                }
                 if (deltaEmitted.get() || attempt == maxRetries || !LlmErrors.isTransient(exc)
                         || !acquireRetryBudget()) {
                     if (deltaEmitted.get()) {
@@ -221,6 +224,9 @@ public final class ResilientModelRuntime implements ModelRuntime {
                 return message;
             } catch (RuntimeException exc) {
                 lastError = exc;
+                if (LlmErrors.isCancellation(exc) || Thread.currentThread().isInterrupted()) {
+                    throw exc;
+                }
                 if (deltaEmitted.get()) {
                     throw exc; // 候选已下发半截输出：不切下一个（重放=重复输出）
                 }
@@ -245,6 +251,9 @@ public final class ResilientModelRuntime implements ModelRuntime {
                 return message;
             } catch (RuntimeException exc) {
                 lastError = exc;
+                if (LlmErrors.isCancellation(exc) || Thread.currentThread().isInterrupted()) {
+                    throw exc;
+                }
                 if (attempt == maxRetries || !LlmErrors.isTransient(exc)
                         || !acquireRetryBudget()) {
                     break; // 进入 fallback 链（#71）；空链时 lastError 原样抛
@@ -269,6 +278,9 @@ public final class ResilientModelRuntime implements ModelRuntime {
                 return message;
             } catch (RuntimeException exc) {
                 lastError = exc;
+                if (LlmErrors.isCancellation(exc) || Thread.currentThread().isInterrupted()) {
+                    throw exc;
+                }
             }
         }
         if (lastError != primaryFailure && lastError != null) {

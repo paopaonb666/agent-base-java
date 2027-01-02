@@ -5,7 +5,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -22,6 +24,7 @@ class SchemaMigrationsTest {
     private static final class FakeExecutor implements SchemaMigrations.Executor {
         final List<String> appliedSql = new ArrayList<>();
         final Set<String> versions = new LinkedHashSet<>();
+        final Map<String, String> checksums = new LinkedHashMap<>();
         final Set<String> columns = new LinkedHashSet<>();
         final Set<String> indexes = new LinkedHashSet<>();
         int lockAttempts = 0;
@@ -66,6 +69,17 @@ class SchemaMigrationsTest {
         @Override
         public void recordVersion(String table, String id) {
             versions.add(id);
+        }
+
+        @Override
+        public void recordVersion(String table, String id, String checksum) {
+            versions.add(id);
+            checksums.put(id, checksum);
+        }
+
+        @Override
+        public Map<String, String> appliedChecksums(String table) {
+            return Map.copyOf(checksums);
         }
 
         @Override
@@ -194,4 +208,42 @@ class SchemaMigrationsTest {
         // 001 成功已记版本；002 失败未记——修复后重跑只补 002
         assertEquals(Set.of("001_a"), executor.versions);
     }
+
+    @Test
+    void checksumDriftFailsFastWithClearMessage() {
+        FakeExecutor executor = new FakeExecutor();
+        SchemaMigrations.apply("test", executor, MIGRATIONS,
+                LoggerFactory.getLogger(SchemaMigrationsTest.class));
+        String recorded = executor.checksums.get("001_a");
+        List<SchemaMigrations.Migration> drifted = List.of(
+                new SchemaMigrations.Migration("001_a", "第一版（已改动）",
+                        List.of("CREATE INDEX IF NOT EXISTS idx_a_changed ON t (a)")),
+                MIGRATIONS.get(1));
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> SchemaMigrations.apply("test", executor, drifted,
+                        LoggerFactory.getLogger(SchemaMigrationsTest.class)));
+        assertTrue(error.getMessage().contains("checksum mismatch"), error.getMessage());
+        assertTrue(error.getMessage().contains("001_a"), error.getMessage());
+        assertTrue(error.getMessage().contains(recorded), error.getMessage());
+        // 漂移 fail-fast：后续迁移不再执行。
+        assertEquals(Set.of("001_a", "002_b"), executor.versions);
+        assertTrue(executor.appliedSql.stream().noneMatch(s -> s.contains("idx_a_changed")));
+    }
+
+    @Test
+    void failedMigrationRecoversOnRetryWithoutReapplyingEarlierMigrations() {
+        FakeExecutor executor = new FakeExecutor();
+        executor.failNextTimeOn("ADD COLUMN b");
+        assertThrows(IllegalStateException.class,
+                () -> SchemaMigrations.apply("test", executor, MIGRATIONS,
+                        LoggerFactory.getLogger(SchemaMigrationsTest.class)));
+        assertEquals(Set.of("001_a"), executor.versions);
+        executor.failNextTimeOn(null);
+        SchemaMigrations.apply("test", executor, MIGRATIONS,
+                LoggerFactory.getLogger(SchemaMigrationsTest.class));
+        assertEquals(Set.of("001_a", "002_b"), executor.versions);
+        assertEquals(1, executor.appliedSql.stream().filter(s -> s.contains("idx_a")).count());
+        assertTrue(executor.appliedSql.stream().anyMatch(s -> s.contains("idx_b")));
+    }
+
 }

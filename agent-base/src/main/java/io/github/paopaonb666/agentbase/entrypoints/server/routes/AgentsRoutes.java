@@ -37,7 +37,9 @@ import io.github.paopaonb666.agentbase.core.storage.tree.TreeNodes;
 import io.github.paopaonb666.agentbase.core.storage.tree.TreeService;
 import io.github.paopaonb666.agentbase.core.llm.LlmFactory;
 import io.github.paopaonb666.agentbase.core.prompt.PromptComposer;
+import io.github.paopaonb666.agentbase.core.run.LegacyRunRecorder;
 import io.github.paopaonb666.agentbase.core.run.RunConflictException;
+import io.github.paopaonb666.agentbase.core.run.RunKind;
 import io.github.paopaonb666.agentbase.core.run.RunQuotaExceededException;
 import io.github.paopaonb666.agentbase.core.run.RunRecord;
 import io.github.paopaonb666.agentbase.core.run.RunService;
@@ -492,8 +494,17 @@ public class AgentsRoutes {
                 }
             };
         };
+        // 预算预检（P0-5）：打开 SSE / 产生副作用前预占并立即释放一次本轮估算；
+        // ENFORCE 超限直接 HTTP 429 + code=budget_exceeded，不触发 provider 调用。
+        String budgetModel = "fast".equals(profile) && runtime.settings().llmFast.isConfigured()
+                ? runtime.settings().llmFast.model : runtime.settings().llm.model;
+        double budgetTokenFactor = view.llm() == null ? 1.0 : view.llm().tokenFactor();
+        io.github.paopaonb666.agentbase.core.governance.BudgetHooks.preflight(
+                messagesInput, budgetTokenFactor, budgetModel);
         return startStream(graph, messagesInput, inputExtra, config, userThreadId, userId, module,
-                response, effectiveAttachments.isEmpty() ? null : effectiveAttachments, treeHooks);
+                response, effectiveAttachments.isEmpty() ? null : effectiveAttachments, treeHooks,
+                new LegacyRunSpec(mode, profile, RunKind.INVOKE, null,
+                        rawMessage, effectiveAttachments, body.parentNodeId(), regenerate));
     }
 
     /** 记忆上下文段的安全求值：异常降级 null（不打断其余段）。 */
@@ -788,12 +799,28 @@ public class AgentsRoutes {
     /** 全参形态（ADR-013）：{@code treeHooks} 在闸门通过后调用一次——产出
      * 树回写钩子（在记忆 capture 之前跑；两个钩子各自失败安全、互不影响；
      * SSE 收尾路径不因钩子阻塞）。null 或返回 null = 无树面（旧语义）。 */
+    private record LegacyRunSpec(String mode, String profile, RunKind kind, String resumeOf,
+                                 String message, List<String> attachments,
+                                 String parentNodeId, boolean regenerate) {
+    }
+
     private SseEmitter startStream(CompiledGraph graph, List<ChatMessage> messagesInput,
                                    Map<String, Object> extra, RunConfig config,
                                    String userThreadId, String userId, String module,
                                    jakarta.servlet.http.HttpServletResponse response,
                                    List<String> attachmentFileIds,
                                    java.util.function.Supplier<Runnable> treeHooks) {
+        return startStream(graph, messagesInput, extra, config, userThreadId, userId, module,
+                response, attachmentFileIds, treeHooks, null);
+    }
+
+    private SseEmitter startStream(CompiledGraph graph, List<ChatMessage> messagesInput,
+                                   Map<String, Object> extra, RunConfig config,
+                                   String userThreadId, String userId, String module,
+                                   jakarta.servlet.http.HttpServletResponse response,
+                                   List<String> attachmentFileIds,
+                                   java.util.function.Supplier<Runnable> treeHooks,
+                                   LegacyRunSpec runSpec) {
         // SSE 代理头（对应 Python sse.py _SSE_HEADERS 挂在 StreamingResponse
         // 上）：no-cache 防中间层缓存事件流；X-Accel-Buffering 关掉 nginx 的
         // proxy_buffering——缺了它 delta 会被缓冲到流结束才一次性下发。
@@ -893,16 +920,36 @@ public class AgentsRoutes {
             } catch (IllegalStateException e) {
                 throw new HttpError(404, ErrorCode.NOT_FOUND, "线程不存在：" + userThreadId);
             }
+            // 旧对话流 run 账本桥接：真实落 runs/run_inputs/run_events/usage，
+            // 使 /v1/runs 查询、回放、诊断与分叉覆盖 invoke/resume/continue。
+            LegacyRunRecorder recorder = null;
+            if (runSpec != null && runtime.runStore() != null) {
+                try {
+                    recorder = LegacyRunRecorder.start(runtime.runStore(), runtime.settings(),
+                            userId, module, graph.name(), config.threadId(),
+                            runSpec.mode(), runSpec.profile(), runSpec.kind(), runSpec.resumeOf(),
+                            runSpec.message(), runSpec.attachments(), runSpec.parentNodeId(),
+                            runSpec.regenerate());
+                } catch (RuntimeException e) {
+                    LOG.warn("legacy run 记录创建失败（对话继续，回放/分叉不可用）：{}", e.toString());
+                }
+            }
             // R1-F7：SSE emitter 可选超时（0 = 关闭，行为不变）——半开连接
             // （无 RST）不再无限占 #79 闸门额度。秒 → 毫秒：先升 long 再乘
             // （int * 1000L，溢出不进门）。
             try {
                 SseEmitter emitter = SseStreams.open(graph, messagesInput, effectiveExtra, config, userThreadId,
                         onComplete, runGate::exit, runtime.settings().agentSseTimeoutSeconds * 1000L,
-                        runtime.redis());
+                        runtime.redis(), recorder);
                 opened = true;
                 return emitter;
             } catch (RuntimeException e) {
+                if (recorder != null) {
+                    try {
+                        recorder.complete(Events.RunTermination.INTERNAL_ERROR, e, List.of());
+                    } catch (Exception ignored) {
+                    }
+                }
                 RunRegistry.unregister(config.threadId(), preRegistered);
                 throw e;
             }
@@ -1510,10 +1557,25 @@ public class AgentsRoutes {
                         // 自弃（含锁等待超时）：下轮物化自愈。
                     }
                 };
+        RunRecord pausedRun = null;
+        var runStoreForResume = runtime.runStore();
+        if (runStoreForResume != null) {
+            List<RunRecord> runs = runStoreForResume.listRunsByThread(fullThreadId);
+            for (int i = runs.size() - 1; i >= 0; i--) {
+                if (runs.get(i).status() == RunStatus.PAUSED) {
+                    pausedRun = runs.get(i);
+                    break;
+                }
+            }
+        }
         return startStream(graph, List.of(), java.util.Map.of(),
                 new RunConfig(fullThreadId, userId, runtime.settings().agentRecursionLimit,
                         entryOverride),
-                threadId, userId, module, response, null, resumeTreeHooks);
+                threadId, userId, module, response, null, resumeTreeHooks,
+                new LegacyRunSpec(pausedRun == null ? "chat" : pausedRun.mode(),
+                        pausedRun == null ? "main" : pausedRun.profile(),
+                        RunKind.RESUME, pausedRun == null ? null : pausedRun.runId(),
+                        "", List.of(), null, false));
     }
 
     // ── POST /{module}/threads/{thread_id}/continue：断点续跑（ADR-014）──
@@ -1589,7 +1651,9 @@ public class AgentsRoutes {
                     }
                 };
         return startStream(graph, List.of(), extra, config, threadId, userId, module,
-                response, null, continueTreeHooks);
+                response, null, continueTreeHooks,
+                new LegacyRunSpec("chat", "main", RunKind.CONTINUE, null,
+                        "", List.of(), null, false));
     }
 
     // ── POST /{module}/threads/{thread_id}/approvals/{call_id}：审批决定 ─

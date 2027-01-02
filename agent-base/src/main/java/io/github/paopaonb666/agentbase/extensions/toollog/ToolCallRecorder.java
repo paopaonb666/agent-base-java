@@ -54,6 +54,29 @@ public interface ToolCallRecorder {
         return 0;
     }
 
+    /** W11：按 run 查询工具调用审计（时间升序；limit/offset 从最新一端翻页）。 */
+    default List<Map<String, Object>> listForRun(String runId, int limit, int offset) {
+        return List.of();
+    }
+
+    /** W11：按 call_id 精确查询一条工具调用审计。 */
+    default java.util.Optional<Map<String, Object>> findByCallId(String callId) {
+        return java.util.Optional.empty();
+    }
+
+    /** W11：按 run 导出 JSONL（无记录返回空串）。 */
+    default String exportJsonl(String runId) {
+        StringBuilder sb = new StringBuilder();
+        for (Map<String, Object> row : listForRun(runId, 10000, 0)) {
+            try {
+                sb.append(new com.fasterxml.jackson.databind.ObjectMapper()
+                        .writeValueAsString(row)).append('\n');
+            } catch (Exception ignored) {
+            }
+        }
+        return sb.toString();
+    }
+
     /** 释放后台资源（写线程/连接）；默认无操作。 */
     default void close() {}
 }

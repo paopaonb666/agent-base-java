@@ -88,6 +88,8 @@ jobs:
 
   publish:
     needs: verify
+    # 9A：默认 dry-run（不实际推 Central）；仓库变量 RELEASE_PUBLISH_ENABLED=true 才发布。
+    if: needs.verify.result == 'success' && vars.RELEASE_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -120,6 +122,7 @@ jobs:
   confirm:
     # 发布后匿名消费者确认：Central 制品不可撤回；失败只能升版本（如 0.6.1）。
     needs: [verify, publish]
+    if: vars.RELEASE_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

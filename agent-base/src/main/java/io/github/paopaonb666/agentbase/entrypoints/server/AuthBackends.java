@@ -55,6 +55,17 @@ public final class AuthBackends {
         /** @param headers 请求头视图（大小写不敏感由调用方保证） */
         String authenticate(String userIdHeader, String sigHeader, String timestampHeader,
                             String nonceHeader, Settings settings);
+
+        /** 解析完整身份（租户/角色/作用域）；旧实现默认单租户 user 身份。 */
+        default io.github.paopaonb666.agentbase.core.security.Identity resolve(
+                String userIdHeader, String sigHeader, String timestampHeader,
+                String nonceHeader, Settings settings) {
+            String userId = authenticate(userIdHeader, sigHeader, timestampHeader, nonceHeader, settings);
+            String tenant = settings == null ? "default" : settings.governance.tenantDefault;
+            return new io.github.paopaonb666.agentbase.core.security.Identity(
+                    tenant, userId, java.util.Set.of("user"), java.util.Set.of(),
+                    settings == null ? "hmac" : settings.governance.authMode);
+        }
     }
 
     /**
@@ -295,6 +306,17 @@ public final class AuthBackends {
             return evictionCount.get();
         }
 
+        @Override
+        public io.github.paopaonb666.agentbase.core.security.Identity resolve(
+                String userIdHeader, String sigHeader, String timestampHeader,
+                String nonceHeader, Settings settings) {
+            String userId = authenticate(userIdHeader, sigHeader, timestampHeader, nonceHeader, settings);
+            String tenant = settings == null || settings.governance.tenantDefault.isBlank()
+                    ? "default" : settings.governance.tenantDefault;
+            return new io.github.paopaonb666.agentbase.core.security.Identity(
+                    tenant, userId, java.util.Set.of("user"), java.util.Set.of(), "hmac");
+        }
+
         /** HMAC-SHA256 hex 小写（与 Python hmac.new(...).hexdigest() 一致）。 */
         public static String hmacSha256Hex(String secret, String message) {
             try {
@@ -309,6 +331,100 @@ public final class AuthBackends {
             } catch (Exception e) {
                 throw new IllegalStateException("HMAC-SHA256 不可用", e);
             }
+        }
+    }
+
+    /**
+     * API Key 认证：AUTH_MODE=api_key；配置 AUTH_API_KEYS JSON：
+     * {"<key>":{"tenant_id":"t","user_id":"u","roles":["user"]}} 或数组形式。
+     * 客户端通过 Authorization: Bearer / X-API-Key 发送，由 IdentityFilter 提取。
+     */
+    public static final class ApiKeyAuth implements AuthBackend {
+
+        private record KeyEntry(String key, String tenantId, String userId, java.util.Set<String> roles) {}
+
+        private final java.util.List<KeyEntry> entries;
+
+        public ApiKeyAuth(Settings settings) {
+            this.entries = parse(settings == null ? "" : settings.governance.apiKeysJson);
+        }
+
+        public ApiKeyAuth(String apiKeysJson) {
+            this.entries = parse(apiKeysJson);
+        }
+
+        private static java.util.List<KeyEntry> parse(String json) {
+            if (json == null || json.isBlank()) {
+                return java.util.List.of();
+            }
+            try {
+                com.fasterxml.jackson.databind.JsonNode root =
+                        new com.fasterxml.jackson.databind.ObjectMapper().readTree(json);
+                java.util.List<KeyEntry> out = new java.util.ArrayList<>();
+                if (root.isObject()) {
+                    root.fields().forEachRemaining(e -> {
+                        var n = e.getValue();
+                        java.util.Set<String> roles = new java.util.LinkedHashSet<>();
+                        if (n.has("roles") && n.get("roles").isArray()) {
+                            n.get("roles").forEach(r -> roles.add(r.asText()));
+                        }
+                        out.add(new KeyEntry(e.getKey(), n.path("tenant_id").asText("default"),
+                                n.path("user_id").asText("default"), roles));
+                    });
+                } else if (root.isArray()) {
+                    for (var n : root) {
+                        java.util.Set<String> roles = new java.util.LinkedHashSet<>();
+                        if (n.has("roles") && n.get("roles").isArray()) {
+                            n.get("roles").forEach(r -> roles.add(r.asText()));
+                        }
+                        out.add(new KeyEntry(n.path("key").asText(""),
+                                n.path("tenant_id").asText("default"),
+                                n.path("user_id").asText("default"), roles));
+                    }
+                }
+                return java.util.List.copyOf(out);
+            } catch (Exception e) {
+                throw new IllegalArgumentException("AUTH_API_KEYS 非法: " + e.getMessage(), e);
+            }
+        }
+
+        private KeyEntry lookup(String key) {
+            if (key == null || key.isBlank()) {
+                return null;
+            }
+            KeyEntry matched = null;
+            for (KeyEntry entry : entries) {
+                if (java.security.MessageDigest.isEqual(
+                        entry.key().getBytes(StandardCharsets.UTF_8),
+                        key.getBytes(StandardCharsets.UTF_8))) {
+                    matched = entry;
+                }
+            }
+            return matched;
+        }
+
+        @Override
+        public String authenticate(String userIdHeader, String sigHeader, String timestampHeader,
+                                   String nonceHeader, Settings settings) {
+            String key = sigHeader != null && !sigHeader.isBlank() ? sigHeader : userIdHeader;
+            KeyEntry entry = lookup(key);
+            if (entry == null) {
+                throw new HttpError(401, ErrorCode.UNAUTHORIZED, "API Key 缺失或无效");
+            }
+            return entry.userId();
+        }
+
+        @Override
+        public io.github.paopaonb666.agentbase.core.security.Identity resolve(
+                String userIdHeader, String sigHeader, String timestampHeader,
+                String nonceHeader, Settings settings) {
+            String key = sigHeader != null && !sigHeader.isBlank() ? sigHeader : userIdHeader;
+            KeyEntry entry = lookup(key);
+            if (entry == null) {
+                throw new HttpError(401, ErrorCode.UNAUTHORIZED, "API Key 缺失或无效");
+            }
+            return new io.github.paopaonb666.agentbase.core.security.Identity(
+                    entry.tenantId(), entry.userId(), entry.roles(), java.util.Set.of(), "api_key");
         }
     }
 }

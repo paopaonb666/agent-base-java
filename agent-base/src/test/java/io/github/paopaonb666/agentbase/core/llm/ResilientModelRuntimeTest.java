@@ -322,6 +322,31 @@ class ResilientModelRuntimeTest {
     }
 
     @Test
+    void interruptionIsNotRetriedOrFallenBack() {
+        // SSE 客户端停止生成 → 生产者线程中断 → LangChain4jRuntime 把
+        // InterruptedException 包成 IllegalStateException；取消不是 provider
+        // 故障，不得重试或切 fallback（否则取消后仍发真实 LLM 调用）。
+        RuntimeException interrupted = new IllegalStateException(
+                "llm 流等待被中断", new InterruptedException("stop"));
+        CountingRuntime primary = new CountingRuntime(null, interrupted);
+        CountingRuntime backup = new CountingRuntime(AiMessage.from("ok"), null);
+        ResilientModelRuntime chain = new ResilientModelRuntime(primary,
+                List.of(backup), 2, 4, 0.0, 60, 20);
+        assertThrows(IllegalStateException.class,
+                () -> chain.stream(oneMessage(), List.of(), delta -> {}));
+        assertEquals(1, primary.invocations(), "取消中断不得重试");
+        assertEquals(0, backup.invocations(), "取消中断不得切 fallback");
+
+        CountingRuntime primary2 = new CountingRuntime(null, interrupted);
+        CountingRuntime backup2 = new CountingRuntime(AiMessage.from("ok"), null);
+        ResilientModelRuntime chain2 = new ResilientModelRuntime(primary2,
+                List.of(backup2), 2, 4, 0.0, 60, 20);
+        assertThrows(IllegalStateException.class, () -> chain2.invoke(oneMessage()));
+        assertEquals(1, primary2.invocations(), "取消中断不得重试（invoke）");
+        assertEquals(0, backup2.invocations(), "取消中断不得切 fallback（invoke）");
+    }
+
+    @Test
     void lateDeltaFromAbortedStreamDoesNotLeakIntoSse() throws Exception {
         // A-3（审查 P2-3）端到端：主力静默断流（零 delta）→ idle 看门狗上抛
         // → 正确切 fallback；provider 恢复发流后的迟到 delta 不得经 guarded

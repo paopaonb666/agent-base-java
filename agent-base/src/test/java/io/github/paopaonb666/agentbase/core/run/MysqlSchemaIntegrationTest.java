@@ -27,6 +27,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** 真 MySQL 8 迁移测试：0013/0014 全列/索引、GET_LOCK 并发双实例、information_schema 条件 DDL。 */
 class MysqlSchemaIntegrationTest {
 
+    private static final String ALL_MIGRATIONS = "0011_drop_cost_usage,0012_middleware_tables,"
+            + "0013_run_engine,0014_usage_ledger,0015_run_inputs,0016_governance_tables,"
+            + "0017_tenant_agent_runs,0018_tool_audit";
+
     @BeforeEach
     void cleanDatabase() throws Exception {
         MysqlTestSupport.assumeAvailable();
@@ -84,8 +88,7 @@ class MysqlSchemaIntegrationTest {
         assertEquals(List.of("status", "available_at"),
                 indexColumns("outbox_events", "idx_outbox_available"));
 
-        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger,0015_run_inputs",
-                versions());
+        assertEquals(ALL_MIGRATIONS, versions());
     }
 
     @Test
@@ -106,8 +109,7 @@ class MysqlSchemaIntegrationTest {
         assertTrue(columnsOf("outbox_events").contains("claimed_by"));
         assertTrue(indexesOf("outbox_events").contains("idx_outbox_available"));
         assertTrue(columnsOf("usage_records").contains("attempt"));
-        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger,0015_run_inputs",
-                versions());
+        assertEquals(ALL_MIGRATIONS, versions());
     }
 
     @Test
@@ -140,9 +142,8 @@ class MysqlSchemaIntegrationTest {
         } finally {
             pool.shutdownNow();
         }
-        assertEquals(5L, MysqlTestSupport.queryLong("SELECT COUNT(*) FROM core_schema_versions"));
-        assertEquals("0011_drop_cost_usage,0012_middleware_tables,0013_run_engine,0014_usage_ledger,0015_run_inputs",
-                versions());
+        assertEquals(8L, MysqlTestSupport.queryLong("SELECT COUNT(*) FROM core_schema_versions"));
+        assertEquals(ALL_MIGRATIONS, versions());
         assertTrue(MysqlTestSupport.tableExists("runs"));
     }
 

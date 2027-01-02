@@ -58,7 +58,9 @@ public final class RunExecutor {
         LeaseGuard.bind(guard);
         heartbeat.start();
         try {
-            RunConfig config = new RunConfig(run.threadId(), run.userId(), recursionLimit, null);
+            RunConfig config = new RunConfig(run.threadId(), run.userId(), recursionLimit, null,
+                    run.tenantId(), run.parentRunId(), run.rootRunId(), run.agentId(),
+                    java.util.Set.of(), 0L);
             CompiledGraph.RunOutcome outcome = graph.streamWithTermination(input, config,
                     collector, execCtx);
             if (execCtx.leaseLost()) {

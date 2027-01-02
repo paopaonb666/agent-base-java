@@ -75,7 +75,7 @@ class RabbitMqPublisherTest {
                 "not-json"));
         ArgumentCaptor<AMQP.BasicProperties> props = ArgumentCaptor.forClass(AMQP.BasicProperties.class);
         ArgumentCaptor<byte[]> bodies = ArgumentCaptor.forClass(byte[].class);
-        verify(f.channel, times(2)).basicPublish(eq("agent-base.logs"), eq("app"), eq(false),
+        verify(f.channel, times(2)).basicPublish(eq("agent-base.logs"), eq("app"), eq(true),
                 props.capture(), bodies.capture());
         verify(f.channel, times(2)).waitForConfirmsOrDie(5000L);
         AMQP.BasicProperties first = props.getAllValues().get(0);

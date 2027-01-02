@@ -30,11 +30,11 @@ class ServerConfigurationCorsTest {
 
         new ServerConfiguration().corsConfigurer(new Settings()).addCorsMappings(registry);
 
-        verify(registration).allowedMethods("GET", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS");
+        verify(registration).allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS");
         // #227：暴露给前端消费面的响应头（限流/闸门 429 与忙 409 都带
         // Retry-After；X-Request-ID 用于排障关联）。
         verify(registration).allowedHeaders("Authorization", "Content-Type", "Accept",
-                "X-Request-ID", "X-User-Id", "X-User-Sig",
+                "X-Request-ID", "X-User-Id", "X-User-Sig", "X-Tenant-Id",
                 "X-User-Timestamp", "X-User-Nonce", "Idempotency-Key",
                 "Last-Event-ID");
         verify(registration).exposedHeaders("X-Request-ID", "Retry-After");

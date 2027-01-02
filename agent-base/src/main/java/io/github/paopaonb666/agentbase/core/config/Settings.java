@@ -43,8 +43,8 @@ public final class Settings {
 
     // ── 合法取值集合（与 Python 侧常量一一对应） ──────────────────────
 
-    /** 基座知道如何装配的 openai 兼容 provider（仅用于防止配置拼写错误）。 */
-    public static final Set<String> KNOWN_PROVIDERS = Set.of("deepseek", "zhipu", "openai-compatible");
+    /** 基座知道如何装配的 provider：OpenAI 兼容（deepseek/zhipu/openai/…）与原生协议适配（anthropic/gemini）。 */
+    public static final Set<String> KNOWN_PROVIDERS = Set.of("deepseek", "zhipu", "openai", "openai-compatible", "moonshot", "qwen", "siliconflow", "anthropic", "gemini");
     /** 基座识别的 checkpointer 后端。 */
     public static final Set<String> KNOWN_CHECKPOINTER_BACKENDS = Set.of("memory", "mysql");
     /**
@@ -60,8 +60,10 @@ public final class Settings {
      * （{@code pip install 'agent-base[search]'}），Java 配它会在启动时
      * 显式报错而不是构建途中炸出「第一期未迁移」。
      */
-    public static final Set<String> KNOWN_SEARCH_ENGINES = Set.of("tavily");
+    public static final Set<String> KNOWN_SEARCH_ENGINES = Set.of("tavily", "searxng", "duckduckgo");
     public static final Set<String> KNOWN_ENVIRONMENTS = Set.of("development", "production");
+    /** 沙箱实现白名单（P1-3）：noop=拒绝 EXEC，process=best-effort 子进程，docker=容器隔离。 */
+    public static final Set<String> KNOWN_SANDBOX_PROVIDERS = Set.of("noop", "process", "docker");
     /** 基座知道如何装配的日志外送队列后端（ADR-015）。 */
     public static final Set<String> KNOWN_LOG_QUEUE_BACKENDS = Set.of("rabbitmq");
     /** 异步任务队列（WP3）允许的后端与任务类型。 */
@@ -160,6 +162,7 @@ public final class Settings {
     public final MysqlPoolSettings mysqlPool = new MysqlPoolSettings();
     public final McpSettings mcp = new McpSettings();
     public final RedisSettings redis = new RedisSettings();
+    public final GovernanceSettings governance = new GovernanceSettings();
 
     // ── 配置节 ───────────────────────────────────────────────────────
 
@@ -363,6 +366,8 @@ public final class Settings {
         public boolean queryRewriteEnabled = false;
         /** 改写变体数上限（1..4；原查询恒在）。 */
         public int queryRewriteVariants = 2;
+        public String searxngBaseUrl = "";
+        public String searxngApiKey = "";
     }
 
     /** 文档解析（tools/parsing）配置节：env 前缀 {@code DOC_PARSE_}。 */
@@ -537,6 +542,9 @@ public final class Settings {
          * MemoryContext.pack 既有收缩序不变）。
          */
         public int contextBudgetInjectionTokens = 0;
+        public int extractMaxAttempts = 2;
+        public double extractTimeoutSeconds = 30.0;
+        public String extractFallback = "none";
     }
 
     /** planner 模块的预算与防护（M9）：env 前缀 {@code PLANNER_}。 */
@@ -547,6 +555,7 @@ public final class Settings {
         public int subtaskToolRounds = 8;
         /** 重规划预算：耗尽后走 best-effort synthesize。 */
         public int maxReplans = 2;
+        public boolean replanOnVerdictFail = true;
         /** 空输出门的最小摘要长度门槛；0 = 只拦空白输出。 */
         public int minSummaryChars = 0;
         /**
@@ -652,6 +661,15 @@ public final class Settings {
         public boolean logJson = false;
         /** /health 是否真实探测 LLM 端点可达性（会打真实网络，默认关闭）。 */
         public boolean healthProbeModel = false;
+        /** 模型探活超时（毫秒，默认 3000，与历史固定 3s 兼容）。 */
+        public int healthProbeModelTimeoutMs = 3000;
+        /** 模型探活异常后的重试次数（默认 0 = 不重试，兼容历史行为）。 */
+        public int healthProbeModelRetries = 0;
+        /**
+         * 外部模型依赖与核心 readiness 分离开关：true 时 components.model 仍如实
+         * 报告状态，但不把整体 /health status 拖成 degraded（默认 false 兼容监控）。
+         */
+        public boolean healthProbeModelSoft = false;
         /** /metrics 的 Bearer 鉴权令牌（WP4 条目 119）：为空 = 不鉴权。 */
         public Secret metricsToken = Secret.of("");
         /** 慢请求告警阈值（秒，WP4 条目 115）：仅对非 SSE 响应生效。 */
@@ -936,6 +954,49 @@ public final class Settings {
         public int snapshotTtlSeconds = 86400;
     }
 
+    /** 治理/安全/预算/沙箱配置节（W7–W12 扩展；默认值向后兼容）。 */
+    public static final class GovernanceSettings {
+        public String authMode = "hmac";
+        public String apiKeysJson = "";
+        public String jwtJwksUrl = "";
+        public String jwtIssuer = "";
+        public String jwtAudience = "";
+        public String jwtSecret = "";
+        public String rolePermissionsJson = "";
+        public String tenantDefault = "default";
+        public String piiRedactionMode = "log";
+        public String toolPolicyMode = "enforce";
+        public String toolPolicyRulesJson = "";
+        public String toolTrustMode = "mark";
+        public String promptInjectionMode = "warn";
+        public int toolMaxCallsPerRun = 64;
+        public int toolMaxCallsPerMinute = 60;
+        public int toolMaxResultBytes = 100000;
+        public String sandboxProvider = "noop";
+        public String sandboxDockerImage = "python:3.12-alpine";
+        public double sandboxTimeoutSeconds = 30.0;
+        public int sandboxMemoryMb = 256;
+        public double sandboxCpus = 1.0;
+        public boolean sandboxNetwork = false;
+        public boolean auditEnabled = true;
+        public int auditRetentionDays = 90;
+        public int approvalTtlSeconds = 600;
+        public String budgetEnforcement = "enforce";
+        public String budgetDefaultPeriod = "month";
+        public double budgetDefaultLimitUsd = 0.0;
+        public int budgetReservationTtlSeconds = 300;
+        public String llmPricingJson = "";
+        public String llmTokenizer = "auto";
+        public int llmOutputReserveTokens = 4096;
+        public double llmContextSafetyRatio = 1.0;
+        public String llmCircuitStateStore = "local";
+        public boolean debugReplayEnabled = false;
+        public boolean supervisorDurableSubagents = false;
+        public int supervisorMaxParallelSubagents = 2;
+        public int supervisorAgentTimeoutSeconds = 120;
+        public boolean toolArgRepairLlm = false;
+    }
+
     // ── 加载 ─────────────────────────────────────────────────────────
 
     /** 从 overrides + 环境变量 + 工作目录 .env 加载并校验（默认路径）。 */
@@ -1137,20 +1198,42 @@ public final class Settings {
      * 覆盖。对应 Python {@code _EXACT_KEY_SECTIONS}。
      */
     private static final Map<String, Map.Entry<String, String>> EXACT_KEY_SECTIONS = Map.of(
-            "llm_health_probe_model", Map.entry("observability", "health_probe_model"));
+            "llm_health_probe_model", Map.entry("observability", "health_probe_model"),
+            "health_probe_model_timeout_ms", Map.entry("observability", "health_probe_model_timeout_ms"),
+            "health_probe_model_retries", Map.entry("observability", "health_probe_model_retries"),
+            "health_probe_model_soft", Map.entry("observability", "health_probe_model_soft"));
 
     /** 全部配置节名（F1/F7 精确节名与点号键归位的判定集）。 */
     private static final Set<String> SECTION_NAMES = Set.of(
             "llm", "llm_fast", "mcp", "checkpointer", "redis", "toolkit", "search",
             "doc_parse", "scheduler", "memory", "planner", "miner", "task_routing",
             "observability", "retention", "log_queue", "rate_limit", "idempotency",
-            "task_queue", "run", "usage", "mysql_pool");
+            "task_queue", "run", "usage", "mysql_pool", "governance");
 
     static Map<String, Map<String, String>> liftLegacyFlatFields(Map<String, String> data) {
         // 有序：前缀匹配按声明顺序（llm_fast_ 先于 llm_）。
         List<Map.Entry<String, String>> prefixes = List.of(
                 Map.entry("llm_fast_", "llm_fast"),
+                Map.entry("llm_pricing_", "governance"),
+                Map.entry("llm_tokenizer", "governance"),
+                Map.entry("llm_output_reserve_tokens", "governance"),
+                Map.entry("llm_context_safety_ratio", "governance"),
+                Map.entry("llm_circuit_state_store", "governance"),
                 Map.entry("llm_", "llm"),
+                Map.entry("auth_", "governance"),
+                Map.entry("pii_", "governance"),
+                Map.entry("tool_policy_", "governance"),
+                Map.entry("tool_result_trust_", "governance"),
+                Map.entry("prompt_injection_", "governance"),
+                Map.entry("tool_max_calls_", "governance"),
+                Map.entry("tool_max_result_bytes", "governance"),
+                Map.entry("tool_arg_repair_llm", "governance"),
+                Map.entry("sandbox_", "governance"),
+                Map.entry("audit_", "governance"),
+                Map.entry("approval_", "governance"),
+                Map.entry("budget_", "governance"),
+                Map.entry("debug_replay_", "governance"),
+                Map.entry("supervisor_", "governance"),
                 Map.entry("mcp_", "mcp"),
                 Map.entry("redis_", "redis"),
                 Map.entry("checkpointer_", "checkpointer"),
@@ -1162,6 +1245,7 @@ public final class Settings {
                 Map.entry("tool_approval_timeout_seconds", "toolkit"),
                 Map.entry("tool_result_spill_threshold", "toolkit"),
                 Map.entry("tool_", "toolkit"),
+                Map.entry("searxng_", "search"),
                 Map.entry("search_", "search"),
                 Map.entry("tavily_api_key", "search"),
                 Map.entry("doc_parse_", "doc_parse"),
@@ -1186,6 +1270,22 @@ public final class Settings {
                 Map.entry("langsmith_api_key", "observability"));
         // TOOL_*/观测整键迁移到节内的新名字。
         Map<String, String> sectionInner = Map.ofEntries(
+                Map.entry("tool_policy_mode", "policy_mode"),
+                Map.entry("tool_policy_rules_json", "policy_rules_json"),
+                Map.entry("tool_result_trust_mode", "trust_mode"),
+                Map.entry("prompt_injection_mode", "injection_mode"),
+                Map.entry("tool_max_calls_per_run", "max_calls_per_run"),
+                Map.entry("tool_max_calls_per_minute", "max_calls_per_minute"),
+                Map.entry("tool_max_result_bytes", "max_result_bytes"),
+                Map.entry("tool_arg_repair_llm", "arg_repair_llm"),
+                Map.entry("llm_pricing_json", "pricing_json"),
+                Map.entry("llm_tokenizer", "tokenizer"),
+                Map.entry("llm_output_reserve_tokens", "output_reserve_tokens"),
+                Map.entry("llm_context_safety_ratio", "context_safety_ratio"),
+                Map.entry("llm_circuit_state_store", "circuit_state_store"),
+                Map.entry("debug_replay_enabled", "replay_enabled"),
+                Map.entry("searxng_base_url", "searxng_base_url"),
+                Map.entry("searxng_api_key", "searxng_api_key"),
                 Map.entry("tool_timeout_seconds", "timeout_seconds"),
                 Map.entry("tool_call_log_enabled", "call_log_enabled"),
                 Map.entry("tool_result_untrusted_marker", "tool_result_untrusted_marker"),
@@ -1340,6 +1440,7 @@ public final class Settings {
                 case "mysql_pool" -> applyMysqlPool(s, vals);
                 case "mcp" -> applyMcp(s, vals);
                 case "redis" -> applyRedis(s, vals);
+                case "governance" -> applyGovernance(s, vals);
                 default -> { /* 未知节忽略（extra=ignore） */ }
             }
         }
@@ -1903,6 +2004,8 @@ public final class Settings {
             }
             t.cacheTtlSeconds = value;
         }
+        if (v.containsKey("searxng_base_url")) t.searxngBaseUrl = v.get("searxng_base_url");
+        if (v.containsKey("searxng_api_key")) t.searxngApiKey = v.get("searxng_api_key");
         if (v.containsKey("ddgs_backend")) {
             // 幽灵配置收口（#104←#132/#276）：Java 侧无 ddgs 引擎，该键是
             // Python 专属——不再解析成死字段，WARN 提示即可（Python 部署
@@ -1911,6 +2014,49 @@ public final class Settings {
                     + "Java 侧只实现 tavily，该键被忽略；Java 侧搜索引擎清单见 "
                     + "SEARCH_ENGINE_PRIORITY（tavily）");
         }
+    }
+
+    private static void applyGovernance(Settings s, Map<String, String> v) {
+        GovernanceSettings g = s.governance;
+        if (v.containsKey("mode")) g.authMode = requireStr("auth_mode", v.get("mode"));
+        if (v.containsKey("api_keys")) g.apiKeysJson = requireStr("api_keys", v.get("api_keys"));
+        if (v.containsKey("jwt_jwks_url")) g.jwtJwksUrl = requireStr("jwt_jwks_url", v.get("jwt_jwks_url"));
+        if (v.containsKey("jwt_issuer")) g.jwtIssuer = requireStr("jwt_issuer", v.get("jwt_issuer"));
+        if (v.containsKey("jwt_audience")) g.jwtAudience = requireStr("jwt_audience", v.get("jwt_audience"));
+        if (v.containsKey("jwt_secret")) g.jwtSecret = requireStr("jwt_secret", v.get("jwt_secret"));
+        if (v.containsKey("role_permissions_json")) g.rolePermissionsJson = requireStr("role_permissions_json", v.get("role_permissions_json"));
+        if (v.containsKey("tenant_default")) g.tenantDefault = requireStr("tenant_default", v.get("tenant_default"));
+        if (v.containsKey("redaction_mode")) g.piiRedactionMode = requireStr("pii_redaction_mode", v.get("redaction_mode"));
+        if (v.containsKey("policy_mode")) g.toolPolicyMode = requireStr("tool_policy_mode", v.get("policy_mode"));
+        if (v.containsKey("policy_rules_json")) g.toolPolicyRulesJson = requireStr("tool_policy_rules_json", v.get("policy_rules_json"));
+        if (v.containsKey("trust_mode")) g.toolTrustMode = requireStr("tool_trust_mode", v.get("trust_mode"));
+        if (v.containsKey("injection_mode")) g.promptInjectionMode = requireStr("prompt_injection_mode", v.get("injection_mode"));
+        if (v.containsKey("max_calls_per_run")) g.toolMaxCallsPerRun = requireInt("tool_max_calls_per_run", v.get("max_calls_per_run"));
+        if (v.containsKey("max_calls_per_minute")) g.toolMaxCallsPerMinute = requireInt("tool_max_calls_per_minute", v.get("max_calls_per_minute"));
+        if (v.containsKey("max_result_bytes")) g.toolMaxResultBytes = requireInt("tool_max_result_bytes", v.get("max_result_bytes"));
+        if (v.containsKey("provider")) g.sandboxProvider = requireStr("sandbox_provider", v.get("provider"));
+        if (v.containsKey("docker_image")) g.sandboxDockerImage = requireStr("sandbox_docker_image", v.get("docker_image"));
+        if (v.containsKey("timeout_seconds")) g.sandboxTimeoutSeconds = requireFloat("sandbox_timeout_seconds", v.get("timeout_seconds"));
+        if (v.containsKey("memory_mb")) g.sandboxMemoryMb = requireInt("sandbox_memory_mb", v.get("memory_mb"));
+        if (v.containsKey("cpus")) g.sandboxCpus = requireFloat("sandbox_cpus", v.get("cpus"));
+        if (v.containsKey("network")) g.sandboxNetwork = requireBool("sandbox_network", v.get("network"));
+        if (v.containsKey("enabled")) g.auditEnabled = requireBool("audit_enabled", v.get("enabled"));
+        if (v.containsKey("retention_days")) g.auditRetentionDays = requireInt("audit_retention_days", v.get("retention_days"));
+        if (v.containsKey("ttl_seconds")) g.approvalTtlSeconds = requireInt("approval_ttl_seconds", v.get("ttl_seconds"));
+        if (v.containsKey("enforcement")) g.budgetEnforcement = requireStr("budget_enforcement", v.get("enforcement"));
+        if (v.containsKey("default_period")) g.budgetDefaultPeriod = requireStr("budget_default_period", v.get("default_period"));
+        if (v.containsKey("default_limit_usd")) g.budgetDefaultLimitUsd = requireFloat("budget_default_limit_usd", v.get("default_limit_usd"));
+        if (v.containsKey("reservation_ttl_seconds")) g.budgetReservationTtlSeconds = requireInt("budget_reservation_ttl_seconds", v.get("reservation_ttl_seconds"));
+        if (v.containsKey("pricing_json")) g.llmPricingJson = requireStr("llm_pricing_json", v.get("pricing_json"));
+        if (v.containsKey("tokenizer")) g.llmTokenizer = requireStr("llm_tokenizer", v.get("tokenizer"));
+        if (v.containsKey("output_reserve_tokens")) g.llmOutputReserveTokens = requireInt("llm_output_reserve_tokens", v.get("output_reserve_tokens"));
+        if (v.containsKey("context_safety_ratio")) g.llmContextSafetyRatio = requireFloat("llm_context_safety_ratio", v.get("context_safety_ratio"));
+        if (v.containsKey("circuit_state_store")) g.llmCircuitStateStore = requireStr("llm_circuit_state_store", v.get("circuit_state_store"));
+        if (v.containsKey("replay_enabled")) g.debugReplayEnabled = requireBool("debug_replay_enabled", v.get("replay_enabled"));
+        if (v.containsKey("durable_subagents")) g.supervisorDurableSubagents = requireBool("supervisor_durable_subagents", v.get("durable_subagents"));
+        if (v.containsKey("max_parallel_subagents")) g.supervisorMaxParallelSubagents = requireInt("supervisor_max_parallel_subagents", v.get("max_parallel_subagents"));
+        if (v.containsKey("agent_timeout_seconds")) g.supervisorAgentTimeoutSeconds = requireInt("supervisor_agent_timeout_seconds", v.get("agent_timeout_seconds"));
+        if (v.containsKey("arg_repair_llm")) g.toolArgRepairLlm = requireBool("tool_arg_repair_llm", v.get("arg_repair_llm"));
     }
 
     private static void applyDocParse(Settings s, Map<String, String> v) {
@@ -2185,6 +2331,23 @@ public final class Settings {
             if (value < 0) throw new SettingsError("context_budget_injection_tokens must be >= 0, got %d".formatted(value));
             t.contextBudgetInjectionTokens = value;
         }
+        if (v.containsKey("extract_max_attempts")) {
+            int value = requireInt("extract_max_attempts", v.get("extract_max_attempts"));
+            if (value < 1) throw new SettingsError("MEMORY_EXTRACT_MAX_ATTEMPTS must be >= 1, got %d".formatted(value));
+            t.extractMaxAttempts = value;
+        }
+        if (v.containsKey("extract_timeout_seconds")) {
+            double value = requireFloat("extract_timeout_seconds", v.get("extract_timeout_seconds"));
+            if (!(value > 0)) throw new SettingsError("MEMORY_EXTRACT_TIMEOUT_SECONDS must be > 0, got %s".formatted(value));
+            t.extractTimeoutSeconds = value;
+        }
+        if (v.containsKey("extract_fallback")) {
+            String value = v.get("extract_fallback").strip().toLowerCase(Locale.ROOT);
+            if (!value.equals("heuristic") && !value.equals("none")) {
+                throw new SettingsError("MEMORY_EXTRACT_FALLBACK must be heuristic|none, got '%s'".formatted(value));
+            }
+            t.extractFallback = value;
+        }
     }
 
     private static void applyPlanner(Settings s, Map<String, String> v) {
@@ -2219,6 +2382,9 @@ public final class Settings {
                         "PLANNER_VERDICT must be one of '', 'off', 'llm', got '%s'".formatted(value));
             }
             t.verdict = "llm".equals(value) ? "llm" : "";
+        }
+        if (v.containsKey("replan_on_verdict_fail")) {
+            t.replanOnVerdictFail = requireBool("replan_on_verdict_fail", v.get("replan_on_verdict_fail"));
         }
     }
 
@@ -2463,6 +2629,23 @@ public final class Settings {
         ObservabilitySettings t = s.observability;
         if (v.containsKey("log_json")) t.logJson = requireBool("log_json", v.get("log_json"));
         if (v.containsKey("health_probe_model")) t.healthProbeModel = requireBool("health_probe_model", v.get("health_probe_model"));
+        if (v.containsKey("health_probe_model_timeout_ms")) {
+            int value = requireInt("HEALTH_PROBE_MODEL_TIMEOUT_MS", v.get("health_probe_model_timeout_ms"));
+            if (value < 100 || value > 60000) {
+                throw new SettingsError("HEALTH_PROBE_MODEL_TIMEOUT_MS must be between 100 and 60000, got " + value);
+            }
+            t.healthProbeModelTimeoutMs = value;
+        }
+        if (v.containsKey("health_probe_model_retries")) {
+            int value = requireInt("HEALTH_PROBE_MODEL_RETRIES", v.get("health_probe_model_retries"));
+            if (value < 0 || value > 5) {
+                throw new SettingsError("HEALTH_PROBE_MODEL_RETRIES must be between 0 and 5, got " + value);
+            }
+            t.healthProbeModelRetries = value;
+        }
+        if (v.containsKey("health_probe_model_soft")) {
+            t.healthProbeModelSoft = requireBool("health_probe_model_soft", v.get("health_probe_model_soft"));
+        }
         if (v.containsKey("metrics_token")) t.metricsToken = Secret.of(v.get("metrics_token"));
         if (v.containsKey("slow_request_threshold_seconds")) {
             t.slowRequestThresholdSeconds = requirePositiveSeconds("SLOW_REQUEST_THRESHOLD_SECONDS",
@@ -2856,6 +3039,28 @@ public final class Settings {
             throw new SettingsError("TOOL_RESULT_SPILL_THRESHOLD must be >= 0 (0 = disabled), got %d"
                     .formatted(toolkit.toolResultSpillThreshold));
         }
+        String sandboxProvider = governance.sandboxProvider == null
+                ? "noop" : governance.sandboxProvider.trim().toLowerCase(Locale.ROOT);
+        if (sandboxProvider.isEmpty()) {
+            sandboxProvider = "noop";
+        }
+        if (!KNOWN_SANDBOX_PROVIDERS.contains(sandboxProvider)) {
+            throw new SettingsError("unknown SANDBOX_PROVIDER '%s'; expected one of %s"
+                    .formatted(governance.sandboxProvider, sorted(KNOWN_SANDBOX_PROVIDERS)));
+        }
+        if (!(governance.sandboxTimeoutSeconds > 0)
+                || !Double.isFinite(governance.sandboxTimeoutSeconds)) {
+            throw new SettingsError("SANDBOX_TIMEOUT_SECONDS must be > 0, got %s"
+                    .formatted(governance.sandboxTimeoutSeconds));
+        }
+        if (governance.sandboxMemoryMb < 16) {
+            throw new SettingsError("SANDBOX_MEMORY_MB must be >= 16, got %d"
+                    .formatted(governance.sandboxMemoryMb));
+        }
+        if (!(governance.sandboxCpus > 0) || !Double.isFinite(governance.sandboxCpus)) {
+            throw new SettingsError("SANDBOX_CPUS must be > 0, got %s"
+                    .formatted(governance.sandboxCpus));
+        }
     }
 
     /**
@@ -2916,6 +3121,101 @@ public final class Settings {
                     "LOG_QUEUE_PASSWORD must not be the placeholder value in production "
                             + "(ENV=production) when LOG_QUEUE_ENABLED=true; set a real password "
                             + "that matches the broker's");
+        }
+        validateProductionAuth();
+        if (toolkit.enabled.contains("python_repl")) {
+            String provider = governance.sandboxProvider == null
+                    ? "noop" : governance.sandboxProvider.trim().toLowerCase(Locale.ROOT);
+            if (provider.isEmpty() || "noop".equals(provider)) {
+                throw new SettingsError(
+                        "TOOLKIT_ENABLED includes python_repl but SANDBOX_PROVIDER=noop in production; "
+                                + "set SANDBOX_PROVIDER=process|docker (noop rejects EXEC tools)");
+            }
+        }
+    }
+
+    /**
+     * 生产认证配置守卫（P0-5）：AUTH_MODE 必须可识别；api_key 必须有至少
+     * 一个非空合法密钥；jwt 必须配置 HS 密钥或合法 JWKS URL。错误信息只
+     * 指路变量名，不回显密钥内容。
+     */
+    private void validateProductionAuth() {
+        String mode = governance.authMode == null ? "" : governance.authMode.trim().toLowerCase(Locale.ROOT);
+        if (mode.isEmpty()) {
+            mode = "hmac";
+        }
+        switch (mode) {
+            case "hmac" -> { /* HMAC 密钥要求见 MEMORY_AUTH_SECRET 守卫 */ }
+            case "api_key", "api-key" -> validateProductionApiKeys();
+            case "jwt" -> validateProductionJwt();
+            default -> throw new SettingsError(
+                    "AUTH_MODE must be one of hmac, api_key, jwt in production; got '"
+                            + governance.authMode + "'");
+        }
+    }
+
+    private void validateProductionApiKeys() {
+        String raw = governance.apiKeysJson == null ? "" : governance.apiKeysJson.trim();
+        if (raw.isEmpty()) {
+            throw new SettingsError(
+                    "AUTH_API_KEYS is required in production when AUTH_MODE=api_key; "
+                            + "configure at least one non-empty API key");
+        }
+        com.fasterxml.jackson.databind.JsonNode root;
+        try {
+            root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(raw);
+        } catch (Exception e) {
+            throw new SettingsError(
+                    "AUTH_API_KEYS must be valid JSON in production when AUTH_MODE=api_key");
+        }
+        int count = 0;
+        if (root.isObject()) {
+            var fields = root.fields();
+            while (fields.hasNext()) {
+                var entry = fields.next();
+                if (entry.getKey() == null || entry.getKey().isBlank() || !entry.getValue().isObject()) {
+                    throw new SettingsError(
+                            "AUTH_API_KEYS entries must be objects with non-empty keys in production");
+                }
+                count++;
+            }
+        } else if (root.isArray()) {
+            for (com.fasterxml.jackson.databind.JsonNode node : root) {
+                if (!node.isObject() || node.path("key").asText("").isBlank()) {
+                    throw new SettingsError(
+                            "AUTH_API_KEYS array entries must be objects with a non-empty key in production");
+                }
+                count++;
+            }
+        } else {
+            throw new SettingsError(
+                    "AUTH_API_KEYS must be a JSON object or array in production when AUTH_MODE=api_key");
+        }
+        if (count == 0) {
+            throw new SettingsError(
+                    "AUTH_API_KEYS must contain at least one non-empty API key in production");
+        }
+    }
+
+    private void validateProductionJwt() {
+        boolean hasSecret = governance.jwtSecret != null && !governance.jwtSecret.isBlank();
+        String jwksUrl = governance.jwtJwksUrl == null ? "" : governance.jwtJwksUrl.trim();
+        if (!hasSecret && jwksUrl.isEmpty()) {
+            throw new SettingsError(
+                    "AUTH_JWT_SECRET or AUTH_JWT_JWKS_URL is required in production when AUTH_MODE=jwt");
+        }
+        if (!jwksUrl.isEmpty()) {
+            try {
+                URI uri = URI.create(jwksUrl);
+                String scheme = uri.getScheme();
+                if (scheme == null || uri.getHost() == null
+                        || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+                    throw new IllegalArgumentException("unsupported scheme");
+                }
+            } catch (IllegalArgumentException e) {
+                throw new SettingsError(
+                        "AUTH_JWT_JWKS_URL must be a valid http(s) URL in production when AUTH_MODE=jwt");
+            }
         }
     }
 

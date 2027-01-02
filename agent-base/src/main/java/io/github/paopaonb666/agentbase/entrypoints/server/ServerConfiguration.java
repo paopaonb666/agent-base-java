@@ -140,9 +140,27 @@ public class ServerConfiguration {
 
     @Bean
     public AuthBackends.AuthBackend authBackend(Settings settings, AgentRuntime runtime) {
+        if ("api_key".equalsIgnoreCase(settings.governance.authMode)
+                || "api-key".equalsIgnoreCase(settings.governance.authMode)) {
+            return new AuthBackends.ApiKeyAuth(settings);
+        }
+        if ("jwt".equalsIgnoreCase(settings.governance.authMode)) {
+            return new JwtAuth();
+        }
         // nonce 重放缓存容量来自 MEMORY_AUTH_REPLAY_CACHE_LIMIT（#207）；
         // Redis 装配时指纹跨 worker 共享（ADR-012），缺席回退进程内 LRU。
         return new AuthBackends.HmacHeaderAuth(settings.memory.authReplayCacheLimit, runtime.redis());
+    }
+
+    /** 身份/租户统一入口过滤器（API Key 模式解析 Bearer；HMAC 只设默认租户）。 */
+    @Bean
+    public FilterRegistrationBean<IdentityFilter> identityFilter(Settings settings,
+                                                                 AuthBackends.AuthBackend authBackend) {
+        FilterRegistrationBean<IdentityFilter> registration = new FilterRegistrationBean<>();
+        registration.setFilter(new IdentityFilter(settings, authBackend));
+        registration.addUrlPatterns("/*");
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE - 1);
+        return registration;
     }
 
     /** CORS（对应 Python CORSMiddleware）：origins 来自 CORS_ORIGINS。 */
@@ -157,15 +175,26 @@ public class ServerConfiguration {
                         // 保留/停用等端点，浏览器端预检硬依赖）+ HEAD/OPTIONS
                         // 供预检与探测。收窄自 "*"（Python 侧仍为 *，差异登记
                         // #315）。
-                        .allowedMethods("GET", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS")
+                        .allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
                         .allowedHeaders("Authorization", "Content-Type", "Accept",
-                                "X-Request-ID", "X-User-Id", "X-User-Sig",
+                                "X-Request-ID", "X-User-Id", "X-User-Sig", "X-Tenant-Id",
                                 "X-User-Timestamp", "X-User-Nonce", "Idempotency-Key",
                                 "Last-Event-ID")
                         // #227：前端消费端要读的两个响应头——X-Request-ID（排障
                         // 关联）与 Retry-After（429/409 的重试等待秒数）跨源可见。
                         .exposedHeaders("X-Request-ID", "Retry-After")
                         .allowCredentials(false);
+            }
+        };
+    }
+
+    /** 声明式权限拦截器（@RequiresPermission）。 */
+    @Bean
+    public WebMvcConfigurer permissionInterceptorConfigurer() {
+        return new WebMvcConfigurer() {
+            @Override
+            public void addInterceptors(org.springframework.web.servlet.config.annotation.InterceptorRegistry registry) {
+                registry.addInterceptor(new PermissionInterceptor()).addPathPatterns("/**");
             }
         };
     }

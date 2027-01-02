@@ -24,6 +24,60 @@ import java.util.function.Supplier;
 public final class MemoryRunStore implements RunStore {
 
     private final ReentrantLock lock = new ReentrantLock();
+    private final java.util.Map<String, java.util.Map<String, Object>> workers =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    @Override
+    public void heartbeatWorker(String instanceId, String role) {
+        java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+        row.put("instance_id", instanceId);
+        row.put("role", role == null ? "worker" : role);
+        row.put("last_heartbeat_at", java.time.Instant.now().toString());
+        row.put("status", "running");
+        workers.put(instanceId, row);
+    }
+
+    @Override
+    public void markWorkerStopped(String instanceId) {
+        java.util.Map<String, Object> row = workers.get(instanceId);
+        if (row != null) {
+            row.put("status", "stopped");
+            row.put("last_heartbeat_at", java.time.Instant.now().toString());
+        }
+    }
+
+    @Override
+    public int markStaleWorkersStopped(int staleSeconds) {
+        java.time.Instant cutoff = java.time.Instant.now().minusSeconds(Math.max(0, staleSeconds));
+        int changed = 0;
+        for (java.util.Map<String, Object> row : workers.values()) {
+            if (!"running".equals(row.get("status"))) {
+                continue;
+            }
+            Object hb = row.get("last_heartbeat_at");
+            if (hb == null) {
+                continue;
+            }
+            try {
+                if (java.time.Instant.parse(String.valueOf(hb)).isBefore(cutoff)) {
+                    row.put("status", "stopped");
+                    changed++;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return changed;
+    }
+
+    @Override
+    public List<java.util.Map<String, Object>> listWorkers() {
+        List<java.util.Map<String, Object>> out = new java.util.ArrayList<>();
+        for (java.util.Map<String, Object> row : workers.values()) {
+            out.add(new java.util.LinkedHashMap<>(row));
+        }
+        out.sort(java.util.Comparator.comparing(m -> String.valueOf(m.get("instance_id"))));
+        return out;
+    }
     private State state = new State();
 
     @Override
@@ -75,6 +129,14 @@ public final class MemoryRunStore implements RunStore {
         return read(() -> state.runs.values().stream()
                 .filter(r -> r.userId().equals(userId) && r.status().isOccupying())
                 .count());
+    }
+
+    @Override
+    public List<RunRecord> listRunsByParent(String parentRunId) {
+        return read(() -> state.runs.values().stream()
+                .filter(r -> parentRunId != null && parentRunId.equals(r.parentRunId()))
+                .sorted(Comparator.comparing(RunRecord::createdAt).thenComparing(RunRecord::runId))
+                .toList());
     }
 
     @Override
@@ -612,6 +674,10 @@ public final class MemoryRunStore implements RunStore {
                     .eventsPrunedBeforeSeq(0)
                     .resumeOf(run.resumeOf())
                     .turnNodeId(run.turnNodeId())
+                    .tenantId(run.tenantId())
+                    .parentRunId(run.parentRunId())
+                    .rootRunId(run.rootRunId())
+                    .agentId(run.agentId())
                     .build());
         }
 

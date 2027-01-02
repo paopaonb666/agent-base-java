@@ -2490,6 +2490,509 @@ paths:
               schema:
                 type: object
 
+  /v1/runs/{run_id}/tool-calls:
+    get:
+      operationId: listRunToolCalls
+      tags:
+      - ops
+      summary: 按 run 查询工具调用审计
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 工具调用审计
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunToolCalls'
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/approvals:
+    get:
+      operationId: listRunApprovals
+      tags:
+      - ops
+      summary: 按 run 查询审批请求
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 审批列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunApprovals'
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/approvals/{call_id}:
+    post:
+      operationId: decideRunApproval
+      tags:
+      - ops
+      summary: 对 run 的审批请求做决定
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: call_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApprovalDecisionRequest'
+      responses:
+        '200':
+          description: 审批结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalDecisionResponse'
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 审批不存在
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: 审批已结束（重复决定或已过期）
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 校验失败
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/replay:
+    get:
+      operationId: replayRun
+      tags:
+      - ops
+      summary: 查询 run 的重放 bundle（只读）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 重放 bundle
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunReplay'
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/replay/events:
+    get:
+      operationId: replayRunEvents
+      tags:
+      - ops
+      summary: 按原 seq 只读回放 run 事件（SSE）
+      x-produces:
+      - text/event-stream
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: after_seq
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: speed
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 事件回放流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/diagnostics:
+    get:
+      operationId: getRunDiagnostics
+      tags:
+      - ops
+      summary: run 诊断摘要（错误/重试/用量/工具/审批）
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 诊断摘要
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunDiagnostics'
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 不存在
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/runs/{run_id}/fork:
+    post:
+      operationId: forkRun
+      tags:
+      - ops
+      summary: 从 run 创建 recorded/live fork
+      x-produces:
+      - application/json
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplayForkRequest'
+      responses:
+        '200':
+          description: fork 结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayForkResponse'
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 不存在
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: mode 非法
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: run store 未启用
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/audit/events:
+    get:
+      operationId: listAuditEvents
+      tags:
+      - ops
+      summary: 查询当前租户审计事件（limit）
+      x-produces:
+      - application/json
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 审计事件列表
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/audit/events/export:
+    get:
+      operationId: exportAuditEvents
+      tags:
+      - ops
+      summary: 导出当前租户审计事件（JSONL）
+      x-produces:
+      - application/x-ndjson
+      responses:
+        '200':
+          description: JSONL 审计导出
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/tool-calls/{call_id}:
+    get:
+      operationId: getToolCall
+      tags:
+      - ops
+      summary: 按 call_id 查询工具调用审计
+      x-produces:
+      - application/json
+      parameters:
+      - name: call_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 工具调用审计记录
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          description: 不存在
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/audit/verify:
+    get:
+      operationId: verifyAuditChain
+      tags:
+      - ops
+      summary: 校验当前租户审计哈希链
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 校验结果
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/budgets:
+    get:
+      operationId: getBudget
+      tags:
+      - ops
+      summary: 查询当前用户预算与用量
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 预算用量
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
+    put:
+      operationId: setBudget
+      tags:
+      - ops
+      summary: 设置当前用户预算上限
+      x-produces:
+      - application/json
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: 设置结果
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
+        '422':
+          description: 校验失败
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/privacy/export:
+    get:
+      operationId: exportPrivacyData
+      tags:
+      - ops
+      summary: 导出当前用户记忆与审计数据
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 导出数据
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/privacy/erase:
+    post:
+      operationId: erasePrivacyData
+      tags:
+      - ops
+      summary: 擦除当前用户记忆数据
+      x-produces:
+      - application/json
+      responses:
+        '200':
+          description: 擦除结果
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: 无权限
+          content:
+            application/json:
+              schema:
+                type: object
 components:
   schemas:
     RunCreateRequest:
@@ -2905,3 +3408,284 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UsageDaily'
+    AuditEvent:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - tenantId
+      - seq
+      - actorUserId
+      - action
+      - resourceType
+      - resourceId
+      - payloadJson
+      - prevHash
+      - hash
+      - createdAt
+      properties:
+        id:
+          type: string
+        tenantId:
+          type: string
+        seq:
+          type: integer
+        actorUserId:
+          type:
+          - string
+          - 'null'
+        action:
+          type: string
+        resourceType:
+          type: string
+        resourceId:
+          type:
+          - string
+          - 'null'
+        payloadJson:
+          type: string
+        prevHash:
+          type: string
+        hash:
+          type: string
+        createdAt:
+          type:
+          - string
+          - 'null'
+    ApprovalRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - tenantId
+      - userId
+      - threadId
+      - runId
+      - callId
+      - toolName
+      - argsHash
+      - argsPreview
+      - status
+      - expiresAt
+      - decidedBy
+      - decidedAt
+      - createdAt
+      properties:
+        id:
+          type: string
+        tenantId:
+          type: string
+        userId:
+          type: string
+        threadId:
+          type:
+          - string
+          - 'null'
+        runId:
+          type: string
+        callId:
+          type: string
+        toolName:
+          type: string
+        argsHash:
+          type: string
+        argsPreview:
+          type: string
+        status:
+          type: string
+          enum:
+          - PENDING
+          - APPROVED
+          - REJECTED
+          - EXPIRED
+          - CONSUMED
+        expiresAt:
+          type:
+          - string
+          - 'null'
+        decidedBy:
+          type:
+          - string
+          - 'null'
+        decidedAt:
+          type:
+          - string
+          - 'null'
+        createdAt:
+          type:
+          - string
+          - 'null'
+    RunToolCalls:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - tool_calls
+      - count
+      properties:
+        run_id:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEvent'
+        count:
+          type: integer
+    RunApprovals:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - approvals
+      - count
+      properties:
+        run_id:
+          type: string
+        approvals:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApprovalRequest'
+        count:
+          type: integer
+    ApprovalDecisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - decision
+      - comment
+      properties:
+        decision:
+          type: string
+        comment:
+          type:
+          - string
+          - 'null'
+    ApprovalDecisionResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - approval
+      properties:
+        approval:
+          $ref: '#/components/schemas/ApprovalRequest'
+    RunReplay:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - tenant_id
+      - run
+      - input
+      - events
+      - usage
+      - tool_calls
+      - approvals
+      - audit_events
+      - diagnostics
+      - recorded_fork_supported
+      properties:
+        run_id:
+          type: string
+        tenant_id:
+          type: string
+        run:
+          type:
+          - object
+          - 'null'
+        input:
+          type:
+          - object
+          - 'null'
+        events:
+          type: array
+        usage:
+          type: array
+        tool_calls:
+          type: array
+        approvals:
+          type: array
+        audit_events:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEvent'
+        diagnostics:
+          $ref: '#/components/schemas/RunDiagnostics'
+        recorded_fork_supported:
+          type: boolean
+    RunDiagnostics:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - run
+      - events
+      - usage_records
+      - tool_calls
+      - approvals
+      - audit_events
+      - failed_tool_calls
+      - total_tokens
+      properties:
+        run_id:
+          type: string
+        run:
+          type:
+          - object
+          - 'null'
+        events:
+          type: integer
+        usage_records:
+          type: integer
+        tool_calls:
+          type: integer
+        approvals:
+          type: integer
+        audit_events:
+          type: integer
+        failed_tool_calls:
+          type: integer
+        total_tokens:
+          type: integer
+    ReplayForkRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - mode
+      - message
+      properties:
+        mode:
+          type: string
+          enum:
+          - recorded
+          - live
+        message:
+          type:
+          - string
+          - 'null'
+    ReplayForkResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - forked_from
+      - mode
+      - tenant_id
+      - status
+      - side_effects
+      properties:
+        run_id:
+          type: string
+        forked_from:
+          type: string
+        mode:
+          type: string
+        tenant_id:
+          type: string
+        status:
+          type:
+          - string
+          - 'null'
+        side_effects:
+          type:
+          - string
+          - 'null'

@@ -286,7 +286,12 @@ public final class ExecuteNode {
                 if (untrustedMarker) {
                     // #84①：与 Graphs 同规则（判据单源在 ContextEngine）。
                     boolean mcpTool = nodeCtx.tools() != null && nodeCtx.tools().isMcpTool(name);
-                    output = ContextEngine.wrapUntrusted(name, output, mcpTool);
+                    if (ContextEngine.isExternalDataTool(name, mcpTool)) {
+                        output = io.github.paopaonb666.agentbase.core.security.PromptInjectionGuard
+                                .guard(name, output, true, mcpTool);
+                    } else {
+                        output = ContextEngine.wrapUntrusted(name, output, mcpTool);
+                    }
                 }
                 ContextEngine.warnIfToolResultOverCap(name, output, toolResultCapTokens);
             }

@@ -206,6 +206,23 @@ services:
       disable: true
     restart: unless-stopped
 
+  ui:
+    # 前端可选部署（P0-6）：独立构建 agent-base-ui；docker compose --profile ui up -d
+    # 默认构建上下文为同级目录 ../agent-base-ui（可用 AGENT_BASE_UI_DIR 覆盖）。
+    profiles: ["ui"]
+    build:
+      context: ${AGENT_BASE_UI_DIR:-../agent-base-ui}
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_AGENT_MODULE: ${NEXT_PUBLIC_AGENT_MODULE:-chat}
+    image: agent-base-ui:local
+    ports:
+      - "${UI_PORT:-3000}:3000"
+    depends_on:
+      app:
+        condition: service_started
+    restart: unless-stopped
+
 volumes:
   mysql_data:
   redis_data:
