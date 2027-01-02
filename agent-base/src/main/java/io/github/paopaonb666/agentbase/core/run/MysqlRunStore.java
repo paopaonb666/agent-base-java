@@ -987,6 +987,8 @@ public final class MysqlRunStore implements RunStore {
 
         @Override
         public void lockUserGuard(String userId) {
+            // ON DUPLICATE KEY UPDATE 直接取 X 锁建门（避免 INSERT IGNORE 共享锁
+            // 升级 SELECT ... FOR UPDATE 排他锁时多事务互等死锁/重试耗尽）。
             try (PreparedStatement ps = conn.prepareStatement(
                     "INSERT INTO user_run_guards (user_id) VALUES (?)"
                             + " ON DUPLICATE KEY UPDATE user_id = user_id")) {
